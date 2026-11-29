@@ -6,11 +6,12 @@ class SpeakerRecognitionPanel extends HTMLElement {
     this._status = null;
     this._history = null;
     this._userId = "";
-    this._feedbackUserId = "";
+    this._feedbackSelections = new Map();
     this._sampleIndex = 0;
     this._satelliteId = "";
     this._liveSatelliteId = "";
     this._liveTestSessionId = "";
+    this._liveExpectedUserId = "";
     this._recording = null;
     this._recordingPending = false;
     this._recordingGeneration = 0;
@@ -67,14 +68,15 @@ class SpeakerRecognitionPanel extends HTMLElement {
         this._userId = this._status.users[0].id;
         this._sampleIndex = this._nextIncompleteSample(-1);
       }
-      if (!this._feedbackUserId && this._status.users.length) this._feedbackUserId = this._status.users[0].id;
       const enrollmentSatellites = this._status.enrollment_satellites || this._status.satellites || [];
       if (!this._satelliteId && enrollmentSatellites.length) {
         this._satelliteId = enrollmentSatellites[0].entity_id;
       }
-      if (!this._liveSatelliteId && this._status.satellites.length) {
-        this._liveSatelliteId = this._status.satellites[0].entity_id;
+      const availableSatellites = this._status.satellites.filter(satellite => satellite.available);
+      if (!availableSatellites.some(satellite => satellite.entity_id === this._liveSatelliteId)) {
+        this._liveSatelliteId = availableSatellites[0]?.entity_id || "";
       }
+      if (!(this._status.backend_profiles || []).includes(this._liveExpectedUserId)) this._liveExpectedUserId = "";
       if (this._sampleIndex >= this._status.phrases.length) {
         this._sampleIndex = this._nextIncompleteSample(-1);
       }
@@ -389,12 +391,13 @@ class SpeakerRecognitionPanel extends HTMLElement {
   async _startLiveTest() {
     if (!this._liveSatelliteId) return;
     this._liveBusy = true;
-    this._liveMessage = "Waiting for your next voice request on this satellite…";
+    this._liveMessage = "Use this satellite's wake word and say a harmless command you normally use.";
     this._render();
     try {
       const started = await this._call({
         type: "speaker_recognition/start_live_test",
         satellite_id: this._liveSatelliteId,
+        ...(this._liveExpectedUserId ? { expected_user_id: this._liveExpectedUserId } : {}),
       });
       this._liveTestSessionId = started.session_id;
       this._pollForLiveTest(started.session_id);
@@ -410,17 +413,26 @@ class SpeakerRecognitionPanel extends HTMLElement {
     const started = Date.now();
     const poll = async () => {
       await this._refresh(true);
-      const result = this._status.live_test_result;
-      if (result && result.session_id === sessionId) {
+      const result = this._status?.live_test_result;
+      const matched = result?.session_id === sessionId;
+      if (matched && result.conversation_checked) {
         this._liveBusy = false;
-        this._liveMessage = "Live test completed.";
+        this._liveMessage = result.identity_applied
+          ? (result.expected_user_id && result.expected_user_id !== result.user_id
+            ? "Both proxies worked, but Assist used a different voice profile. Try again and review the profiles if that persists."
+            : "Both proxies worked and applied the voice identity shown below.")
+          : result.recognition_status === "timeout"
+            ? "Both proxies worked, but identification took too long. Try again before adjusting settings."
+            : "Both proxies worked. Try a longer command in your normal voice and check your enrollment if it still misses.";
         await this._refreshHistory(true);
         this._render();
         return;
       }
       if (Date.now() - started > 90000) {
         this._liveBusy = false;
-        this._liveMessage = "No voice request was detected within 90 seconds. Check that this satellite uses Speaker Recognition in its Assist pipeline.";
+        this._liveMessage = matched
+          ? "The speech-to-text proxy received your request. Select the Speaker Recognition conversation proxy in this satellite's pipeline and try again."
+          : "The speech-to-text proxy did not detect a request. Check that this satellite uses the pipeline with the Speaker Recognition speech-to-text proxy.";
         this._render();
         return;
       }
@@ -429,15 +441,16 @@ class SpeakerRecognitionPanel extends HTMLElement {
     this._livePollTimer = setTimeout(poll, 1000);
   }
 
-  async _submitFeedback(decisionId, feedback) {
+  async _submitFeedback(decisionId, feedback, actualUserId) {
     const message = {
       type: "speaker_recognition/decision_feedback",
       decision_id: decisionId,
       feedback,
     };
-    if (feedback !== "correct") message.actual_user_id = this._feedbackUserId;
+    if (feedback !== "correct") message.actual_user_id = actualUserId;
     try {
       await this._call(message);
+      this._feedbackSelections.delete(decisionId);
       this._historyMessage = "Feedback saved.";
       await this._refreshHistory(true);
     } catch (err) {
@@ -459,7 +472,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
   _renderLiveResult(result) {
     if (!result) return "";
     const candidate = this._escape(this._userName(result.candidate_user_id));
-    const recognized = result.identity_eligible && result.user_id
+    const recognized = result.identity_applied && result.user_id
       ? this._escape(this._userName(result.user_id))
       : "No confident match";
     const similarity = Number(result.similarity || 0).toFixed(3);
@@ -469,8 +482,17 @@ class SpeakerRecognitionPanel extends HTMLElement {
       .sort((a, b) => Number(b[1]) - Number(a[1]))
       .map(([userId, score]) => `<li>${this._escape(this._userName(userId))}: ${Number(score).toFixed(3)}</li>`)
       .join("");
-    return `<div class="result ${result.identity_eligible ? "success" : ""}" role="status">
-      <strong>${result.identity_eligible ? `✓ Recognised as ${recognized}` : "No speaker was confidently recognised"}</strong>
+    const outcome = result.identity_applied
+      ? `✓ Recognised as ${recognized}`
+      : !result.conversation_checked
+        ? (this._liveBusy ? "Speech-to-text proxy verified. Waiting for the conversation proxy." : "Speech-to-text proxy verified. Conversation proxy still needs verification.")
+        : result.recognition_status === "timeout"
+          ? "Speaker identity timed out"
+          : result.identity_eligible
+            ? "Speaker matched, but no voice identity was applied"
+            : "No speaker was confidently recognised";
+    return `<div class="result ${result.identity_applied ? "success" : ""}" role="status">
+      <strong>${outcome}</strong>
       <details>
         <summary>Technical details</summary>
         <div class="metrics">
@@ -488,6 +510,27 @@ class SpeakerRecognitionPanel extends HTMLElement {
     </div>`;
   }
 
+  _renderFeedbackActions(item, allowIgnore = false) {
+    const decisionId = this._escape(item.decision_id);
+    const applied = Boolean(item.identity_eligible && item.user_id);
+    const enrolled = this._status?.enrolled_users || [];
+    const users = this._status?.users || [];
+    const choices = enrolled.filter(id => !applied || id !== item.user_id)
+      .map(id => ({ id, name: users.find(user => user.id === id)?.name || id }));
+    if (applied) choices.push({ id: "__unknown__", name: "Someone not enrolled" });
+    const savedSelection = this._feedbackSelections.get(item.decision_id);
+    const selected = choices.some(choice => choice.id === savedSelection) ? savedSelection : "";
+    return `<div class="feedback-actions" data-feedback-card="${decisionId}">
+      <button class="secondary" data-feedback="correct">${applied ? "Correct" : "Correctly unknown"}</button>
+      ${choices.length ? `<select aria-label="Who actually spoke?" data-feedback-speaker>
+        <option value="">Choose who spoke</option>
+        ${choices.map(({id, name}) => `<option value="${this._escape(id)}" ${id === selected ? "selected" : ""}>${this._escape(name)}</option>`).join("")}
+      </select>
+      <button class="secondary" data-feedback="${applied ? "wrong_speaker" : "missed_speaker"}" ${selected ? "" : "disabled"}>${applied ? "Wrong person" : "Missed speaker"}</button>` : ""}
+      ${allowIgnore ? `<button class="secondary" data-review-ignore="${decisionId}">Ignore</button>` : ""}
+    </div>`;
+  }
+
   _renderHistory() {
     const decisions = this._history && this._history.decisions ? this._history.decisions : [];
     if (!decisions.length) return `<p class="muted">No recognition results have been recorded yet.</p>`;
@@ -502,13 +545,10 @@ class SpeakerRecognitionPanel extends HTMLElement {
       if (item.feedback) {
         const labels = { correct: "Correct", wrong_speaker: "Wrong speaker", missed_speaker: "Should have recognised speaker" };
         const actual = item.actual_user_id ? ` · actual: ${this._escape(this._userName(item.actual_user_id))}` : "";
-        feedback = `<span class="feedback-saved">Feedback: ${labels[item.feedback] || this._escape(item.feedback)}${actual}</span>`;
+        feedback = `<span class="feedback-saved">Feedback: ${labels[item.feedback] || this._escape(item.feedback)}${actual}</span>
+          <details><summary>Change feedback</summary>${this._renderFeedbackActions(item)}</details>`;
       } else {
-        feedback = `<div class="feedback-actions">
-          <button class="secondary" data-feedback="correct" data-decision="${item.decision_id}">Correct</button>
-          <button class="secondary" data-feedback="wrong_speaker" data-decision="${item.decision_id}">Wrong speaker</button>
-          <button class="secondary" data-feedback="missed_speaker" data-decision="${item.decision_id}">Should have recognised me</button>
-        </div>`;
+        feedback = this._renderFeedbackActions(item);
       }
       return `<div class="decision">
         <div><strong>${outcome}</strong> · candidate ${candidate}</div>
@@ -548,6 +588,8 @@ class SpeakerRecognitionPanel extends HTMLElement {
     const micAvailable = this._canUseMicrophone();
     const enrollmentSatellites = s ? (s.enrollment_satellites || s.satellites || []) : [];
     const liveResult = s ? s.live_test_result : null;
+    const liveSatellites = (s?.satellites || []).filter(satellite => satellite.available);
+    const liveProfiles = s?.backend_profiles || [];
     const viewState = this._captureViewState();
     const previousNodes = Array.from(this.shadowRoot.childNodes);
     const retainedAudio = new Map(Array.from(this.shadowRoot.querySelectorAll("audio[src]")).map(audio => [audio.getAttribute("src"), audio]));
@@ -615,7 +657,13 @@ class SpeakerRecognitionPanel extends HTMLElement {
           <div class="card">
             <h2>Live satellite test</h2>
             <p>Check recognition using the microphone and room conditions you normally use. Select a satellite, start the test, then make a normal voice request within 90 seconds.</p>
-            ${s.satellites.length ? `<div class="row"><select id="liveSatelliteSelect" aria-label="Live test voice satellite">${s.satellites.map(x => `<option value="${x.entity_id}" ${x.entity_id === this._liveSatelliteId ? "selected" : ""}>${this._escape(x.name || x.entity_id)}${x.available ? "" : " (unavailable)"}</option>`).join("")}</select><button id="liveTestBtn" ${this._liveBusy ? "disabled" : ""}>${this._liveBusy ? "Waiting for voice request…" : "Start live test"}</button></div>` : `<p class="muted">No voice satellites are available.</p>`}
+            ${liveSatellites.length ? `<div class="row"><select id="liveSatelliteSelect" aria-label="Live test voice satellite" ${this._liveBusy ? "disabled" : ""}>${liveSatellites.map(x => `<option value="${this._escape(x.entity_id)}" ${x.entity_id === this._liveSatelliteId ? "selected" : ""}>${this._escape(x.name || x.entity_id)}</option>`).join("")}</select>
+              ${liveProfiles.length ? `<label>Expected speaker for setup verification
+                <select id="liveExpectedUser" ${this._liveBusy ? "disabled" : ""}>
+                  <option value="">Choose a speaker</option>
+                  ${liveProfiles.map(id => `<option value="${this._escape(id)}" ${id === this._liveExpectedUserId ? "selected" : ""}>${this._escape(this._userName(id))}</option>`).join("")}
+                </select></label>` : ""}
+              <button id="liveTestBtn" ${this._liveBusy ? "disabled" : ""}>${this._liveBusy ? "Waiting for voice request…" : "Start live test"}</button></div>` : `<p class="muted">No voice satellites are available.</p>`}
             <p class="muted">Your voice request will run normally while Speaker Recognition checks who spoke.</p>
             ${this._liveMessage ? `<div class="message" role="status" aria-live="polite">${this._escape(this._liveMessage)}</div>` : ""}
             ${this._renderLiveResult(liveResult)}
@@ -624,8 +672,6 @@ class SpeakerRecognitionPanel extends HTMLElement {
             <h2>Recognition calibration</h2>
             <p class="muted">Review recent recognition results to help Speaker Recognition recommend better settings.</p>
             <div class="row">
-              <label for="feedbackUserSelect">Who actually spoke?</label>
-              <select id="feedbackUserSelect">${s.users.map(u => `<option value="${u.id}" ${u.id === this._feedbackUserId ? "selected" : ""}>${this._escape(u.name)}</option>`).join("")}<option value="__unknown__" ${this._feedbackUserId === "__unknown__" ? "selected" : ""}>Someone not enrolled</option></select>
               <button id="refreshHistoryBtn" class="secondary">Refresh</button>
             </div>
             ${this._historyMessage ? `<div class="message">${this._escape(this._historyMessage)}</div>` : ""}
@@ -697,7 +743,6 @@ class SpeakerRecognitionPanel extends HTMLElement {
       this._lastWav = null;
       this._render();
     };
-    if ($("feedbackUserSelect")) $("feedbackUserSelect").onchange = (e) => { this._feedbackUserId = e.target.value; };
     if ($("satelliteSelect")) $("satelliteSelect").onchange = (e) => { this._satelliteId = e.target.value; };
     if ($("liveSatelliteSelect")) $("liveSatelliteSelect").onchange = (e) => { this._liveSatelliteId = e.target.value; };
     if ($("recordBtn")) $("recordBtn").onclick = () => this._startRecording();
@@ -715,13 +760,28 @@ class SpeakerRecognitionPanel extends HTMLElement {
         await this._refresh();
       } catch (err) { this._message = this._errorText(err); this._render(); }
     };
+    if ($("liveExpectedUser")) $("liveExpectedUser").onchange = (event) => { this._liveExpectedUserId = event.target.value; };
     if ($("liveTestBtn")) $("liveTestBtn").onclick = () => this._startLiveTest();
     if ($("refreshHistoryBtn")) $("refreshHistoryBtn").onclick = () => this._refreshHistory();
     for (const button of this.shadowRoot.querySelectorAll("[data-sample]")) {
       button.onclick = () => { this._sampleIndex = Number(button.dataset.sample); this._lastWav = null; this._render(); };
     }
     for (const button of this.shadowRoot.querySelectorAll("[data-feedback]")) {
-      button.onclick = () => this._submitFeedback(button.dataset.decision, button.dataset.feedback);
+      const card = button.closest("[data-feedback-card]");
+      const select = card.querySelector("[data-feedback-speaker]");
+      const decisionId = card.dataset.feedbackCard;
+      const feedback = button.dataset.feedback;
+      if (select && feedback !== "correct") {
+        select.onchange = () => {
+          if (select.value) this._feedbackSelections.set(decisionId, select.value);
+          else this._feedbackSelections.delete(decisionId);
+          button.disabled = !select.value;
+        };
+      }
+      button.onclick = () => {
+        if (feedback !== "correct" && !select?.value) return;
+        this._submitFeedback(decisionId, feedback, select?.value === "__unknown__" ? null : select?.value);
+      };
     }
   }
 }

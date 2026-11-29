@@ -38,6 +38,7 @@ from .enrollment import (
     staged_samples,
     start_satellite_session,
 )
+from .review_audio_websocket import async_save_decision_feedback
 from .telemetry import get_decision_history
 from .promotions import pending_promotions, promotion_lock, async_promote_decision, async_discard_promotions
 
@@ -113,6 +114,9 @@ async def websocket_status(
             if isinstance(item, dict) and isinstance(item.get(CONF_USER), str)
         ]
 
+    runtime = getattr(entry, "runtime_data", None)
+    backend_profiles = sorted(set(configured) & getattr(runtime, "enrolled_users", set()))
+
     auth_users = await hass.auth.async_get_users()
     users = [
         {"id": user.id, "name": user.name or user.id}
@@ -147,6 +151,8 @@ async def websocket_status(
             "configured": entry is not None,
             "users": users,
             "enrolled_users": configured,
+            "backend_loaded": runtime is not None,
+            "backend_profiles": backend_profiles,
             "phrases": list(ENROLLMENT_PHRASES),
             "minimum_samples": MIN_ENROLLMENT_SAMPLES,
             "satellites": satellites,
@@ -371,33 +377,7 @@ async def websocket_decision_feedback(
     msg: dict[str, Any],
 ) -> None:
     """Attach explicit ground-truth feedback to a recent decision."""
-    history = get_decision_history(hass)
-    if history is None:
-        connection.send_error(msg["id"], "history_unavailable", "History is unavailable")
-        return
-
-    feedback = msg["feedback"]
-    actual_user_id = msg.get("actual_user_id")
-    if feedback in ("wrong_speaker", "missed_speaker"):
-        if not isinstance(actual_user_id, str) or not actual_user_id:
-            connection.send_error(
-                msg["id"], "actual_user_required", "Choose the actual speaker"
-            )
-            return
-        auth_users = await hass.auth.async_get_users()
-        valid_users = {user.id for user in auth_users if not user.system_generated}
-        if actual_user_id not in valid_users:
-            connection.send_error(
-                msg["id"], "unknown_user", "The selected Home Assistant user was not found"
-            )
-            return
-    else:
-        actual_user_id = None
-
-    if not history.add_feedback(msg["decision_id"], feedback, actual_user_id):
-        connection.send_error(msg["id"], "unknown_decision", "Decision was not found")
-        return
-    connection.send_result(msg["id"], {"saved": True})
+    await async_save_decision_feedback(hass, connection, msg)
 
 
 @websocket_api.websocket_command(
@@ -494,6 +474,7 @@ async def websocket_start_satellite_sample(
     {
         vol.Required("type"): f"{DOMAIN}/start_live_test",
         vol.Required("satellite_id"): str,
+        vol.Optional("expected_user_id"): str,
     }
 )
 @websocket_api.require_admin
@@ -517,7 +498,16 @@ def websocket_start_live_test(
         )
         return
 
-    session_id = start_live_test(hass, satellite_id)
+    expected_user_id = msg.get("expected_user_id")
+    if expected_user_id is not None:
+        runtime = getattr(_main_entry(hass), "runtime_data", None)
+        if (
+            expected_user_id not in getattr(runtime, "configured_users", set())
+            or expected_user_id not in getattr(runtime, "enrolled_users", set())
+        ):
+            connection.send_error(msg["id"], "profile_unavailable", "Choose an active voice profile")
+            return
+    session_id = start_live_test(hass, satellite_id, expected_user_id)
     connection.send_result(msg["id"], {"started": True, "session_id": session_id})
 
 

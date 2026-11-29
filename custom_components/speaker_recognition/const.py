@@ -24,6 +24,9 @@ ENTRY_TYPE_CONVERSATION = "conversation"
 # STT configuration
 CONF_STT_ENTITY = "stt_entity"
 CONF_USE_BASIC_DSP = "use_basic_dsp"
+CONF_SPEAKER_WAIT_MS = "speaker_wait_ms"
+DEFAULT_SPEAKER_WAIT_MS = 300
+MAX_SPEAKER_WAIT_MS = 2000
 
 # Conversation configuration
 CONF_CONVERSATION_ENTITY = "conversation_entity"
@@ -54,3 +57,11 @@ def effective_backend_token(data: Mapping[str, Any], options: Mapping[str, Any])
 def effective_use_basic_dsp(data: Mapping[str, Any], options: Mapping[str, Any]) -> bool:
     """Return whether streaming basic DSP is enabled for an STT proxy."""
     return bool(options.get(CONF_USE_BASIC_DSP, data.get(CONF_USE_BASIC_DSP, False)))
+
+
+def effective_speaker_wait_ms(options: Mapping[str, Any]) -> int:
+    """Return a bounded wait for optional identity after STT finishes."""
+    value = options.get(CONF_SPEAKER_WAIT_MS, DEFAULT_SPEAKER_WAIT_MS)
+    if type(value) is not int or not 0 <= value <= MAX_SPEAKER_WAIT_MS:
+        return DEFAULT_SPEAKER_WAIT_MS
+    return value

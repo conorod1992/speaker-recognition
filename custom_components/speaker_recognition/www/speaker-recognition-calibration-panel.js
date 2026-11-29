@@ -173,18 +173,16 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     if (audio) audio.play().catch(() => {});
   }
 
-  async _submitReviewFeedback(decisionId, feedback, actualUserId) {
-    let actual = actualUserId;
-    if (actual === "__selected__") actual = this._feedbackUserId;
-    if (actual === "__unknown__" || actual === "") actual = null;
+  async _submitFeedback(decisionId, feedback, actualUserId) {
     const message = {
       type: "speaker_recognition/review_feedback",
       decision_id: decisionId,
       feedback,
-      actual_user_id: actual,
+      ...(feedback === "correct" ? {} : { actual_user_id: actualUserId }),
     };
     try {
       await this._call(message);
+      this._feedbackSelections.delete(decisionId);
       this._historyMessage = "Feedback saved.";
       await this._refreshHistory(true);
     } catch (err) {
@@ -205,11 +203,12 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     }
     const enrolled = this._status && Array.isArray(this._status.enrolled_users)
       ? this._status.enrolled_users : [];
-    const soleUser = enrolled.length === 1 ? enrolled[0] : null;
 
     return decisions.slice(0, 10).map(item => {
       const applied = Boolean(item.identity_eligible && item.user_id);
-      const outcome = item.recognition_status === "unavailable"
+      const outcome = item.recognition_status === "timeout"
+        ? "Speaker identity timed out"
+        : item.recognition_status === "unavailable"
         ? "Recognition unavailable"
         : applied
           ? `Recognised as ${this._escape(this._userName(item.user_id))}`
@@ -224,7 +223,9 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
           : `<button class="secondary reviewPlay" data-review-play="${this._escape(item.decision_id)}">▶ Play recording</button>`)
         : `<span class="muted">Audio unavailable</span>`;
 
-      let actions = "";
+      const contradictory = item.feedback === "wrong_speaker"
+        && item.actual_user_id && item.actual_user_id === item.user_id;
+      let actions = this._renderFeedbackActions(item, !item.feedback);
       if (item.feedback) {
         const labels = {
           correct: "Marked correct",
@@ -234,37 +235,16 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
         const actual = item.actual_user_id
           ? ` · ${this._escape(this._userName(item.actual_user_id))}`
           : (item.feedback === "wrong_speaker" ? " · someone not enrolled" : "");
-        actions = `<span class="feedback-saved">${labels[item.feedback] || this._escape(item.feedback)}${actual}</span>`;
-      } else if (soleUser) {
-        actions = applied
-          ? `<div class="feedback-actions compactFeedback">
-              <button data-review-feedback="correct" data-review-decision="${this._escape(item.decision_id)}" data-review-actual="">Correct</button>
-              <button class="secondary" data-review-feedback="wrong_speaker" data-review-decision="${this._escape(item.decision_id)}" data-review-actual="__unknown__">Not me</button>
-              <button class="secondary" data-review-ignore="${this._escape(item.decision_id)}">Ignore</button>
-            </div>`
-          : `<div class="feedback-actions compactFeedback">
-              <button data-review-feedback="correct" data-review-decision="${this._escape(item.decision_id)}" data-review-actual="">Correctly unknown</button>
-              <button class="secondary" data-review-feedback="missed_speaker" data-review-decision="${this._escape(item.decision_id)}" data-review-actual="${this._escape(soleUser)}">That was me</button>
-              <button class="secondary" data-review-ignore="${this._escape(item.decision_id)}">Ignore</button>
-            </div>`;
-      } else {
-        actions = applied
-          ? `<div class="feedback-actions compactFeedback">
-              <button data-review-feedback="correct" data-review-decision="${this._escape(item.decision_id)}" data-review-actual="">Correct</button>
-              <button class="secondary" data-review-feedback="wrong_speaker" data-review-decision="${this._escape(item.decision_id)}" data-review-actual="__selected__">Wrong person</button>
-              <button class="secondary" data-review-ignore="${this._escape(item.decision_id)}">Ignore</button>
-            </div>`
-          : `<div class="feedback-actions compactFeedback">
-              <button data-review-feedback="correct" data-review-decision="${this._escape(item.decision_id)}" data-review-actual="">Correctly unknown</button>
-              <button class="secondary" data-review-feedback="missed_speaker" data-review-decision="${this._escape(item.decision_id)}" data-review-actual="__selected__">Should recognise speaker</button>
-              <button class="secondary" data-review-ignore="${this._escape(item.decision_id)}">Ignore</button>
-            </div>`;
+        actions = `<span class="feedback-saved">${contradictory
+          ? "Feedback needs correction before it can be used"
+          : (labels[item.feedback] || this._escape(item.feedback)) + actual}</span>
+          <details ${contradictory ? "open" : ""}><summary>Change feedback</summary>${actions}</details>`;
       }
 
       return `<div class="decision reviewDecision">
         <div class="reviewDecisionTop"><div><strong>${outcome}</strong>${when ? `<span class="decisionTime">${this._escape(when)}</span>` : ""}</div>${audio}</div>
         ${actions}
-        ${item.has_audio && item.feedback && !item.promoted_user_id && enrolled.includes(item.feedback === "correct" && item.identity_eligible ? item.user_id : item.actual_user_id) ? `<button class="secondary" data-promote-decision="${this._escape(item.decision_id)}">Add to voice profile</button>` : ""}
+        ${item.has_audio && item.feedback && !contradictory && !item.promoted_user_id && enrolled.includes(item.feedback === "correct" && item.identity_eligible ? item.user_id : item.actual_user_id) ? `<button class="secondary" data-promote-decision="${this._escape(item.decision_id)}">Add to voice profile</button>` : ""}
         ${item.promoted_user_id ? `<span class="muted">Previously added to profile training material</span>` : ""}
         <details class="decisionDiagnostics">
           <summary>Technical details</summary>
@@ -317,13 +297,6 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     }
     for (const button of this.shadowRoot.querySelectorAll("[data-review-play]")) {
       button.onclick = () => this._playReviewAudio(button.dataset.reviewPlay);
-    }
-    for (const button of this.shadowRoot.querySelectorAll("[data-review-feedback]")) {
-      button.onclick = () => this._submitReviewFeedback(
-        button.dataset.reviewDecision,
-        button.dataset.reviewFeedback,
-        button.dataset.reviewActual,
-      );
     }
     for (const button of this.shadowRoot.querySelectorAll("[data-review-ignore]")) {
       button.onclick = () => this._dismissReview(button.dataset.reviewIgnore);
@@ -529,18 +502,7 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
       }
       const intro = reviewCard.querySelector("h2 + p.muted");
       if (intro) intro.textContent = "Review the latest recognition results. The newest 10 recordings can be played back; older answers can still help recommendations.";
-      const select = reviewCard.querySelector("#feedbackUserSelect");
-      const label = reviewCard.querySelector('label[for="feedbackUserSelect"]');
-      const enrolled = Array.isArray(this._status.enrolled_users) ? this._status.enrolled_users : [];
-      if (select && enrolled.length === 1) {
-        select.hidden = true;
-        if (label) label.hidden = true;
-      } else if (select && !select.querySelector('option[value="__unknown__"]')) {
-        const option = document.createElement("option");
-        option.value = "__unknown__";
-        option.textContent = "Someone not enrolled";
-        select.appendChild(option);
-      }
+
     }
 
     const enrollmentCard = wrap.querySelector(".card");

@@ -87,21 +87,31 @@ async def websocket_review_feedback(
     msg: dict[str, Any],
 ) -> None:
     """Save review feedback, including an explicit not-enrolled actual speaker."""
+    await async_save_decision_feedback(hass, connection, msg)
+
+
+async def async_save_decision_feedback(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Enforce the same ground-truth rules on both feedback commands."""
     history = get_decision_history(hass)
     if history is None:
         connection.send_error(msg["id"], "history_unavailable", "History is unavailable")
         return
 
     feedback = msg["feedback"]
-    actual_user_id = msg.get("actual_user_id")
-    if actual_user_id == "":
-        actual_user_id = None
+    actual_user_id = None if feedback == "correct" else msg.get("actual_user_id")
 
-    if feedback == "missed_speaker" and (
-        not isinstance(actual_user_id, str) or not actual_user_id
+    if (
+        feedback == "missed_speaker" and not actual_user_id
+        or feedback == "wrong_speaker" and (
+            "actual_user_id" not in msg or actual_user_id == ""
+        )
     ):
         connection.send_error(
-            msg["id"], "actual_user_required", "Choose the speaker who should be recognised"
+            msg["id"], "actual_user_required", "Choose who actually spoke"
         )
         return
 
@@ -114,8 +124,14 @@ async def websocket_review_feedback(
             )
             return
 
-    if feedback == "correct":
-        actual_user_id = None
+    decision = history.decision(msg["decision_id"])
+    if decision is not None and feedback == "wrong_speaker" and (
+        actual_user_id is not None and actual_user_id == decision.get("user_id")
+    ):
+        connection.send_error(
+            msg["id"], "same_speaker", "Choose a voice other than the recognised speaker"
+        )
+        return
 
     if not history.add_feedback(msg["decision_id"], feedback, actual_user_id):
         connection.send_error(msg["id"], "unknown_decision", "Decision was not found")

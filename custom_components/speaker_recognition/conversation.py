@@ -342,14 +342,6 @@ class SpeakerRecognitionConversationEntity(
                         conversation_id=user_input.conversation_id,
                     )
 
-            record_live_test_result(
-                self.hass,
-                user_input.satellite_id,
-                speaker_data,
-                threshold=min_confidence,
-                identity_eligible=identity_eligible,
-            )
-
             history = get_decision_history(self.hass)
             if history is not None:
                 history.record(
@@ -405,6 +397,16 @@ class SpeakerRecognitionConversationEntity(
                     min_confidence,
                     speaker_data.utterance_sequence,
                 )
+
+            record_live_test_result(
+                self.hass,
+                user_input.satellite_id,
+                speaker_data,
+                threshold=min_confidence,
+                identity_eligible=identity_eligible,
+                conversation_checked=True,
+                identity_applied=enriched_user_id is not None,
+            )
 
         if self._proxy_setting(CONF_SPEAKER_NOTE_ENABLED, DEFAULT_SPEAKER_NOTE_ENABLED):
             user_input = await self._async_add_speaker_note(user_input)

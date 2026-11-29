@@ -26,6 +26,7 @@ class LiveTestSession:
     session_id: str
     satellite_id: str
     expires_at: float
+    expected_user_id: str | None = None
     claimed_utterance_sequence: int | None = None
 
 
@@ -55,7 +56,9 @@ async def async_get_config_entry_diagnostics(
     }
 
 
-def start_live_test(hass: HomeAssistant, satellite_id: str) -> str:
+def start_live_test(
+    hass: HomeAssistant, satellite_id: str, expected_user_id: str | None = None
+) -> str:
     """Arm a one-turn live recognition test for a selected satellite."""
     session_id = uuid4().hex
     data = _domain_data(hass)
@@ -63,6 +66,7 @@ def start_live_test(hass: HomeAssistant, satellite_id: str) -> str:
         session_id=session_id,
         satellite_id=satellite_id,
         expires_at=time.monotonic() + _LIVE_TEST_TIMEOUT,
+        expected_user_id=expected_user_id,
     )
     data.pop("live_test_result", None)
     return session_id
@@ -144,6 +148,8 @@ def record_live_test_result(
     *,
     threshold: float,
     identity_eligible: bool,
+    conversation_checked: bool = False,
+    identity_applied: bool = False,
 ) -> bool:
     """Store one correlated decision when it matches the armed live test."""
     data = _domain_data(hass)
@@ -158,6 +164,8 @@ def record_live_test_result(
         session.claimed_utterance_sequence is not None
         and session.claimed_utterance_sequence == recognition.utterance_sequence
     )
+    if session.claimed_utterance_sequence is not None and not claimed_match:
+        return False
     if satellite_id is not None:
         if satellite_id != session.satellite_id:
             return False
@@ -176,6 +184,10 @@ def record_live_test_result(
         "all_scores": recognition.all_scores,
         "threshold": threshold,
         "identity_eligible": identity_eligible,
+        "conversation_checked": conversation_checked,
+        "identity_applied": identity_applied,
+        "expected_user_id": session.expected_user_id,
+        "recognition_status": recognition.recognition_status,
         "whispering": recognition.whispering,
         "whisper_score": recognition.whisper_score,
         "whisper_available": recognition.whisper_available,
@@ -188,5 +200,6 @@ def record_live_test_result(
         "utterance_sequence": recognition.utterance_sequence,
         "stt_entity_id": recognition.stt_entity_id,
     }
-    data.pop("live_test_session", None)
+    if conversation_checked:
+        data.pop("live_test_session", None)
     return True

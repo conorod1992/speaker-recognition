@@ -184,6 +184,35 @@ class SpeakerRecognition:
             raise ValueError("Unexpected response from Speaker Recognition app")
         return data
 
+    async def async_backend_setup_error(self) -> str | None:
+        """Check the backend before the config flow asks for enrollment."""
+        try:
+            health = await self._async_get("/health")
+        except ClientResponseError as error:
+            if error.status in (401, 403):
+                return "backend_auth"
+            if error.status == 503:
+                return "backend_starting"
+            if error.status >= 500:
+                return "cannot_connect_backend"
+            return "backend_incompatible"
+        except (ClientError, OSError, asyncio.TimeoutError):
+            return "cannot_connect_backend"
+        except ValueError:
+            return "backend_incompatible"
+
+        users = health.get("enrolled_users")
+        if (
+            not isinstance(health.get("trained"), bool)
+            or not isinstance(health.get("encoder_ready"), bool)
+            or not isinstance(users, list)
+            or not all(isinstance(user, str) and user for user in users)
+        ):
+            return "backend_incompatible"
+        if health.get("status") == "degraded" or health.get("encoder_ready") is False:
+            return "backend_starting"
+        return None
+
     async def _async_read_media(self, media_content_id: str) -> bytes:
         """Resolve and read a locally selected media-source item."""
         resolved_media = await media_source.async_resolve_media(

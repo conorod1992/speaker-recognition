@@ -29,6 +29,14 @@ class CorrelatedRecognition:
     preparation_seconds: float = 0.0
     added_latency_seconds: float = 0.0
     audio_seconds: float | None = None
+    timed_out: bool = False
+
+    @property
+    def recognition_status(self) -> str:
+        """Distinguish an evaluated utterance from an unavailable result."""
+        if self.timed_out:
+            return "timeout"
+        return "evaluated" if self.candidate_user_id else "unavailable"
 
 
 _current_recognition: ContextVar[CorrelatedRecognition | None] = ContextVar(

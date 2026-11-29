@@ -31,6 +31,30 @@ from custom_components.speaker_recognition.const import (
 BACKEND_URL = "http://127.0.0.1:64123"
 
 
+@pytest.fixture(autouse=True)
+def backend_health():
+    """Serve a ready backend for the local config-flow fixture address."""
+    with patch(
+        "custom_components.speaker_recognition.recognition.SpeakerRecognition._async_get",
+        return_value={"trained": False, "enrolled_users": [], "encoder_ready": True},
+    ) as health:
+        yield health
+
+
+@pytest.mark.asyncio
+async def test_backend_must_be_ready_before_enrollment(hass, backend_health):
+    result = await _start_main_flow(hass)
+    data = {CONF_BACKEND_URL: BACKEND_URL, CONF_BACKEND_TOKEN: "test-token"}
+    backend_health.return_value = {"trained": False, "enrolled_users": [], "encoder_ready": False}
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], data)
+    assert result["step_id"] == "main"
+    assert result["errors"] == {"base": "backend_starting"}
+
+    backend_health.return_value["encoder_ready"] = True
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], data)
+    assert result["step_id"] == "enrollment_menu"
+
+
 def _write_wav(path: Path, *, frames: int = 16000) -> None:
     """Write a small valid mono 16-bit PCM WAV fixture."""
     with wave.open(str(path), "wb") as wav_file:

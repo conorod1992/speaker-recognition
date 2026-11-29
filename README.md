@@ -213,11 +213,15 @@ A browser recording cannot tell you how well a real satellite performs across
 a room, with its own microphone and acoustics. The **Live satellite test** is
 intended for that.
 
-1. Select the satellite in the Speaker Recognition panel.
-2. Select **Start live test**.
-3. Within 90 seconds, address that satellite normally using its wake word.
+1. Open **Speaker Recognition → Settings** and follow the setup checklist.
+   In **Settings → Voice assistants**, edit the assistant assigned to your
+   satellite and select the Speaker Recognition STT and Conversation proxies.
+2. Select **Open satellite test**, then choose the satellite and expected speaker.
+3. Select **Start live test** and have that person address the satellite with
+   its wake word within 90 seconds.
 4. Ask a harmless question such as **“What time is it?”** or use a reversible
-   command.
+   command. Setup is verified when both proxies handle the turn and Assist
+   applies the expected speaker's identity.
 
 The normal Assist request still runs. The test only observes the exact speaker
 recognition result from that turn.
@@ -235,6 +239,10 @@ The frontend reports information including:
 
 This distinction matters because recognition can take measurable CPU time while
 adding no perceived delay if it finishes before STT.
+
+By default, Assist waits up to **300 ms** after speech-to-text finishes and
+continues without a speaker identity if the deadline expires. You can change
+**Maximum wait for speaker identity** in each STT proxy's panel settings.
 
 ---
 

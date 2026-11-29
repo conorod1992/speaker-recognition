@@ -32,9 +32,11 @@ from .const import (
     CONF_MIN_CONFIDENCE,
     CONF_STT_ENTITY,
     DEFAULT_MIN_CONFIDENCE,
+    DEFAULT_SPEAKER_WAIT_MS,
     DOMAIN,
     ENTRY_TYPE_CONVERSATION,
     ENTRY_TYPE_MAIN,
+    effective_speaker_wait_ms,
     effective_use_basic_dsp,
 )
 from .correlation import (
@@ -109,6 +111,7 @@ async def async_setup_entry(
                 config_entry.entry_id,
                 main_entry,
                 effective_use_basic_dsp(config_entry.data, config_entry.options),
+                effective_speaker_wait_ms(config_entry.options),
             )
         ]
     )
@@ -127,6 +130,7 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
         unique_id: str,
         main_entry: ConfigEntry,
         use_basic_dsp: bool = False,
+        speaker_wait_ms: int = DEFAULT_SPEAKER_WAIT_MS,
     ) -> None:
         """Initialize the STT entity."""
         registry = er.async_get(hass)
@@ -154,6 +158,7 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
         self._stt_entity_id = stt_entity_id
         self._main_entry = main_entry
         self._use_basic_dsp = use_basic_dsp
+        self._speaker_wait_ms = speaker_wait_ms
 
         self._cached_languages: list[str] | None = None
         self._cached_formats: list[AudioFormats] | None = None
@@ -275,6 +280,8 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
         audio_seconds: float | None = None
         stt_completed_at: float | None = None
         recognition_completed_at: float | None = None
+        recognition_started_at: float | None = None
+        recognition_timed_out = False
 
         async def process_stt(buffered_stream: AsyncIterable[bytes]) -> SpeechResult:
             nonlocal stt_seconds, stt_completed_at
@@ -312,8 +319,8 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
 
         async def recognize_speaker(audio_data: bytes):
             nonlocal recognition_seconds, preparation_seconds
-            nonlocal audio_seconds, recognition_completed_at
-            recognition_started = perf_counter()
+            nonlocal audio_seconds, recognition_completed_at, recognition_started_at
+            recognition_started_at = perf_counter()
             try:
                 if (
                     metadata.format != AudioFormats.WAV
@@ -365,6 +372,7 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
                             "Failed to capture satellite enrollment audio for utterance %d",
                             utterance_sequence,
                         )
+                    return None
 
                 if recognition is None:
                     return None
@@ -393,15 +401,29 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
                 return recognition_result, whisper_result
             finally:
                 recognition_completed_at = perf_counter()
-                recognition_seconds = recognition_completed_at - recognition_started
+                recognition_seconds = recognition_completed_at - recognition_started_at
                 _LOGGER.debug(
                     "Total speaker and whisper analysis took %.3fs for utterance %d",
                     recognition_seconds,
                     utterance_sequence,
                 )
 
+        def on_recognition_timeout() -> None:
+            nonlocal recognition_timed_out, recognition_completed_at, recognition_seconds
+            recognition_timed_out = True
+            recognition_completed_at = perf_counter()
+            if recognition_started_at is not None:
+                recognition_seconds = recognition_completed_at - recognition_started_at
+
         result, analysis_result = await async_process_buffered_stream(
-            stream, process_stt, recognize_speaker
+            stream,
+            process_stt,
+            recognize_speaker,
+            # The explicitly requested recording is required for enrollment.
+            recognition_wait_seconds=(
+                None if enrollment_turn_claimed else self._speaker_wait_ms / 1000
+            ),
+            on_recognition_timeout=on_recognition_timeout,
         )
 
         added_latency_seconds = 0.0
@@ -436,6 +458,7 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
                 preparation_seconds=preparation_seconds,
                 added_latency_seconds=added_latency_seconds,
                 audio_seconds=audio_seconds,
+                timed_out=recognition_timed_out,
             )
         else:
             correlated = CorrelatedRecognition(
@@ -506,9 +529,7 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
                 "similarity": correlated.similarity,
                 "margin": correlated.margin,
                 "accepted": correlated.accepted,
-                "recognition_status": (
-                    "evaluated" if recognition_result is not None else "unavailable"
-                ),
+                "recognition_status": correlated.recognition_status,
                 "all_scores": correlated.all_scores,
                 "whispering": correlated.whispering,
                 "whisper_score": correlated.whisper_score,

@@ -8,7 +8,7 @@ from typing import Any
 
 from homeassistant.helpers.storage import Store
 
-from .calibration import _actual_user_for_engine_trial
+from .calibration import _actual_user_for_engine_trial, contradictory_feedback
 from .const import DOMAIN
 from .enrollment import _delete_paths, _managed_media_path, _sample_location, _write_wav
 from .telemetry import get_decision_history
@@ -19,7 +19,7 @@ MAX_PENDING_PROMOTIONS = 24
 
 def confirmed_user(record: dict[str, Any]) -> str | None:
     """A label, never the raw candidate, supplies the target identity."""
-    if record.get("feedback") not in ("correct", "wrong_speaker", "missed_speaker"):
+    if contradictory_feedback(record) or record.get("feedback") not in ("correct", "wrong_speaker", "missed_speaker"):
         return None
     return _actual_user_for_engine_trial(record)
 

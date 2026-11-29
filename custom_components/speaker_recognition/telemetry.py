@@ -306,7 +306,8 @@ class DecisionHistory:
             stt_entity_id=stt_entity_id,
             engine_id=engine_id,
             recognition_status=(
-                "evaluated" if data.get("recognition_status", "evaluated") == "evaluated"
+                data.get("recognition_status", "evaluated")
+                if data.get("recognition_status", "evaluated") in ("evaluated", "timeout")
                 else "unavailable"
             ),
             backend_processing_seconds=float(
@@ -360,9 +361,7 @@ class DecisionHistory:
                     "similarity": recognition.similarity,
                     "margin": recognition.margin,
                     "accepted": recognition.accepted,
-                    "recognition_status": (
-                        "evaluated" if recognition.candidate_user_id else "unavailable"
-                    ),
+                    "recognition_status": recognition.recognition_status,
                     "identity_eligible": identity_eligible,
                     "threshold": threshold,
                     "all_scores": dict(recognition.all_scores),
@@ -408,9 +407,7 @@ class DecisionHistory:
             audio_seconds=recognition.audio_seconds,
             utterance_sequence=recognition.utterance_sequence,
             stt_entity_id=recognition.stt_entity_id,
-            recognition_status=(
-                "evaluated" if recognition.candidate_user_id else "unavailable"
-            ),
+            recognition_status=recognition.recognition_status,
             engine_id=recognition.engine_id,
             backend_processing_seconds=recognition.backend_processing_seconds,
         )
@@ -509,6 +506,13 @@ class DecisionHistory:
     def labelled(self) -> list[dict[str, Any]]:
         """Return all explicitly labelled decisions in chronological order."""
         return [dict(item) for item in self._records if item.get("feedback")]
+
+    def decision(self, decision_id: str) -> dict[str, Any] | None:
+        """Look up the stored decision before applying a review label."""
+        for item in reversed(self._records):
+            if item.get("decision_id") == decision_id:
+                return dict(item)
+        return None
 
     def add_feedback(
         self, decision_id: str, feedback: str, actual_user_id: str | None

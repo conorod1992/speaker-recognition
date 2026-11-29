@@ -19,6 +19,9 @@ async def async_process_buffered_stream(
     stream: AsyncIterable[bytes],
     stt_handler: Callable[[AsyncIterable[bytes]], Awaitable[SttResultT]],
     recognition_handler: Callable[[bytes], Awaitable[RecognitionResultT]],
+    *,
+    recognition_wait_seconds: float | None = None,
+    on_recognition_timeout: Callable[[], None] | None = None,
 ) -> tuple[SttResultT, RecognitionResultT | None]:
     """Feed STT immediately and start recognition when input reaches EOF.
 
@@ -81,4 +84,15 @@ async def async_process_buffered_stream(
         # recognition task so it can safely skip an incomplete utterance.
         stream_finished.set()
 
+    if recognition_wait_seconds is not None:
+        try:
+            await asyncio.wait((recognition_task,), timeout=recognition_wait_seconds)
+        except asyncio.CancelledError:
+            recognition_task.cancel()
+            raise
+        if not recognition_task.done():
+            recognition_task.cancel()
+            if on_recognition_timeout is not None:
+                on_recognition_timeout()
+            return stt_result, None
     return stt_result, await recognition_task

@@ -67,8 +67,7 @@ def test_legacy_feedback_api_remains_registered_for_compatibility() -> None:
 
     assert '"wrong_speaker"' in source
     assert '"missed_speaker"' in source
-    assert '"actual_user_required"' in source
-    assert '"unknown_user"' in source
+    assert "await async_save_decision_feedback(hass, connection, msg)" in source
     assert 'f"{DOMAIN}/decision_history"' in source
     assert 'f"{DOMAIN}/decision_feedback"' in source
 
@@ -92,10 +91,10 @@ def test_frontend_uses_compact_playable_review_workflow() -> None:
     assert "Review the latest recognition results" in calibration
     assert "▶ Play recording" in calibration
     assert "<summary>Technical details</summary>" in calibration
-    assert "Correctly unknown" in calibration
-    assert "That was me" in calibration
-    assert "Not me" in calibration
-    assert 'data-review-ignore=' in calibration
+    assert "_renderFeedbackActions" in calibration
+    assert "Correctly unknown" in source
+    assert "Someone not enrolled" in source
+    assert 'data-review-ignore=' in source
     assert "Recognition result ignored." in calibration
 
 

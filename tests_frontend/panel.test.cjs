@@ -23,7 +23,6 @@ function setup(t, evaluation = false) {
     satellites: [], enrollment_satellites: [], phrases: ["A", "B", "C", "D", "E", "F"], minimum_samples: 5,
   };
   p._userId = "alice";
-  p._feedbackUserId = "alice";
   p._settings = {
     main: { entry_id: "main", backend_url: "http://backend:8099", acceptance_thresholds: { min_similarity: .55, min_margin: .05 } },
     stt_entries: [], conversation_entries: [{ entry_id: "conversation", conversation_entity: "conversation.source", conversation_options: ["conversation.source"], min_confidence: .73 }],
@@ -102,18 +101,56 @@ for (const failure of ["short", "denied"]) {
   });
 }
 
-test("feedback selector and submitted ground truth agree after rerender", async t => {
+test("wrong-person feedback requires an explicit per-decision speaker", async t => {
   const { p, w } = setup(t);
-  const select = p.shadowRoot.getElementById("feedbackUserSelect");
+  p._history = { decisions: [
+    { decision_id: "first", identity_eligible: true, user_id: "alice" },
+    { decision_id: "second", identity_eligible: true, user_id: "bob" },
+  ] };
+  p._panelSection = "calibration";
+  p._render();
+  const card = () => p.shadowRoot.querySelector('[data-feedback-card="first"]');
+  const select = card().querySelector("select");
+  assert.equal(select.value, "");
+  assert.equal(select.querySelector('option[value="alice"]'), null);
+  assert.equal(card().querySelector('[data-feedback="wrong_speaker"]').disabled, true);
   select.value = "__unknown__";
   select.dispatchEvent(new w.Event("change", { bubbles: true }));
   p._render();
-  assert.equal(p.shadowRoot.getElementById("feedbackUserSelect").value, "__unknown__");
+  assert.equal(card().querySelector("select").value, "__unknown__");
+  assert.equal(p.shadowRoot.querySelector('[data-feedback-card="second"] select').value, "");
   const sent = [];
   p._call = async message => { sent.push(message); return {}; };
   p._refreshHistory = async () => {};
-  await p._submitReviewFeedback("decision", "wrong_speaker", "__selected__");
+  card().querySelector('[data-feedback="wrong_speaker"]').click();
+  assert.equal(sent[0].type, "speaker_recognition/review_feedback");
+  assert.equal(sent[0].decision_id, "first");
   assert.equal(sent[0].actual_user_id, null);
+});
+
+test("setup requires evidence from the conversation proxy", t => {
+  const { p } = setup(t);
+  p._panelSection = "settings";
+  p._settings.stt_entries = [{ entry_id: "stt", stt_entity: "stt.source" }];
+  p._status.backend_loaded = true;
+  p._status.backend_profiles = ["alice"];
+  p._status.satellites = [{ entity_id: "assist_satellite.kitchen", available: true }];
+  p._status.live_test_result = {
+    user_id: "alice", identity_eligible: true, expected_user_id: "alice",
+    satellite_id: "assist_satellite.kitchen",
+  };
+  p._render();
+  const setupStatus = () => p.shadowRoot.getElementById("setupReadiness").textContent;
+  assert.match(setupStatus(), /○ Satellite test recognised/);
+  p.shadowRoot.getElementById("openSetupLiveTest").click();
+  assert.equal(p._panelSection, "recognition");
+  p._status.live_test_result.conversation_checked = true;
+  p._status.live_test_result.identity_applied = true;
+  p._render();
+  assert.match(setupStatus(), /✓ Satellite test recognised/);
+  p._status.live_test_result.expected_user_id = "bob";
+  p._render();
+  assert.match(setupStatus(), /○ Satellite test recognised/);
 });
 
 test("quality refresh preserves settings draft, caret, focus, and disclosure", t => {
