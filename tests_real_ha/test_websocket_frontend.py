@@ -166,6 +166,7 @@ async def test_settings_websocket_returns_effective_entries_without_secret(
             "stt_entity": "stt.source",
             "stt_options": ["stt.source"],
             "use_basic_dsp": True,
+            "speaker_wait_ms": 300,
         }
     ]
     assert len(result["conversation_entries"]) == 1
