@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import AsyncIterable
 import logging
 from time import perf_counter
@@ -44,15 +43,14 @@ from .correlation import (
     clear_correlated_recognition,
     set_correlated_recognition,
 )
-from .diagnostics import claim_live_test_turn, record_live_test_result
+from .diagnostics import claim_live_test_turn, record_live_test_result, schedule_whisper_analysis
 from .enrollment import (
     async_capture_claimed_satellite_sample,
     claim_satellite_enrollment_turn,
 )
-from .recognition import SpeakerRecognition
+from .recognition import InsufficientSpeechError, SpeakerRecognition
 from .stream import async_process_buffered_stream
 from .streaming_enhancement import async_enhance_stt_stream
-from .whisper import WhisperDetection, detect_whisper
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -282,6 +280,7 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
         recognition_completed_at: float | None = None
         recognition_started_at: float | None = None
         recognition_timed_out = False
+        insufficient_speech = False
 
         async def process_stt(buffered_stream: AsyncIterable[bytes]) -> SpeechResult:
             nonlocal stt_seconds, stt_completed_at
@@ -318,7 +317,7 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
                 )
 
         async def recognize_speaker(audio_data: bytes):
-            nonlocal recognition_seconds, preparation_seconds
+            nonlocal recognition_seconds, preparation_seconds, insufficient_speech
             nonlocal audio_seconds, recognition_completed_at, recognition_started_at
             recognition_started_at = perf_counter()
             try:
@@ -344,6 +343,8 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
                     int(metadata.channel),
                 )
                 preparation_seconds = perf_counter() - preparation_started
+                if sample_rate <= 0:
+                    return None
                 audio_seconds = len(pcm_audio) / (sample_rate * 2)
                 _LOGGER.debug(
                     "Prepared recognition audio in %.3fs for utterance %d",
@@ -377,33 +378,16 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
                 if recognition is None:
                     return None
 
-                async def analyze_whisper() -> WhisperDetection:
-                    try:
-                        return await self.hass.async_add_executor_job(
-                            detect_whisper,
-                            pcm_audio,
-                            sample_rate,
-                        )
-                    except Exception:
-                        _LOGGER.exception(
-                            "Whisper detection failed for utterance %d",
-                            utterance_sequence,
-                        )
-                        return WhisperDetection(False, 0.0, False)
-
-                recognition_result, whisper_result = await asyncio.gather(
-                    recognition.async_recognize(
-                        pcm_audio,
-                        sample_rate=sample_rate,
-                    ),
-                    analyze_whisper(),
-                )
-                return recognition_result, whisper_result
+                try:
+                    return await recognition.async_recognize(pcm_audio, sample_rate=sample_rate)
+                except InsufficientSpeechError:
+                    insufficient_speech = True
+                    return None
             finally:
                 recognition_completed_at = perf_counter()
                 recognition_seconds = recognition_completed_at - recognition_started_at
                 _LOGGER.debug(
-                    "Total speaker and whisper analysis took %.3fs for utterance %d",
+                    "Speaker analysis took %.3fs for utterance %d",
                     recognition_seconds,
                     utterance_sequence,
                 )
@@ -415,7 +399,7 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
             if recognition_started_at is not None:
                 recognition_seconds = recognition_completed_at - recognition_started_at
 
-        result, analysis_result = await async_process_buffered_stream(
+        result, recognition_result = await async_process_buffered_stream(
             stream,
             process_stt,
             recognize_speaker,
@@ -430,10 +414,14 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
         if stt_completed_at is not None and recognition_completed_at is not None:
             added_latency_seconds = max(0.0, recognition_completed_at - stt_completed_at)
 
-        recognition_result = None
-        whisper_result = WhisperDetection(False, 0.0, False)
-        if analysis_result is not None:
-            recognition_result, whisper_result = analysis_result
+        prepared_audio = domain_data.get("utterance_audio", {}).get(utterance_sequence)
+        whisper_pending = bool(
+            recognition is not None and not enrollment_turn_claimed
+            and not insufficient_speech and prepared_audio
+            and schedule_whisper_analysis(
+                self.hass, utterance_sequence, self.entity_id, *prepared_audio
+            )
+        )
 
         if recognition_result is None:
             _LOGGER.debug(
@@ -450,15 +438,14 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
                 all_scores={},
                 stt_entity_id=self.entity_id,
                 utterance_sequence=utterance_sequence,
-                whispering=whisper_result.whispering,
-                whisper_score=whisper_result.score,
-                whisper_available=whisper_result.available,
+                whisper_pending=whisper_pending,
                 stt_seconds=stt_seconds,
                 recognition_seconds=recognition_seconds,
                 preparation_seconds=preparation_seconds,
                 added_latency_seconds=added_latency_seconds,
                 audio_seconds=audio_seconds,
                 timed_out=recognition_timed_out,
+                insufficient_speech=insufficient_speech,
             )
         else:
             correlated = CorrelatedRecognition(
@@ -471,9 +458,7 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
                 all_scores=recognition_result.all_scores,
                 stt_entity_id=self.entity_id,
                 utterance_sequence=utterance_sequence,
-                whispering=whisper_result.whispering,
-                whisper_score=whisper_result.score,
-                whisper_available=whisper_result.available,
+                whisper_pending=whisper_pending,
                 stt_seconds=stt_seconds,
                 recognition_seconds=recognition_seconds,
                 preparation_seconds=preparation_seconds,
@@ -484,7 +469,7 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
             _LOGGER.info(
                 "Speaker recognition decision - User: %s, Candidate: %s, "
                 "Similarity: %.3f, Margin: %s, Accepted: %s, "
-                "Whispering: %s (%.2f), Recognition: %.3fs, "
+                "Recognition: %.3fs, "
                 "Added Assist latency: %.3fs, All scores: %s",
                 recognition_result.user_id,
                 recognition_result.candidate_user_id,
@@ -495,8 +480,6 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
                     else "n/a"
                 ),
                 recognition_result.accepted,
-                whisper_result.whispering,
-                whisper_result.score,
                 recognition_seconds,
                 added_latency_seconds,
                 {
@@ -534,6 +517,7 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
                 "whispering": correlated.whispering,
                 "whisper_score": correlated.whisper_score,
                 "whisper_available": correlated.whisper_available,
+                "whisper_pending": correlated.whisper_pending,
                 "entity_id": self.entity_id,
                 "utterance_sequence": utterance_sequence,
                 "stt_seconds": stt_seconds,

@@ -48,12 +48,30 @@ def _audio_input() -> AudioInput:
 def recognizer_module(monkeypatch: pytest.MonkeyPatch):
     """Load recognizer without initializing the real Torch encoder."""
     monkeypatch.setattr(resemblyzer, "VoiceEncoder", _DummyEncoder)
+    monkeypatch.setattr(resemblyzer, "preprocess_wav", lambda wav, **_: wav)
     module_path = Path(__file__).parents[1] / "speaker_recognition" / "recognizer.py"
     spec = importlib.util.spec_from_file_location("decision_recognizer_module", module_path)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def test_preview_reports_empty_preprocessed_audio_without_scoring(
+    recognizer_module, tmp_path, monkeypatch
+):
+    from speaker_recognition.engines import InsufficientSpeechError
+
+    recognizer = _recognizer(recognizer_module, tmp_path)
+    monkeypatch.setattr(resemblyzer, "preprocess_wav", lambda wav, **_: wav[:0])
+    with pytest.raises(InsufficientSpeechError, match="No speech remained"):
+        recognizer._embed_audio(_audio_input())
+    preview = recognizer.enrollment_quality(TrainingRequest(
+        voice_samples=[VoiceSample(user="alice", audio=_audio_input())],
+    ))
+    assert preview.consistency is None
+    assert preview.samples[0].assessment == "insufficient_speech"
+    assert preview.samples[0].sample_index == 1
 
 
 def _recognizer(recognizer_module, tmp_path: Path):

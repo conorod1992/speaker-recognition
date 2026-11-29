@@ -113,6 +113,7 @@ class _SequenceEncoder:
 @pytest.fixture
 def recognizer_factory(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setattr(resemblyzer, "VoiceEncoder", _DummyEncoder)
+    monkeypatch.setattr(resemblyzer, "preprocess_wav", lambda wav, **_: wav)
     module_path = Path(__file__).parents[1] / "speaker_recognition" / "recognizer.py"
     spec = importlib.util.spec_from_file_location("test_recognizer_module", module_path)
     assert spec and spec.loader

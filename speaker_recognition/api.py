@@ -17,6 +17,7 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from speaker_recognition.const import MAX_REQUEST_BODY_BYTES
+from speaker_recognition.engines import InsufficientSpeechError
 from speaker_recognition.models import (
     ErrorResponse,
     EnrollmentQualityResult,
@@ -379,6 +380,11 @@ def recognize(request: RecognitionRequest) -> RecognitionResult:
     try:
         try:
             result = recognizer.recognize(request)
+        except InsufficientSpeechError as error:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "insufficient_speech", "message": str(error)},
+            ) from error
         except (ValueError, RuntimeError) as error:
             _LOGGER.error("Recognition error: %s", error)
             raise HTTPException(status_code=400, detail=str(error)) from error

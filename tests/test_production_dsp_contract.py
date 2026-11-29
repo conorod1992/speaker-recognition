@@ -29,8 +29,8 @@ def test_dsp_only_wraps_downstream_stt_not_speaker_or_whisper_analysis() -> None
     assert "source_entity.async_process_audio_stream(\n                    metadata, stt_stream" in stt
     assert "prepare_live_pcm,\n                    audio_data" in stt
     assert "recognition = self.recognition" in stt
-    assert "recognition.async_recognize(\n                        pcm_audio" in stt
-    assert "detect_whisper,\n                            pcm_audio" in stt
+    assert "recognition.async_recognize(pcm_audio, sample_rate=sample_rate)" in stt
+    assert "self.hass, utterance_sequence, self.entity_id, *prepared_audio" in stt
 
 
 def test_rnnoise_is_not_invoked_or_exposed_by_live_diagnostics() -> None:

@@ -36,7 +36,7 @@ def test_enrollment_surface_explains_active_profile_and_progress() -> None:
     assert "Record at least ${minimum} of the ${total} phrases below." in source
     assert 'button.classList.toggle("active", index === this._sampleIndex)' in source
     assert "aria-current" in source
-    assert 'commit.textContent = enrolled ? "Update voice profile" : "Create voice profile"' in source
+    assert 'commit.textContent = replacing ? "Train with replacement"' in source
     assert ">Retraining<" not in source
 
 

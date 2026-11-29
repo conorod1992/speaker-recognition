@@ -8,6 +8,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
     this._userId = "";
     this._feedbackSelections = new Map();
     this._sampleIndex = 0;
+    this._replacementIndex = null;
     this._satelliteId = "";
     this._liveSatelliteId = "";
     this._liveTestSessionId = "";
@@ -16,6 +17,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
     this._recordingPending = false;
     this._recordingGeneration = 0;
     this._lastWav = null;
+    this._lastTrainedUserId = null;
     this._message = "";
     this._liveMessage = "";
     this._historyMessage = "";
@@ -67,6 +69,12 @@ class SpeakerRecognitionPanel extends HTMLElement {
       if (!this._userId && this._status.users.length) {
         this._userId = this._status.users[0].id;
         this._sampleIndex = this._nextIncompleteSample(-1);
+      }
+      const replacement = this._status.replacement_drafts?.[this._userId];
+      if (replacement != null && this._replacementIndex !== replacement) {
+        this._replacementIndex = replacement;
+        this._sampleIndex = 0;
+        this._lastWav = null;
       }
       const enrollmentSatellites = this._status.enrollment_satellites || this._status.satellites || [];
       if (!this._satelliteId && enrollmentSatellites.length) {
@@ -245,6 +253,23 @@ class SpeakerRecognitionPanel extends HTMLElement {
     audio.play();
   }
 
+  async _importWav(file) {
+    if (!file || this._busy || this._recordingPending || this._recording) return;
+    this._lastWav = null;
+    const target = [this._userId, this._sampleIndex, this._replacementIndex];
+    try {
+      if (file.size > 16 * 1024 * 1024) throw new Error("WAV file exceeds the 16 MiB upload limit");
+      const wav = await file.arrayBuffer();
+      if (!this.isConnected || target.some((value, index) =>
+        value !== [this._userId, this._sampleIndex, this._replacementIndex][index])) return;
+      this._lastWav = new Uint8Array(wav);
+      this._message = "WAV loaded. Play it back or choose Use this recording to save it.";
+    } catch (err) {
+      this._message = this._errorText(err);
+    }
+    this._render();
+  }
+
   async _useRecording() {
     if (!this._lastWav || !this._userId || this._recordingPending || this._recording) return;
     this._busy = true;
@@ -257,6 +282,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
         type: "speaker_recognition/stage_sample",
         user_id: this._userId,
         sample_index: savedIndex,
+        ...(this._replacementIndex == null ? {} : { replacement_index: this._replacementIndex }),
         wav_base64: this._bytesToBase64(this._lastWav),
       });
       const warnings = [];
@@ -266,7 +292,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
         (warnings.length ? `. Note: ${warnings.join(" and ")}.` : ".");
       this._lastWav = null;
       await this._refresh(true);
-      this._sampleIndex = this._nextIncompleteSample(savedIndex);
+      if (this._replacementIndex == null) this._sampleIndex = this._nextIncompleteSample(savedIndex);
     } catch (err) {
       this._message = this._errorText(err);
     } finally {
@@ -287,6 +313,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
         user_id: this._userId,
         satellite_id: this._satelliteId,
         sample_index: this._sampleIndex,
+        ...(this._replacementIndex == null ? {} : { replacement_index: this._replacementIndex }),
       });
       this._pollForSatelliteCapture(this._sampleIndex, started.session_id);
     } catch (err) {
@@ -305,7 +332,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
       if (completed.includes(sessionId)) {
         this._busy = false;
         this._message = `Sample ${index + 1} captured from the satellite.`;
-        this._sampleIndex = this._nextIncompleteSample(index);
+        if (this._replacementIndex == null) this._sampleIndex = this._nextIncompleteSample(index);
         this._render();
         return;
       }
@@ -330,6 +357,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
         user_id: this._userId,
       });
       this._lastWav = null;
+      this._replacementIndex = null;
       this._message = `${result.discarded} unfinished recording(s) discarded. Active profile unchanged.`;
       await this._refresh(true);
     } catch (err) {
@@ -349,8 +377,12 @@ class SpeakerRecognitionPanel extends HTMLElement {
         type: "speaker_recognition/commit_enrollment",
         user_id: this._userId,
       });
-      this._message = `${result.samples} samples committed. Your voice profile is being updated.`;
-      setTimeout(() => this._refresh(true), 1500);
+      this._message = this._replacementIndex == null
+        ? `${result.samples} samples committed. Your voice profile is ready.`
+        : "Recording replaced. Your updated voice profile is ready.";
+      this._lastTrainedUserId = this._userId;
+      this._replacementIndex = null;
+      await this._refresh(true);
     } catch (err) {
       this._message = this._errorText(err);
     } finally {
@@ -412,10 +444,13 @@ class SpeakerRecognitionPanel extends HTMLElement {
     if (this._livePollTimer) clearTimeout(this._livePollTimer);
     const started = Date.now();
     const poll = async () => {
+      if (!this.isConnected || this._liveTestSessionId !== sessionId) return;
       await this._refresh(true);
+      if (!this.isConnected || this._liveTestSessionId !== sessionId) return;
       const result = this._status?.live_test_result;
       const matched = result?.session_id === sessionId;
       if (matched && result.conversation_checked) {
+        const wasBusy = this._liveBusy;
         this._liveBusy = false;
         this._liveMessage = result.identity_applied
           ? (result.expected_user_id && result.expected_user_id !== result.user_id
@@ -423,9 +458,13 @@ class SpeakerRecognitionPanel extends HTMLElement {
             : "Both proxies worked and applied the voice identity shown below.")
           : result.recognition_status === "timeout"
             ? "Both proxies worked, but identification took too long. Try again before adjusting settings."
-            : "Both proxies worked. Try a longer command in your normal voice and check your enrollment if it still misses.";
-        await this._refreshHistory(true);
+            : result.recognition_status === "insufficient_speech"
+              ? "Both proxies worked, but there was insufficient speech. Try speaking clearly into the satellite."
+              : "Both proxies worked. Try a longer command in your normal voice and check your enrollment if it still misses.";
+        if (wasBusy) await this._refreshHistory(true);
         this._render();
+        if (result.whisper_pending && Date.now() - started < 90000 && this.isConnected
+          && this._liveTestSessionId === sessionId) this._livePollTimer = setTimeout(poll, 1000);
         return;
       }
       if (Date.now() - started > 90000) {
@@ -488,6 +527,8 @@ class SpeakerRecognitionPanel extends HTMLElement {
         ? (this._liveBusy ? "Speech-to-text proxy verified. Waiting for the conversation proxy." : "Speech-to-text proxy verified. Conversation proxy still needs verification.")
         : result.recognition_status === "timeout"
           ? "Speaker identity timed out"
+          : result.recognition_status === "insufficient_speech"
+            ? "Insufficient speech"
           : result.identity_eligible
             ? "Speaker matched, but no voice identity was applied"
             : "No speaker was confidently recognised";
@@ -564,9 +605,9 @@ class SpeakerRecognitionPanel extends HTMLElement {
     if (quality.state === "analyzing") return `<p class="muted">Checking this recording…</p>`;
     if (quality.state === "unavailable") return `<p class="muted">This recording was saved. The optional quality check is temporarily unavailable.</p>`;
     const sampleLabel = index => Number(index) < 6 ? `Phrase ${Number(index) + 1}` : `Confirmed recording ${Number(index) - 5}`;
-    const labels = {good: "Looks good", inconsistent: "Sounds different from the others — consider recording it again", insufficient_evidence: "More recordings needed before this can be checked"};
+    const labels = {good: "Looks good", inconsistent: "Sounds different from the others — consider recording it again", insufficient_evidence: "More recordings needed before this can be checked", insufficient_speech: "Insufficient speech — record this sample again"};
     const items = Object.entries(quality.samples || {});
-    const warnings = items.filter(([, item]) => item.assessment === "inconsistent");
+    const warnings = items.filter(([, item]) => ["inconsistent", "insufficient_speech"].includes(item.assessment));
     return `<div class="result">
       <strong>${warnings.length ? "Some recordings may need another try" : "Recording quality check"}</strong>
       ${items.map(([index, item]) => `<p>${sampleLabel(index)}: ${labels[item.assessment] || "Could not check"}</p>`).join("")}
@@ -585,6 +626,10 @@ class SpeakerRecognitionPanel extends HTMLElement {
     const promoted = (s?.promoted_samples || []).filter(item => item.user === this._userId);
     const staged = this._stagedIndexes();
     const minimum = s ? s.minimum_samples : 5;
+    const replacing = this._replacementIndex != null;
+    const clips = s?.profile_clips?.[this._userId] || [];
+    const quality = s?.enrollment_quality?.[this._userId]?.samples || {};
+    const invalidDraft = staged.some(index => quality[index]?.assessment === "insufficient_speech");
     const micAvailable = this._canUseMicrophone();
     const enrollmentSatellites = s ? (s.enrollment_satellites || s.satellites || []) : [];
     const liveResult = s ? s.live_test_result : null;
@@ -634,8 +679,12 @@ class SpeakerRecognitionPanel extends HTMLElement {
             <label for="userSelect">User</label>
             <select id="userSelect">${s.users.map(u => `<option value="${u.id}" ${u.id === this._userId ? "selected" : ""}>${this._escape(u.name)}</option>`).join("")}</select>
             ${this._renderEnrollmentQuality()}
-            <div class="samples">${s.phrases.map((_, i) => `<button class="sample ${staged.includes(i) ? "done" : "secondary"}" data-sample="${i}">${i + 1}${staged.includes(i) ? " ✓" : ""}</button>`).join("")}</div>
+            ${clips.length && !staged.length && !replacing ? `<label>Replace one profile recording <select id="replaceSampleSelect" ${this._busy ? "disabled" : ""}><option value="">Choose a recording</option>${clips.map(clip => `<option value="${Number(clip.index)}">${Number(clip.index) + 1}. ${this._escape(clip.phrase || "Recording")}</option>`).join("")}</select></label>` : ""}
+            ${replacing
+              ? `<p><strong>Replacing recording ${this._replacementIndex + 1}</strong> ${staged.length ? "" : '<button class="secondary" id="cancelReplaceBtn">Cancel replacement</button>'}</p>`
+              : `<div class="samples">${s.phrases.map((_, i) => `<button class="sample ${staged.includes(i) ? "done" : "secondary"}" data-sample="${i}">${i + 1}${staged.includes(i) ? " ✓" : ""}</button>`).join("")}</div>`}
             <div class="phrase"><strong>Phrase ${this._sampleIndex + 1}:</strong><br>${this._escape(phrase)}</div>
+            <label>Import WAV <input type="file" id="importEnrollmentWav" accept=".wav,audio/wav" ${this._busy || this._recordingPending || this._recording ? "disabled" : ""}></label>
             <h3>Record with this device</h3>
             ${micAvailable ? `<div class="row">
               ${this._recording ? `<button id="stopBtn">Stop recording (maximum 30 seconds)</button>` : `<button id="recordBtn" ${this._busy || this._recordingPending ? "disabled" : ""}>${this._recordingPending ? "Waiting for microphone…" : "Start recording"}</button>`}
@@ -645,8 +694,9 @@ class SpeakerRecognitionPanel extends HTMLElement {
             ${enrollmentSatellites.length ? `<div class="row"><select id="satelliteSelect" aria-label="Enrollment voice satellite">${enrollmentSatellites.map(x => `<option value="${x.entity_id}" ${x.entity_id === this._satelliteId ? "selected" : ""}>${this._escape(x.name || x.entity_id)}${x.available ? "" : " (unavailable)"}</option>`).join("")}</select><button id="satelliteBtn" ${this._busy ? "disabled" : ""}>Prompt satellite</button></div>` : `<p class="muted">No compatible voice satellite is available.</p>`}
             <p class="muted">Only your response to the selected satellite will be recorded.</p>
             ${s.profile_promoted_counts?.[this._userId] ? `<p class="muted">Current profile includes ${s.profile_promoted_counts[this._userId]} confirmed real-world recording(s).</p>` : ""}
-            ${promoted.length ? `<div class="result"><strong>Confirmed real-world recordings: ${promoted.length}</strong><p>These confirmed recordings can be used to improve the voice profile. The current profile keeps working until the update succeeds.</p><button id="trainPromotedBtn" ${this._busy || staged.length ? "disabled" : ""}>Update with confirmed recordings</button><button id="discardPromotedBtn" class="secondary" ${this._busy ? "disabled" : ""}>Discard recordings</button>${staged.length ? `<p>Finish recording the selected phrases first.</p>` : ""}</div>` : ""}
-            <div class="row"><button id="commitBtn" ${staged.length < minimum || this._busy ? "disabled" : ""}>Train with ${staged.length} staged sample${staged.length === 1 ? "" : "s"}</button><span class="muted">Minimum ${minimum}; up to ${s.phrases.length}.</span>${staged.length ? `<button class="secondary" id="discardStagedBtn" ${this._busy ? "disabled" : ""}>Discard unfinished recordings</button>` : ""}</div>
+            ${promoted.length && !replacing ? `<div class="result"><strong>Confirmed real-world recordings: ${promoted.length}</strong><p>These confirmed recordings can be used to improve the voice profile. The current profile keeps working until the update succeeds.</p><button id="trainPromotedBtn" ${this._busy || staged.length ? "disabled" : ""}>Update with confirmed recordings</button><button id="discardPromotedBtn" class="secondary" ${this._busy ? "disabled" : ""}>Discard recordings</button>${staged.length ? `<p>Finish recording the selected phrases first.</p>` : ""}</div>` : ""}
+            <div class="row"><button id="commitBtn" ${staged.length < (replacing ? 1 : minimum) || invalidDraft || this._busy ? "disabled" : ""}>${replacing ? "Train with replacement" : `Train with ${staged.length} staged sample${staged.length === 1 ? "" : "s"}`}</button><span class="muted">${replacing ? "The other recordings will be kept." : `Minimum ${minimum}; up to ${s.phrases.length}.`}</span>${staged.length ? `<button class="secondary" id="discardStagedBtn" ${this._busy ? "disabled" : ""}>Discard unfinished recordings</button>` : ""}</div>
+            ${this._lastTrainedUserId === this._userId && liveSatellites.length ? '<button class="secondary" id="testTrainedVoice">Test this voice on a satellite</button>' : ""}
             ${this._message ? `<div class="message" role="status" aria-live="polite">${this._escape(this._message)}</div>` : ""}
           </div>
           <div class="card">
@@ -695,7 +745,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
     }
     for (const node of previousNodes) node.remove();
     if (this._recording || this._recordingPending) {
-      for (const control of this.shadowRoot.querySelectorAll("#userSelect, [data-sample]")) control.disabled = true;
+      for (const control of this.shadowRoot.querySelectorAll("#userSelect, [data-sample], #replaceSampleSelect, #cancelReplaceBtn")) control.disabled = true;
     }
     this._restoreViewState(viewState);
     this._bindEvents();
@@ -739,13 +789,27 @@ class SpeakerRecognitionPanel extends HTMLElement {
     if ($("retryStatusBtn")) $("retryStatusBtn").onclick = () => this._refresh();
     if ($("userSelect")) $("userSelect").onchange = (e) => {
       this._userId = e.target.value;
-      this._sampleIndex = this._nextIncompleteSample(-1);
+      this._replacementIndex = this._status.replacement_drafts?.[this._userId] ?? null;
+      this._sampleIndex = this._replacementIndex == null ? this._nextIncompleteSample(-1) : 0;
       this._lastWav = null;
       this._render();
     };
     if ($("satelliteSelect")) $("satelliteSelect").onchange = (e) => { this._satelliteId = e.target.value; };
     if ($("liveSatelliteSelect")) $("liveSatelliteSelect").onchange = (e) => { this._liveSatelliteId = e.target.value; };
     if ($("recordBtn")) $("recordBtn").onclick = () => this._startRecording();
+    if ($("importEnrollmentWav")) $("importEnrollmentWav").onchange = event => this._importWav(event.target.files[0]);
+    if ($("replaceSampleSelect")) $("replaceSampleSelect").onchange = event => {
+      if (!event.target.value) return;
+      this._replacementIndex = Number(event.target.value);
+      this._sampleIndex = 0;
+      this._lastWav = null;
+      this._render();
+    };
+    if ($("cancelReplaceBtn")) $("cancelReplaceBtn").onclick = () => {
+      this._replacementIndex = null;
+      this._lastWav = null;
+      this._render();
+    };
     if ($("stopBtn")) $("stopBtn").onclick = () => this._stopRecording();
     if ($("playBtn")) $("playBtn").onclick = () => this._playRecording();
     if ($("useBtn")) $("useBtn").onclick = () => this._useRecording();

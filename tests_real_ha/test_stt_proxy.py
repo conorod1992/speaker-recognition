@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterable
 from unittest.mock import patch
 
@@ -30,6 +31,7 @@ from custom_components.speaker_recognition.correlation import (
 )
 from custom_components.speaker_recognition.recognition import RecognitionResult
 from custom_components.speaker_recognition.stt import SpeakerRecognitionSTTEntity
+from custom_components.speaker_recognition.whisper import WhisperDetection
 
 
 SOURCE_ENTITY_ID = "stt.test_source"
@@ -284,6 +286,45 @@ async def test_stt_proxy_correlates_recognized_user_with_exact_turn(
     assert correlated.accepted is True
     assert correlated.candidate_user_id == user.id
     assert correlated.utterance_sequence == 1
+
+
+@pytest.mark.asyncio
+async def test_whisper_follows_the_correlated_identity_without_blocking_stt(hass, monkeypatch):
+    main = _main_entry(hass)
+    main.runtime_data = FakeRecognition(None)
+    entity = _proxy_entity(hass, main)
+    from custom_components.speaker_recognition import diagnostics
+
+    release = asyncio.Event()
+    original = hass.async_add_executor_job
+
+    async def executor(target, *args):
+        if target is diagnostics.detect_whisper:
+            await release.wait()
+            return WhisperDetection(True, 0.9, True)
+        return await original(target, *args)
+
+    monkeypatch.setattr(hass, "async_add_executor_job", executor)
+    completed = hass.loop.create_future()
+    hass.bus.async_listen_once(
+        "speaker_recognition_whisper_detected", lambda event: completed.set_result(event.data)
+    )
+    try:
+        with patch(
+            "custom_components.speaker_recognition.stt.async_get_speech_to_text_entity",
+            return_value=FakeSourceSTT(),
+        ):
+            async with asyncio.timeout(1):
+                result = await entity.async_process_audio_stream(_metadata(), _audio_stream())
+        assert result.text == "hello from source"
+        correlated = take_correlated_recognition()
+        assert correlated is not None and correlated.whisper_pending
+        assert not completed.done()
+    finally:
+        release.set()
+    event = await asyncio.wait_for(completed, 1)
+    assert event["utterance_sequence"] == correlated.utterance_sequence
+    assert event["whispering"] is True
 
 
 @pytest.mark.asyncio

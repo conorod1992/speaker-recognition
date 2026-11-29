@@ -30,12 +30,16 @@ class CorrelatedRecognition:
     added_latency_seconds: float = 0.0
     audio_seconds: float | None = None
     timed_out: bool = False
+    insufficient_speech: bool = False
+    whisper_pending: bool = False
 
     @property
     def recognition_status(self) -> str:
         """Distinguish an evaluated utterance from an unavailable result."""
         if self.timed_out:
             return "timeout"
+        if self.insufficient_speech:
+            return "insufficient_speech"
         return "evaluated" if self.candidate_user_id else "unavailable"
 
 

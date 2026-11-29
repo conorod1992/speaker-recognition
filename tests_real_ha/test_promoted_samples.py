@@ -1,6 +1,7 @@
 """Real HA promotion, persistence and transactional retraining acceptance."""
 
 from pathlib import Path
+import base64
 from unittest.mock import patch
 
 import pytest
@@ -9,6 +10,8 @@ from homeassistant.components import media_source
 from custom_components.speaker_recognition.const import DOMAIN
 from custom_components.speaker_recognition.enrollment import (
     async_stage_pcm_sample,
+    async_setup_enrollment_drafts,
+    staged_samples,
     _managed_media_path,
 )
 from custom_components.speaker_recognition.promotions import (
@@ -84,6 +87,38 @@ async def promotion_environment(hass, tmp_path, hass_ws_client):
         finally:
             await hass.async_block_till_done()
             await backend.stop()
+
+
+@pytest.mark.asyncio
+async def test_wav_replacement_resumes_and_preserves_other_recordings(hass, promotion_environment):
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    before = next(row for row in entry.options["voice_samples"] if row["user"] == alice.id)
+    other = next(row for row in entry.options["voice_samples"] if row["user"] == bob.id)
+    original = _managed_media_path(hass, before["samples"][1]["media_content_id"])
+    wav = await hass.async_add_executor_job(original.read_bytes)
+    staged = await send(
+        "stage_sample", user_id=alice.id, sample_index=0, replacement_index=1,
+        wav_base64=base64.b64encode(wav).decode("ascii"),
+    )
+    assert staged["success"]
+    new_media_id = staged["result"]["media_content_id"]
+
+    # Recreate the integration's Store and reload media references from storage.
+    hass.data[DOMAIN].pop("enrollment_draft_store")
+    hass.data[DOMAIN].pop("enrollment_staged")
+    await async_setup_enrollment_drafts(hass)
+    assert staged_samples(hass, alice.id)[0]["media_content_id"] == new_media_id
+    status = await send("status")
+    assert status["result"]["replacement_drafts"] == {alice.id: 1}
+    result = await send("commit_enrollment", user_id=alice.id)
+    assert result["success"]
+    rows = {row["user"]: row for row in entry.options["voice_samples"]}
+    assert rows[bob.id] == other
+    expected = list(before["samples"])
+    expected[1] = {"media_content_id": new_media_id}
+    assert rows[alice.id]["samples"] == expected
+    assert not staged_samples(hass, alice.id)
+    assert _managed_media_path(hass, new_media_id).is_file()
 
 
 @pytest.mark.asyncio

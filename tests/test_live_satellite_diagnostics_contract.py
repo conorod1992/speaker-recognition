@@ -74,8 +74,10 @@ def test_live_test_exposes_whispering_independently_of_speaker_identity() -> Non
         assert field in diagnostics_source
         assert field in stt_source
 
-    assert "detect_whisper" in stt_source
-    assert "asyncio.gather" in stt_source
+    assert "schedule_whisper_analysis" in stt_source
+    assert "detect_whisper" in diagnostics_source
+    assert "async_create_background_task" in diagnostics_source
+    assert "speaker_recognition_whisper_detected" in diagnostics_source
     assert '"whispering": correlated.whispering' in stt_source
     assert '"whispering": recognition.whispering' in diagnostics_source
     assert "Whispering Detected" in panel
@@ -91,7 +93,7 @@ def test_live_test_exposes_whispering_independently_of_speaker_identity() -> Non
     ):
         assert field in whisper_source
 
-    assert "cached_detection" in diagnostics_source
+    assert "whisper_results" in diagnostics_source
     assert '"whisper_diagnostics"' in diagnostics_source
     assert "Whisper diagnostics" in panel
     assert "Voicing evidence" in panel

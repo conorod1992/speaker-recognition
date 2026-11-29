@@ -41,6 +41,6 @@ def test_frontend_polling_does_not_reschedule_while_detached() -> None:
     ).read_text(encoding="utf-8")
 
     assert "if (!this.isConnected || !this._status) return;" in panel
-    assert panel.count("if (!this.isConnected) return;") >= 3
     assert "if (this.isConnected) this._pollTimer = setTimeout" in panel
-    assert "if (this.isConnected) this._livePollTimer = setTimeout" in panel
+    base = (INTEGRATION / "www" / "speaker-recognition-panel.js").read_text(encoding="utf-8")
+    assert "if (!this.isConnected || this._liveTestSessionId !== sessionId) return;" in base
