@@ -9,7 +9,7 @@ from unittest.mock import patch
 import pytest
 from homeassistant import config_entries
 from homeassistant.components import stt
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -306,9 +306,12 @@ async def test_whisper_follows_the_correlated_identity_without_blocking_stt(hass
 
     monkeypatch.setattr(hass, "async_add_executor_job", executor)
     completed = hass.loop.create_future()
-    hass.bus.async_listen_once(
-        "speaker_recognition_whisper_detected", lambda event: completed.set_result(event.data)
-    )
+
+    @callback
+    def handle_whisper(event):
+        completed.set_result(event.data)
+
+    hass.bus.async_listen_once("speaker_recognition_whisper_detected", handle_whisper)
     try:
         with patch(
             "custom_components.speaker_recognition.stt.async_get_speech_to_text_entity",

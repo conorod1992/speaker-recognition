@@ -118,7 +118,8 @@ async def test_wav_replacement_resumes_and_preserves_other_recordings(hass, prom
     expected[1] = {"media_content_id": new_media_id}
     assert rows[alice.id]["samples"] == expected
     assert not staged_samples(hass, alice.id)
-    assert _managed_media_path(hass, new_media_id).is_file()
+    path = _managed_media_path(hass, new_media_id)
+    assert await hass.async_add_executor_job(path.is_file)
 
 
 @pytest.mark.asyncio
