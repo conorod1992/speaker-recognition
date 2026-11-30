@@ -288,8 +288,20 @@ feedback contains useful ground truth.
 
 ## Threshold guidance
 
-After at least 15 labelled decisions, Speaker Recognition can simulate the Home
-Assistant conversation confidence threshold across the collected evidence.
+You can review your own commands to diagnose missed matches. An unenrolled
+speaker is optional for setup, enrollment, and day-to-day use. If only your
+own voice is in the review history, the panel shows how many past misses might
+have been recovered and identifies false accepts as unmeasured. The current
+settings stay in effect.
+
+Threshold recommendations use at least 15 usable reviews across different
+recording days. The analyzer groups recordings by their UTC capture date, tunes
+on earlier days, and checks one candidate on the latest third of dates. The check
+requires at least three enrolled trials. A looser setting also requires at
+least three unenrolled trials on those later dates. A changed setting must
+improve the weighted score without adding a wrong-person match or accepting more
+unenrolled speech on the held-out recordings. Three trials are a starting point.
+More speakers and conditions give a better picture of false accepts.
 
 The recommendation deliberately treats applying the **wrong person's identity**
 as more serious than failing to recognise somebody. It also distinguishes
@@ -891,8 +903,9 @@ DSP, profile learning, enrollment or correlation behaviour changes.
 
 Threshold guidance also evaluates the backend's similarity and margin gates
 against the existing bounded labelled history, including rejected decisions.
-It requires at least 15 labelled decisions with usable raw similarity, margin and
-candidate evidence. Missing old evidence is skipped, never guessed from confidence.
+It uses the same earlier-day tuning and later-day validation as the conversation
+recommendation, with usable raw similarity, margin, and candidate evidence.
+Records with missing raw scores are omitted.
 A fixed grid at 0.05 increments (plus the exact current policy) has at most 484
 pairs. It counts correct identities, wrong identities, enrolled-speaker misses
 and correctly rejected unknowns, with wrong identities costing five times a miss.
@@ -902,9 +915,8 @@ stricter gates. This is guidance from your labels, not a guarantee of future acc
 **Apply recommended backend thresholds** is an explicit administrator action.
 The server recalculates from the latest history immediately before saving to the
 existing config entry; the browser cannot submit a cached threshold recommendation.
-Nothing is applied automatically. Conversation proxy confidence calibration remains
-separate and unchanged. No audio is retained beyond the existing bounded review
-queue for this analysis, and no model inference is performed.
+Both threshold recommendations require administrator approval. The analysis uses
+saved scores and labels from the existing decision history.
 
 ### Improve a profile with reviewed Assist clips
 

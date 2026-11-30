@@ -62,7 +62,7 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
 
   _metricsText(metrics) {
     if (!metrics) return "";
-    return `${metrics.false_accepts} wrong-person · ${metrics.missed_speakers} missed`;
+    return `${metrics.wrong_speaker} wrong person · ${metrics.guest_false_accepts} unenrolled accepted · ${metrics.missed_speakers} missed`;
   }
 
   _renderLiveResult(result) {
@@ -330,34 +330,51 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     </div>`;
   }
 
+  _renderCalibrationEvidence(analysis, misses) {
+    const evidence = analysis.evidence;
+    if (!evidence) return "";
+    const guidance = {
+      need_reviews: `Review at least ${analysis.minimum_labelled} usable results across different recording days.`,
+      need_recording_days: "Review your own commands on an earlier day so the app can tune and check settings on separate recordings.",
+      need_validation_resident_trials: `Review at least ${evidence.minimum_validation_per_class} enrolled-speaker trials on the later recording days.`,
+      need_validation_voices: `Checking a looser setting takes at least ${evidence.minimum_validation_per_class} unenrolled-speaker trials on the later recording days. You can keep using the current settings without collecting them.`,
+      validation_failed: "The later recordings favor keeping the current settings.",
+    };
+    const recoveries = analysis.potential_recoveries;
+    return `<p>${analysis.labelled_count} usable reviews · ${evidence.unenrolled_count} unenrolled-speaker trials</p>
+      ${evidence.validation_count ? `<p class="muted">Validation: ${evidence.validation_known} enrolled and ${evidence.validation_unenrolled} unenrolled trials from later recording days.</p>` : ""}
+      ${guidance[evidence.status] ? `<p class="muted">${guidance[evidence.status]}</p>` : ""}
+      ${evidence.unenrolled_count === 0 ? '<p>False accepts are unmeasured. Reviewing your own commands is enough to diagnose missed matches.</p>' : ""}
+      ${!analysis.ready && misses ? `<p>A more permissive setting could have recovered ${recoveries} of ${misses} reviewed misses. Try replacing a weak enrollment recording using your usual satellite.</p>` : ""}`;
+  }
+
   _renderBackendCalibration() {
     const backend = this._calibration?.backend;
     if (!backend) return "";
     const a = backend.analysis;
     const policy = p => `similarity ${Number(p.min_similarity).toFixed(2)} · margin ${Number(p.min_margin).toFixed(2)}`;
-    const metrics = m => `${m.correct_identity} correct · ${m.wrong_speaker + m.false_accepts} wrong person · ${m.false_unknowns} missed · ${m.correct_rejection} correctly unknown`;
+    const metrics = m => `${m.correct_identity} correct · ${m.wrong_speaker} wrong person · ${m.false_accepts} unenrolled accepted · ${m.false_unknowns} missed · ${m.correct_rejection} correctly unknown`;
     const recommended = a.recommended_policy;
     const unchanged = recommended && recommended.min_similarity === a.current_policy.min_similarity && recommended.min_margin === a.current_policy.min_margin;
     if (!recommended) {
       return `<div class="result" id="backendCalibration">
         <h3>Recognition settings</h3>
-        <strong>Keep reviewing recognition results</strong>
-        <p>${a.labelled_count} of ${a.minimum_labelled} reviewed results collected.</p>
-        <p class="muted">Once there is enough evidence, Speaker Recognition can recommend safer recognition settings.</p>
+        <strong>Keep current recognition settings</strong>
+        ${this._renderCalibrationEvidence(a, a.current_metrics.false_unknowns)}
         <details><summary>Technical details</summary><p>Current: ${policy(a.current_policy)}</p><p>${this._escape(a.summary)}</p></details>
       </div>`;
     }
     return `<div class="result ${unchanged ? "success" : ""}" id="backendCalibration">
       <h3>Recognition settings</h3>
       <strong>${unchanged ? "Current recognition settings fit the reviewed results" : "A settings change may improve recognition"}</strong>
-      <p>${a.labelled_count} reviewed results were used for this recommendation.</p>
+      ${this._renderCalibrationEvidence(a, a.current_metrics.false_unknowns)}
       ${unchanged ? "" : `<button id="applyBackendCalibrationBtn" ${this._calibrationBusy ? "disabled" : ""}>Apply recommendation</button>`}
       <details>
         <summary>Technical details</summary>
         <p>Current: ${policy(a.current_policy)}</p>
         <p>Recommended: ${policy(recommended)}</p>
-        <p>Current results: ${metrics(a.current_metrics)}</p>
-        <p>Recommended results: ${metrics(a.recommended_metrics)}</p>
+        <p>Current settings on validation recordings: ${metrics(a.validation_current_metrics)}</p>
+        <p>Recommendation on the same recordings: ${metrics(a.recommended_metrics)}</p>
         <p>${this._escape(a.summary)}</p>
       </details>
     </div>`;
@@ -407,22 +424,21 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     let guidance;
     if (!analysis.ready) {
       guidance = `<div class="result">
-        <strong>Keep reviewing recognition results</strong>
-        <p>${analysis.labelled_count} of ${analysis.minimum_labelled} reviewed results collected.</p>
-        <p class="muted">Once there is enough evidence, Speaker Recognition can recommend whether this identity setting should change.</p>
+        <strong>Keep current conversation identity setting</strong>
+        ${this._renderCalibrationEvidence(analysis, analysis.current_metrics.missed_speakers)}
       </div>`;
     } else {
       const current = Number(analysis.current_threshold).toFixed(2);
       const recommended = Number(analysis.recommended_threshold).toFixed(2);
-      const unchanged = current === recommended;
+      const unchanged = analysis.current_threshold === analysis.recommended_threshold;
       guidance = `<div class="result ${unchanged ? "success" : ""}">
         <strong>${unchanged ? "Current identity setting fits the reviewed results" : "A conversation identity setting may improve recognition"}</strong>
-        <p>${analysis.labelled_count} reviewed results were used.</p>
+        ${this._renderCalibrationEvidence(analysis, analysis.current_metrics.missed_speakers)}
         ${unchanged ? "" : `<button id="applyCalibrationBtn" ${this._calibrationBusy ? "disabled" : ""}>${this._calibrationBusy ? "Applying…" : "Apply recommendation"}</button>`}
         ${analysis.backend_rejected_misses ? `<p class="muted">Some missed recognitions happened before this identity setting was checked. Updating the affected voice profile or the advanced recognition settings may help those cases.</p>` : ""}
         <details>
           <summary>Technical details</summary>
-          <p>Current identity confidence: ${current} · ${this._escape(this._metricsText(analysis.current_metrics))}</p>
+          <p>Current identity confidence: ${current} · ${this._escape(this._metricsText(analysis.validation_current_metrics))}</p>
           <p>Recommended identity confidence: ${recommended} · ${this._escape(this._metricsText(analysis.recommended_metrics))}</p>
           <p>Wrong-person matches are weighted more heavily than missed recognitions when choosing a recommendation.</p>
           ${analysis.threshold_actionable_misses ? `<p>${analysis.threshold_actionable_misses} missed recognition${analysis.threshold_actionable_misses === 1 ? " may be" : "s may be"} affected by this setting.</p>` : ""}

@@ -8,6 +8,14 @@ analyze = MODULE["analyze_backend_thresholds"]
 DEFAULT = {"min_similarity": 0.55, "min_margin": 0.05}
 
 
+def days(earlier, later):
+    return [
+        dict(row, created_at=f"2026-11-{day:02d}T12:00:00+00:00")
+        for day, rows in [(1, earlier), (2, later)]
+        for row in rows
+    ]
+
+
 def record(similarity=0.8, margin=0.1, *, actual="alice", candidate="alice", accepted=True):
     return dict(similarity=similarity, margin=margin, candidate_user_id=candidate,
                 actual_user_id=actual, feedback="wrong_speaker" if actual != candidate else "missed_speaker",
@@ -30,21 +38,52 @@ def test_contradictory_historical_label_is_excluded():
 
 
 def test_similarity_sensitive_misses_recovered():
-    result = analyze([record(0.51, accepted=False)] * 15, DEFAULT)
+    miss = record(0.51, accepted=False)
+    guest = record(0.3, actual=None, accepted=False)
+    result = analyze(days([miss] * 9, [miss] * 6 + [guest] * 3), DEFAULT)
     assert result["current_metrics"]["false_unknowns"] == 15
     assert result["recommended_policy"]["min_similarity"] == 0.5
-    assert result["recommended_metrics"]["correct_identity"] == 15
+    assert result["recommended_metrics"]["correct_identity"] == 6
+    assert result["validation_current_metrics"]["false_unknowns"] == 6
 
 
 def test_margin_sensitive_misses_recovered():
-    result = analyze([record(margin=0.02, accepted=False)] * 15, DEFAULT)
+    miss = record(margin=0.02, accepted=False)
+    guest = record(0.3, actual=None, accepted=False)
+    result = analyze(days([miss] * 9, [miss] * 6 + [guest] * 3), DEFAULT)
     assert result["recommended_policy"] == {"min_similarity": 0.55, "min_margin": 0.0}
-    assert result["recommended_metrics"]["correct_identity"] == 15
+    assert result["recommended_metrics"]["correct_identity"] == 6
+
+
+def test_single_enrolled_speaker_can_diagnose_misses_without_a_guest():
+    miss = record(0.44, margin=None, accepted=False)
+    result = analyze(days([miss] * 9, [miss] * 6), DEFAULT)
+    assert result["current_metrics"]["false_unknowns"] == 15
+    assert result["potential_recoveries"] == 15
+    assert result["evidence"]["unenrolled_count"] == 0
+    assert result["recommended_policy"] is None
+
+
+def test_guests_from_tuning_day_cannot_validate_a_change():
+    miss = record(0.51, margin=None, accepted=False)
+    guest = record(0.3, margin=None, actual=None, accepted=False)
+    result = analyze(days([miss] * 9 + [guest] * 3, [miss] * 6), DEFAULT)
+    assert result["evidence"]["unenrolled_count"] == 3
+    assert result["evidence"]["validation_unenrolled"] == 0
+    assert result["recommended_policy"] is None
+
+
+def test_guest_false_accept_blocks_backend_change_despite_recoveries():
+    miss = record(0.51, margin=None, accepted=False)
+    guest = record(0.52, margin=None, actual=None, accepted=False)
+    result = analyze(days([miss] * 9, [miss] * 8 + [guest] * 3), DEFAULT)
+    assert result["evidence"]["status"] == "validation_failed"
+    assert result["recommended_policy"] is None
 
 
 def test_false_accepts_outweigh_misses():
     rows = [record()] * 10 + [record(actual="bob")] * 5
-    result = analyze(rows, DEFAULT)
+    result = analyze(days(rows, rows + [record(0.3, actual=None, accepted=False)] * 3), DEFAULT)
     assert result["recommended_metrics"]["wrong_speaker"] == 0
     assert result["recommended_metrics"]["false_unknowns"] == 15
     assert result["recommended_metrics"]["score"] < result["current_metrics"]["score"]
@@ -52,7 +91,7 @@ def test_false_accepts_outweigh_misses():
 
 def test_unknown_examples_and_margin_discrimination():
     rows = [record(margin=0.3)] * 10 + [record(margin=0.06, actual=None)] * 5
-    result = analyze(rows, DEFAULT)
+    result = analyze(days(rows, rows), DEFAULT)
     assert result["recommended_policy"] == {"min_similarity": 0.55, "min_margin": 0.1}
     assert result["recommended_metrics"]["correct_rejection"] == 5
     assert result["recommended_metrics"]["correct_identity"] == 10
@@ -61,19 +100,21 @@ def test_unknown_examples_and_margin_discrimination():
 def test_legacy_correct_feedback_and_single_profile():
     known = dict(record(margin=None), feedback="correct", identity_eligible=True, user_id="alice", actual_user_id=None)
     unknown = dict(record(0.4, margin=None), feedback="correct", identity_eligible=False, user_id=None)
-    result = analyze([known] * 10 + [unknown] * 5, DEFAULT)
+    result = analyze(days([known] * 10, [known] * 3 + [unknown] * 5), DEFAULT)
     assert result["recommended_policy"] == DEFAULT
-    assert result["current_metrics"]["correct_identity"] == 10
+    assert result["current_metrics"]["correct_identity"] == 13
     assert result["current_metrics"]["correct_rejection"] == 5
 
 
 def test_deterministic_and_off_grid_policy_preserved():
     policy = {"min_similarity": 0.553, "min_margin": 0.05}
-    rows = [record(0.551, actual=None, margin=None)] * 5 + [record(0.8, margin=0.06, actual=None)] * 5 + [record()] * 5
+    examples = [record(0.551, actual=None, margin=None)] * 5 + [record(0.8, margin=0.06, actual=None)] * 5 + [record()] * 5
+    rows = days(examples, examples)
     result = analyze(rows, policy)
     assert result == analyze(list(reversed(rows)), policy)
     recommended = result["recommended_policy"]
     # Re-evaluation at the actual recommendation must agree with advertised metrics.
     checked = analyze(rows, recommended)
-    assert checked["current_metrics"] == result["recommended_metrics"]
-    assert analyze([record()] * 15, policy)["recommended_policy"] == policy
+    assert checked["validation_current_metrics"] == result["recommended_metrics"]
+    guest = record(0.3, actual=None, accepted=False)
+    assert analyze(days([record()] * 9, [record()] * 3 + [guest] * 3), policy)["recommended_policy"] == policy

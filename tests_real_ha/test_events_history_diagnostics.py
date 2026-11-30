@@ -293,14 +293,21 @@ async def test_joint_calibration_recalculates_stale_recommendation_from_stored_h
     hass, hass_ws_client, hass_storage,
 ):
     entry = _main_entry(hass)
-    records = [dict(
+    resident_records = [dict(
         decision_id=str(i), feedback="missed_speaker", actual_user_id="alice",
+        created_at=f"2026-11-{1 if i < 9 else 2:02d}T12:00:00+00:00",
         candidate_user_id="alice", similarity=0.8, margin=0.02,
         user_id=None, accepted=False, identity_eligible=False,
     ) for i in range(15)]
+    guest_records = [dict(
+        decision_id=f"guest-{i}", feedback="wrong_speaker", actual_user_id=None,
+        created_at="2026-11-02T12:00:00+00:00",
+        candidate_user_id="alice", similarity=0.3, margin=0.02,
+        user_id=None, accepted=False, identity_eligible=False,
+    ) for i in range(3)]
     hass_storage[f"{DOMAIN}.decision_history"] = {
         "version": 1, "minor_version": 1, "key": f"{DOMAIN}.decision_history",
-        "data": {"records": records},
+        "data": {"records": resident_records + guest_records},
     }
     await _setup_integration(hass)
     client = await hass_ws_client(hass)
@@ -312,14 +319,13 @@ async def test_joint_calibration_recalculates_stale_recommendation_from_stored_h
     assert applied["success"]
     assert entry.options["acceptance_thresholds"] == analysis["recommended_policy"]
     history = get_decision_history(hass)
-    for item in records:
+    for item in resident_records[9:]:
         assert history.add_feedback(item["decision_id"], "wrong_speaker", None)
     await client.send_json_auto_id({"type": f"{DOMAIN}/apply_recommended_backend_thresholds", "entry_id": entry.entry_id})
     response = await client.receive_json()
-    assert response["success"]
-    # The displayed margin-zero recommendation became unsafe after correction.
-    assert response["result"]["new_policy"] == {"min_similarity": 0.55, "min_margin": 0.05}
-    assert entry.options["acceptance_thresholds"] == response["result"]["new_policy"]
+    assert response["error"]["code"] == "insufficient_evidence"
+    # Corrections invalidated the comparison. A stale action cannot save it.
+    assert entry.options["acceptance_thresholds"] == analysis["recommended_policy"]
     assert "min_confidence" not in entry.options
 
 

@@ -562,7 +562,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
     const savedSelection = this._feedbackSelections.get(item.decision_id);
     const selected = choices.some(choice => choice.id === savedSelection) ? savedSelection : "";
     return `<div class="feedback-actions" data-feedback-card="${decisionId}">
-      <button class="secondary" data-feedback="correct">${applied ? "Correct" : "Correctly unknown"}</button>
+      <button class="secondary" data-feedback="correct">${applied ? "Correct" : "Correctly unknown (someone not enrolled)"}</button>
       ${choices.length ? `<select aria-label="Who actually spoke?" data-feedback-speaker>
         <option value="">Choose who spoke</option>
         ${choices.map(({id, name}) => `<option value="${this._escape(id)}" ${id === selected ? "selected" : ""}>${this._escape(name)}</option>`).join("")}

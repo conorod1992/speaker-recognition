@@ -28,7 +28,8 @@ def test_frontend_requires_explicit_apply_and_explains_limitations() -> None:
     assert 'PANEL_ELEMENT = "speaker-recognition-settings-panel"' in frontend
     assert "speaker-recognition-settings-panel.js" in frontend
     assert 'import "./speaker-recognition-calibration-panel.js"' in settings_panel
-    assert "Keep reviewing recognition results" in calibration_panel
+    assert "Keep current conversation identity setting" in calibration_panel
+    assert "False accepts are unmeasured" in calibration_panel
     assert "Apply recommendation" in calibration_panel
     assert "apply_recommended_threshold" in calibration_panel
     assert "Some missed recognitions happened before this identity setting was checked" in calibration_panel

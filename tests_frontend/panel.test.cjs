@@ -171,6 +171,28 @@ test("a WAV can be imported for one profile recording", async t => {
   assert.equal(sent[0].wav_base64, "AQIDBA==");
 });
 
+test("resident-only calibration shows diagnostics without an apply action", t => {
+  const { p } = setup(t);
+  p._calibration = {
+    conversation_entries: [],
+    backend: { entry_id: "main", analysis: {
+      ready: false, labelled_count: 15, minimum_labelled: 15, potential_recoveries: 4,
+      current_policy: { min_similarity: 0.55, min_margin: 0.05 },
+      current_metrics: { false_unknowns: 12 },
+      evidence: {
+        status: "need_validation_voices", unenrolled_count: 0,
+        validation_count: 6, validation_known: 6, validation_unenrolled: 0,
+        minimum_validation_per_class: 3,
+      },
+    } },
+  };
+  p._render();
+  const card = p.shadowRoot.getElementById("backendCalibration");
+  assert.match(card.textContent, /False accepts are unmeasured/);
+  assert.match(card.textContent, /recovered 4 of 12 reviewed misses/);
+  assert.equal(card.querySelector("#applyBackendCalibrationBtn"), null);
+});
+
 test("quality refresh preserves settings draft, caret, focus, and disclosure", t => {
   const { p, w } = setup(t);
   p._panelSection = "settings";
