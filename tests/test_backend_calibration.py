@@ -22,6 +22,13 @@ def test_insufficient_and_invalid_evidence():
     assert analyze(invalid, DEFAULT)["recommended_policy"] is None
 
 
+def test_contradictory_historical_label_is_excluded():
+    contradiction = dict(record(), feedback="wrong_speaker")
+    result = analyze([record()] * 14 + [contradiction], DEFAULT)
+    assert result["labelled_count"] == 14
+    assert not result["ready"]
+
+
 def test_similarity_sensitive_misses_recovered():
     result = analyze([record(0.51, accepted=False)] * 15, DEFAULT)
     assert result["current_metrics"]["false_unknowns"] == 15

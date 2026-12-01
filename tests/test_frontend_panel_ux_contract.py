@@ -104,8 +104,8 @@ def test_browser_recording_is_bounded_and_timer_is_cancelled() -> None:
 def test_setup_readiness_is_honest_about_assist_pipeline_selection() -> None:
     panel = (ROOT / "www" / "speaker-recognition-settings-panel.js").read_text(encoding="utf-8")
     assert 'id="setupReadiness"' in panel
-    assert "Configured proxies do not guarantee an Assist pipeline is using them" in panel
-    assert "Verify by making a live satellite test" in panel
+    assert "openSetupLiveTest" in panel
+    assert "liveResult?.identity_applied" in panel
 
 
 def test_recording_feedback_is_accessible_to_screen_readers() -> None:

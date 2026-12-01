@@ -82,6 +82,47 @@ async def test_recognition_failure_preserves_stt_result() -> None:
 
 
 @pytest.mark.asyncio
+async def test_recognition_deadline_returns_stt_before_late_result() -> None:
+    stream_module = _load_stream_module()
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    finish_cleanup = asyncio.Event()
+    finished = asyncio.Event()
+    timeouts = []
+
+    async def incoming_stream():
+        yield b"audio"
+
+    async def stt_handler(stream):
+        assert [chunk async for chunk in stream] == [b"audio"]
+        await started.wait()
+        return "transcription"
+
+    async def recognition_handler(audio):
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled.set()
+            await finish_cleanup.wait()
+            finished.set()
+            return "late speaker"
+
+    result = await asyncio.wait_for(
+        stream_module.async_process_buffered_stream(
+            incoming_stream(), stt_handler, recognition_handler,
+            recognition_wait_seconds=0.01, on_recognition_timeout=lambda: timeouts.append(True),
+        ),
+        timeout=1,
+    )
+    assert result == ("transcription", None)
+    assert timeouts == [True]
+    await asyncio.wait_for(cancelled.wait(), timeout=1)
+    finish_cleanup.set()
+    await asyncio.wait_for(finished.wait(), timeout=1)
+
+
+@pytest.mark.asyncio
 async def test_oversized_audio_is_forwarded_but_not_recognized(monkeypatch) -> None:
     """Buffer overflow must fail open for STT without retaining the utterance."""
     stream_module = _load_stream_module()

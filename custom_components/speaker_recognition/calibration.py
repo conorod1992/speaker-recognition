@@ -70,6 +70,15 @@ def _would_apply_identity(record: dict[str, Any], threshold: float) -> bool:
     )
 
 
+def contradictory_feedback(record: dict[str, Any]) -> bool:
+    """Return whether a wrong-person label names the identified speaker."""
+    return (
+        record.get("feedback") == "wrong_speaker"
+        and bool(record.get("actual_user_id"))
+        and record["actual_user_id"] == record.get("user_id")
+    )
+
+
 def _classify(record: dict[str, Any], threshold: float) -> tuple[str, int]:
     """Classify one labelled historical decision under a simulated threshold."""
     feedback = record.get("feedback")
@@ -122,7 +131,7 @@ def simulate_threshold(
     }
     score = 0
     for record in records:
-        if record.get("feedback") not in ("correct", "wrong_speaker", "missed_speaker"):
+        if contradictory_feedback(record) or record.get("feedback") not in ("correct", "wrong_speaker", "missed_speaker"):
             continue
         outcome, penalty = _classify(record, threshold)
         counts[outcome] += 1
@@ -146,6 +155,7 @@ def analyze_thresholds(
         dict(record)
         for record in records
         if record.get("feedback") in ("correct", "wrong_speaker", "missed_speaker")
+        and not contradictory_feedback(record)
         # A failed/unavailable recognition is not a valid unknown-speaker trial.
         and isinstance(record.get("candidate_user_id"), str)
         and bool(record["candidate_user_id"])
@@ -327,6 +337,7 @@ def analyze_engine_comparison(records: Iterable[dict[str, Any]]) -> dict[str, An
         dict(record)
         for record in records
         if record.get("feedback") in ("correct", "wrong_speaker", "missed_speaker")
+        and not contradictory_feedback(record)
         # A failed/unavailable recognition is not a valid unknown-speaker trial.
         and isinstance(record.get("candidate_user_id"), str)
         and bool(record["candidate_user_id"])
@@ -397,7 +408,7 @@ def analyze_backend_thresholds(
 
     trials: list[_EngineTrial] = []
     for record in records:
-        if record.get("feedback") not in ("correct", "wrong_speaker", "missed_speaker"):
+        if contradictory_feedback(record) or record.get("feedback") not in ("correct", "wrong_speaker", "missed_speaker"):
             continue
         if record.get("recognition_status", "evaluated") != "evaluated":
             continue

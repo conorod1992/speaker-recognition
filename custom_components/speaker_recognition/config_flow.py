@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import urlsplit
 
 import voluptuous as vol
 
@@ -48,6 +49,7 @@ from .const import (
     effective_use_basic_dsp,
 )
 from .proxy import proxy_unique_id, validate_proxy_source
+from .recognition import SpeakerRecognition
 
 from .audio import decode_wav, read_bounded_wav
 
@@ -295,18 +297,35 @@ class SpeakerRecognitionConfigFlow(EnrollmentFlowMixin, ConfigFlow, domain=DOMAI
         if user_input is not None:
             await self.async_set_unique_id(ENTRY_TYPE_MAIN)
             self._abort_if_unique_id_configured()
-            self._pending_backend_url = user_input[CONF_BACKEND_URL]
-            self._pending_backend_token = user_input.get(CONF_BACKEND_TOKEN, "")
-            return await self.async_step_enrollment_menu()
+            address = user_input[CONF_BACKEND_URL].strip()
+            token = user_input.get(CONF_BACKEND_TOKEN, "").strip()
+            try:
+                url = urlsplit(address)
+                valid_address = url.scheme in ("http", "https") and url.hostname
+            except ValueError:
+                valid_address = False
+            if not valid_address:
+                errors[CONF_BACKEND_URL] = "invalid_backend_url"
+            else:
+                backend = SpeakerRecognition(self.hass, [], address, token)
+                error = await backend.async_backend_setup_error()
+                if error is None:
+                    self._pending_backend_url = address
+                    self._pending_backend_token = token
+                    return await self.async_step_enrollment_menu()
+                errors["base"] = error
 
         return self.async_show_form(
             step_id="main",
             data_schema=vol.Schema(
                 {
                     vol.Required(
-                        CONF_BACKEND_URL, default=DEFAULT_BACKEND_URL
+                        CONF_BACKEND_URL,
+                        default=user_input[CONF_BACKEND_URL] if user_input else DEFAULT_BACKEND_URL,
                     ): selector.TextSelector(),
-                    vol.Optional(CONF_BACKEND_TOKEN, default=""): selector.TextSelector(),
+                    vol.Optional(CONF_BACKEND_TOKEN, default=""): selector.TextSelector(
+                        selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
+                    ),
                 }
             ),
             errors=errors,

@@ -17,13 +17,16 @@ from .const import (
     CONF_ENTRY_TYPE,
     CONF_MIN_CONFIDENCE,
     CONF_STT_ENTITY,
+    CONF_SPEAKER_WAIT_MS,
     CONF_USE_BASIC_DSP,
     DEFAULT_MIN_CONFIDENCE,
     DOMAIN,
     ENTRY_TYPE_CONVERSATION,
     ENTRY_TYPE_MAIN,
     ENTRY_TYPE_STT,
+    MAX_SPEAKER_WAIT_MS,
     effective_backend_url,
+    effective_speaker_wait_ms,
     effective_use_basic_dsp,
 )
 from .proxy import validate_proxy_source
@@ -162,6 +165,7 @@ def websocket_settings(
                     "use_basic_dsp": effective_use_basic_dsp(
                         entry.data, entry.options
                     ),
+                    CONF_SPEAKER_WAIT_MS: effective_speaker_wait_ms(entry.options),
                 }
             )
         elif entry_type == ENTRY_TYPE_CONVERSATION:
@@ -209,6 +213,7 @@ def websocket_settings(
         },
         vol.Optional("stt_entity"): str,
         vol.Optional("use_basic_dsp"): bool,
+        vol.Optional(CONF_SPEAKER_WAIT_MS): vol.All(int, vol.Range(min=0, max=MAX_SPEAKER_WAIT_MS)),
         vol.Optional("conversation_entity"): str,
         vol.Optional("min_confidence"): vol.All(
             vol.Coerce(float), vol.Range(min=0.0, max=1.0)
@@ -259,6 +264,8 @@ def websocket_update_settings(
             return
         options[CONF_STT_ENTITY] = stt_entity
         options[CONF_USE_BASIC_DSP] = bool(msg.get("use_basic_dsp", False))
+        if CONF_SPEAKER_WAIT_MS in msg:
+            options[CONF_SPEAKER_WAIT_MS] = msg[CONF_SPEAKER_WAIT_MS]
 
     elif entry_type == ENTRY_TYPE_CONVERSATION:
         conversation_entity = _validate_proxy_setting(

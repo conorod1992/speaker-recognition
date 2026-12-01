@@ -200,17 +200,27 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     const main = settings.main;
     const sttEntries = settings.stt_entries || [];
     const conversationEntries = settings.conversation_entries || [];
-    const configuredVoices = this._status?.enrolled_users || [];
+    const activeVoices = this._status?.backend_profiles || [];
+    const liveResult = this._status?.live_test_result;
+    const availableSatellite = this._status?.satellites?.some(satellite => satellite.available);
+    const readyForTest = Boolean(this._status?.backend_loaded && activeVoices.length
+      && sttEntries.length && conversationEntries.length && availableSatellite);
     const readiness = [
-      [Boolean(main), "Recognition service configured", "Add the integration to connect the recognition service"],
-      [configuredVoices.length > 0, "At least one voice enrolled", "Open Voices to record an enrollment"],
-      [sttEntries.length > 0, "Speech-to-text proxy configured", "Add an STT proxy in Devices & services"],
-      [conversationEntries.length > 0, "Conversation proxy configured", "Add a Conversation proxy in Devices & services"],
+      [Boolean(this._status?.backend_loaded), "Recognition service connected", "Check that the app is running and that the integration loaded"],
+      [activeVoices.length > 0, "At least one backend profile is ready", "Open Voices to enroll someone or check the profile update"],
+      [sttEntries.length > 0, "Speech-to-text proxy added", "Add an STT proxy in Devices & services"],
+      [conversationEntries.length > 0, "Conversation proxy added", "Add a Conversation proxy in Devices & services"],
+      [Boolean(availableSatellite), "Voice satellite available", "Connect and select an Assist satellite"],
+      [Boolean(readyForTest && liveResult?.identity_applied && liveResult.expected_user_id === liveResult.user_id
+        && activeVoices.includes(liveResult.user_id)
+        && this._status.satellites.some(satellite => satellite.available && satellite.entity_id === liveResult.satellite_id)),
+      "Satellite test recognised the expected speaker", "Choose the enrolled person speaking, then run the satellite test"],
     ];
     const readinessHtml = `<div class="result" id="setupReadiness" role="group" aria-label="Setup readiness">
       <strong>Setup readiness</strong>
       <ul>${readiness.map(([ready, label, advice]) => `<li>${ready ? "✓" : "○"} ${label}${ready ? "" : ` — ${advice}`}</li>`).join("")}</ul>
-      <p class="muted">Configured proxies do not guarantee an Assist pipeline is using them. Verify by making a live satellite test under Recognition.</p>
+      <p>In <a href="/config/voice-assistants">Voice assistants</a>, edit the assistant assigned to your satellite. Select the Speaker Recognition proxy for both Speech-to-text and Conversation agent, then run the satellite test.</p>
+      ${readyForTest ? '<button id="openSetupLiveTest">Open satellite test</button>' : ""}
     </div>`;
     const fieldStyle = "width:100%;max-width:620px;padding:9px;border-radius:6px;background:var(--card-background-color);color:var(--primary-text-color);border:1px solid var(--divider-color);font:inherit";
 
@@ -237,6 +247,10 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
         Use basic audio cleanup for speech-to-text
       </label>
       <p class="muted">Applies light cleanup before speech-to-text. Voice recognition still uses the original audio.</p>
+      <label>Maximum wait for speaker identity after speech-to-text (ms)
+        <input type="number" data-speaker-wait="${this._escape(entry.entry_id)}" min="0" max="2000" step="1" required value="${entry.speaker_wait_ms ?? 300}">
+      </label>
+      <p class="muted">At 0 ms, Assist uses an identity only if recognition is already finished.</p>
       <button data-save-stt="${this._escape(entry.entry_id)}" ${this._settingsBusy ? "disabled" : ""}>Save speech-to-text settings</button>
     </div>`).join("") : `<p class="muted">No Speaker Recognition speech-to-text service is configured.</p>`;
 
@@ -422,7 +436,8 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     const staged = this._stagedIndexes();
     const minimum = Number(this._status.minimum_samples || 5);
     const total = (this._status.phrases || []).length;
-    const enrolled = (this._status.enrolled_users || []).includes(this._userId);
+    const configured = (this._status.enrolled_users || []).includes(this._userId);
+    const enrolled = (this._status.backend_profiles || []).includes(this._userId);
     const remaining = Math.max(0, minimum - staged.length);
 
     const existingStatus = card.querySelector("#selectedEnrollmentStatus");
@@ -430,7 +445,7 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
       existingStatus.className = "profileSummary";
       existingStatus.innerHTML = `
         <div class="profileSummaryChips">
-          <span class="profileChip ${enrolled ? "ready" : ""}">${enrolled ? "✓ Voice profile active" : "No voice profile yet"}</span>
+          <span class="profileChip ${enrolled ? "ready" : ""}">${enrolled ? "✓ Voice profile active" : configured ? "Voice profile pending or unavailable" : "No voice profile yet"}</span>
           ${staged.length ? `<span class="profileChip">Updating profile</span>` : ""}
           <span class="profileChip ${staged.length >= minimum ? "ready" : ""}">${staged.length} of ${minimum} needed</span>
         </div>
@@ -613,12 +628,20 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
   }
 
   _settingsFieldKey(field, entryId) {
-    const attribute = ["data-dsp", "data-confidence", "data-stt-entity", "data-conversation-entity"].find(name => field.hasAttribute(name));
+    const attribute = ["data-dsp", "data-speaker-wait", "data-confidence", "data-stt-entity", "data-conversation-entity"].find(name => field.hasAttribute(name));
     return `${entryId}:${attribute || field.id}`;
   }
 
   _bindSettingsEvents() {
     if (!this.shadowRoot || !this._settings) return;
+    const openSetupLiveTest = this.shadowRoot.getElementById("openSetupLiveTest");
+    if (openSetupLiveTest) {
+      openSetupLiveTest.onclick = () => {
+        this._panelSection = "recognition";
+        this._render();
+        this.shadowRoot.getElementById("liveSatelliteSelect")?.focus();
+      };
+    }
     const main = this._settings.main;
     const saveMain = this.shadowRoot.getElementById("saveMainSettings");
     if (main && saveMain) {
@@ -640,8 +663,10 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
       save.onclick = () => {
         const entity = this.shadowRoot.querySelector(`[data-stt-entity="${CSS.escape(entry.entry_id)}"]`);
         const dsp = this.shadowRoot.querySelector(`[data-dsp="${CSS.escape(entry.entry_id)}"]`);
+        const wait = this.shadowRoot.querySelector(`[data-speaker-wait="${CSS.escape(entry.entry_id)}"]`);
+        if (!wait.reportValidity()) return;
         this._saveSettings(
-          { entry_id: entry.entry_id, stt_entity: entity.value, use_basic_dsp: dsp.checked },
+          { entry_id: entry.entry_id, stt_entity: entity.value, use_basic_dsp: dsp.checked, speaker_wait_ms: Number(wait.value) },
           entry.entry_id,
         );
       };

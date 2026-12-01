@@ -56,10 +56,10 @@ def test_calibration_ui_defaults_to_listen_decide_and_hides_diagnostics() -> Non
     assert 'type: "speaker_recognition/decision_audio"' in source
     assert "▶ Play recording" in source
     assert "<summary>Technical details</summary>" in source
-    assert "Correctly unknown" in source
-    assert "That was me" in source
-    assert "Not me" in source
-    assert "Ignore" in source
+    panel = (ROOT / "www" / "speaker-recognition-panel.js").read_text(encoding="utf-8")
+    assert "Correctly unknown" in panel
+    assert "Someone not enrolled" in panel
+    assert "Ignore" in panel
     assert "Ignore all" in source
     assert "speaker_recognition/review_dismiss" in source
     assert "speaker_recognition/review_dismiss_all" in source
@@ -94,7 +94,7 @@ def test_review_header_actions_are_bound_after_the_header_is_rendered() -> None:
 def test_review_feedback_supports_not_enrolled_ground_truth() -> None:
     websocket = (ROOT / "review_audio_websocket.py").read_text(encoding="utf-8")
     frontend = (
-        ROOT / "www" / "speaker-recognition-calibration-panel.js"
+        ROOT / "www" / "speaker-recognition-panel.js"
     ).read_text(encoding="utf-8")
 
     assert 'vol.Optional("actual_user_id"): vol.Any(str, None)' in websocket

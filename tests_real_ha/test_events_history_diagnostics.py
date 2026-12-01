@@ -19,7 +19,12 @@ from custom_components.speaker_recognition.const import (
 )
 from custom_components.speaker_recognition.diagnostics import (
     async_get_config_entry_diagnostics,
+    claim_live_test_turn,
+    live_test_status,
+    record_live_test_result,
+    start_live_test,
 )
+from custom_components.speaker_recognition.correlation import CorrelatedRecognition
 from custom_components.speaker_recognition.telemetry import get_decision_history
 
 
@@ -71,6 +76,61 @@ def _event_data(sequence: int, *, entity_id: str = "stt.speaker_recognition") ->
         "added_latency_seconds": 0.03,
         "audio_seconds": 1.25,
     }
+
+
+@pytest.mark.asyncio
+async def test_live_test_requires_conversation_on_the_same_satellite_turn(hass):
+    satellite = "assist_satellite.kitchen"
+    hass.states.async_set(satellite, "listening")
+    session_id = start_live_test(hass, satellite)
+    assert claim_live_test_turn(hass, 1)
+    decision = CorrelatedRecognition(
+        user_id="alice", candidate_user_id="alice", confidence=0.9, similarity=0.9,
+        margin=None, accepted=True, all_scores={"alice": 0.9},
+        stt_entity_id="stt.speaker_recognition", utterance_sequence=1,
+    )
+    assert record_live_test_result(hass, None, decision, threshold=0, identity_eligible=True)
+    session, result = live_test_status(hass)
+    assert session.session_id == session_id
+    assert result["conversation_checked"] is False
+    assert result["identity_applied"] is False
+    assert not record_live_test_result(
+        hass, "assist_satellite.hall", decision, threshold=0, identity_eligible=True,
+        conversation_checked=True, identity_applied=True,
+    )
+    assert record_live_test_result(
+        hass, satellite, decision, threshold=0, identity_eligible=True,
+        conversation_checked=True, identity_applied=True,
+    )
+    session, result = live_test_status(hass)
+    assert session is None
+    assert result["conversation_checked"] is True
+    assert result["identity_applied"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["decision_feedback", "review_feedback"])
+async def test_feedback_rejects_same_speaker_and_accepts_guest(hass, hass_ws_client, command):
+    await _setup_integration(hass)
+    user = await hass.auth.async_create_user("Alice")
+    history = get_decision_history(hass)
+    assert history is not None
+    decision_id = history.record_event({
+        **_event_data(5), "user_id": user.id, "candidate_user_id": user.id,
+        "all_scores": {user.id: 0.88},
+    })
+    client = await hass_ws_client(hass)
+    message = {
+        "type": f"{DOMAIN}/{command}", "decision_id": decision_id, "feedback": "wrong_speaker",
+    }
+    await client.send_json_auto_id({**message, "actual_user_id": user.id})
+    response = await client.receive_json()
+    assert response["error"]["code"] == "same_speaker"
+    assert history.labelled() == []
+
+    await client.send_json_auto_id({**message, "actual_user_id": None})
+    assert (await client.receive_json())["success"]
+    assert history.labelled()[0]["actual_user_id"] is None
 
 
 @pytest.mark.asyncio
