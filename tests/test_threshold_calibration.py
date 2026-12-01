@@ -11,6 +11,14 @@ analyze_thresholds = CALIBRATION["analyze_thresholds"]
 simulate_threshold = CALIBRATION["simulate_threshold"]
 
 
+def _days(earlier, later):
+    return [
+        dict(row, created_at=f"2026-11-{day:02d}T12:00:00+00:00")
+        for day, rows in [(1, earlier), (2, later)]
+        for row in rows
+    ]
+
+
 def _record(
     confidence: float,
     feedback: str,
@@ -42,17 +50,43 @@ def test_recommendation_waits_for_enough_labelled_evidence() -> None:
 
 
 def test_recommendation_can_lower_threshold_to_recover_confirmed_speaker() -> None:
-    records = [
-        _record(0.74, "missed_speaker", actual="user-a", identity_eligible=False)
-        for _ in range(15)
-    ]
+    miss = _record(0.74, "missed_speaker", actual="user-a", identity_eligible=False)
+    guest = _record(0.60, "correct", identity_eligible=False)
+    records = _days([miss] * 9, [miss] * 6 + [guest] * 3)
 
     result = analyze_thresholds(records, 0.80)
 
     assert result["ready"] is True
     assert result["recommended_threshold"] == 0.74
     assert result["current_metrics"]["missed_speakers"] == 15
-    assert result["recommended_metrics"]["correct_identity"] == 15
+    assert result["recommended_metrics"]["correct_identity"] == 6
+    assert result["validation_current_metrics"]["missed_speakers"] == 6
+
+
+def test_single_household_diagnostics_are_available_without_guest_trials():
+    miss = _record(0.74, "missed_speaker", actual="user-a", identity_eligible=False)
+    result = analyze_thresholds(_days([miss] * 9, [miss] * 6), 0.80)
+    assert result["current_metrics"]["missed_speakers"] == 15
+    assert result["potential_recoveries"] == 15
+    assert result["evidence"]["unenrolled_count"] == 0
+    assert result["recommended_threshold"] is None
+
+
+def test_validation_blocks_looser_threshold_that_accepts_an_unenrolled_voice():
+    miss = _record(0.74, "missed_speaker", actual="user-a", identity_eligible=False)
+    guest = _record(0.75, "correct", identity_eligible=False)
+    other_guest = _record(0.6, "correct", identity_eligible=False)
+    result = analyze_thresholds(_days([miss] * 9, [miss] * 6 + [guest] + [other_guest] * 2), 0.80)
+    assert result["evidence"]["status"] == "validation_failed"
+    assert result["recommended_threshold"] is None
+
+
+def test_single_recording_day_is_insufficient_even_with_both_classes():
+    miss = _record(0.74, "missed_speaker", actual="user-a", identity_eligible=False)
+    guest = _record(0.60, "correct", identity_eligible=False)
+    result = analyze_thresholds(_days([miss] * 12 + [guest] * 3, []), 0.80)
+    assert result["evidence"]["status"] == "need_recording_days"
+    assert result["recommended_threshold"] is None
 
 
 def test_false_accepts_are_weighted_more_heavily_than_misses() -> None:
@@ -73,11 +107,12 @@ def test_false_accepts_are_weighted_more_heavily_than_misses() -> None:
         ],
     ]
 
-    result = analyze_thresholds(records, 0.70)
+    result = analyze_thresholds(_days(records, records), 0.70)
 
     assert result["recommended_threshold"] == 0.73
     assert result["recommended_metrics"]["false_accepts"] == 0
     assert result["recommended_metrics"]["missed_speakers"] == 15
+    assert result["evidence"]["unenrolled_count"] == 0
 
 
 def test_backend_rejected_miss_is_not_claimed_as_threshold_fixable() -> None:
@@ -96,15 +131,18 @@ def test_backend_rejected_miss_is_not_claimed_as_threshold_fixable() -> None:
 
     assert result["backend_rejected_misses"] == 15
     assert result["threshold_actionable_misses"] == 0
-    assert result["recommended_metrics"]["missed_speakers"] == 15
+    assert result["current_metrics"]["missed_speakers"] == 15
+    assert result["potential_recoveries"] == 0
 
 
 def test_equal_best_score_keeps_current_threshold_when_possible() -> None:
-    records = [_record(0.80, "correct") for _ in range(15)]
+    known = _record(0.80, "correct")
+    guest = _record(0.60, "correct", identity_eligible=False)
+    records = _days([known] * 9, [known] * 3 + [guest] * 3)
 
-    result = analyze_thresholds(records, 0.70)
+    result = analyze_thresholds(records, 0.703)
 
-    assert result["recommended_threshold"] == 0.70
+    assert result["recommended_threshold"] == 0.703
     assert simulate_threshold(records, 0.70).score == 0
 
 
@@ -122,8 +160,7 @@ def test_rejecting_unenrolled_voice_is_correct_rejection() -> None:
     assert rejected.missed_speakers == 0
     assert rejected.score == 0
     analysis = analyze_thresholds(records, 0.70)
-    assert analysis["recommended_threshold"] == 0.73
-    assert analysis["recommended_metrics"]["correct_rejection"] == 15
+    assert analysis["recommended_threshold"] is None
 
 
 def test_rejecting_known_wrong_speaker_still_counts_as_a_miss() -> None:

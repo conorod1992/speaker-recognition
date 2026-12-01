@@ -356,7 +356,7 @@ def websocket_apply_recommended_threshold(
         connection.send_error(
             msg["id"],
             "insufficient_evidence",
-            "More labelled recognition decisions are required before applying a recommendation",
+            "There is no validated threshold recommendation to apply",
         )
         return
 
@@ -396,7 +396,7 @@ def websocket_apply_recommended_backend_thresholds(
     analysis = analyze_backend_thresholds(history.labelled() if history else [], policy)
     recommendation = analysis["recommended_policy"]
     if not analysis["ready"] or recommendation is None:
-        connection.send_error(msg["id"], "insufficient_evidence", "More labelled raw decisions are required")
+        connection.send_error(msg["id"], "insufficient_evidence", "There is no validated threshold recommendation to apply")
         return
     hass.config_entries.async_update_entry(
         entry, options={**entry.options, "acceptance_thresholds": recommendation}
