@@ -155,11 +155,13 @@ For the easiest enrollment flow:
 1. Open **Speaker Recognition** from the Home Assistant sidebar.
 2. Under **Enroll or retrain a voice**, select the Home Assistant user.
 3. Read the displayed phrase naturally.
-4. Capture the sample with either:
+4. Capture or import the sample:
    - **Record with this device**, when your browser allows microphone access; or
-   - **Record with a voice satellite**, for a compatible Assist satellite.
+   - **Record with a voice satellite**, preferably the one you normally use.
+   - **Import WAV**, for an uncompressed 16-bit PCM WAV recording.
 5. Repeat for the remaining phrases.
 6. When at least five samples are staged, select **Train**.
+7. Select **Test this voice on a satellite** and use a fresh, harmless command.
 
 Five recordings are sufficient. A sixth phrase is available if you want an
 extra sample.
@@ -186,8 +188,9 @@ usually preferable.
 
 ### Retraining a user
 
-You can repeat enrollment later if recognition for a particular person needs
-improvement.
+In **Voices**, select the person and use **Replace one profile recording** to
+choose a recording to retake. Record or import a replacement, then select
+**Train with replacement**. You can also repeat the full enrollment.
 
 Retraining one Home Assistant user replaces only that user's voice profile.
 Other enrolled users are left unchanged.
@@ -244,6 +247,15 @@ By default, Assist waits up to **300 ms** after speech-to-text finishes and
 continues without a speaker identity if the deadline expires. You can change
 **Maximum wait for speaker identity** in each STT proxy's panel settings.
 
+The live test shows **Insufficient speech** when Resemblyzer preprocessing
+leaves no usable signal. Whisper analysis runs separately and may arrive after
+the identity result. Automations that use whisper detection can listen for
+`speaker_recognition_whisper_detected` and correlate it by `entity_id` and
+`utterance_sequence`. The existing `speaker_recognition_detected` event still
+reports the speaker result immediately, with `whisper_pending` indicating
+whether background analysis was scheduled. A busy analyzer skips additional
+turns.
+
 ---
 
 # Recognition calibration
@@ -257,12 +269,13 @@ are replaced as new results arrive; ignoring a pending review also deletes its
 clip. Administrators can review or ignore these decisions under
 **Improve accuracy**.
 
-Unfinished browser or satellite enrollment samples are saved as WAV files
-within Home Assistant's managed media directory until committed or discarded.
+Unfinished browser, satellite, or imported enrollment samples are saved as WAV
+files within Home Assistant's managed media directory. Reopen **Voices** and
+select the same person to resume the draft after a Home Assistant restart.
 You can select **Discard unfinished recordings** without deleting an existing
 voice profile. Files abandoned by interrupted enrollment are cleaned during
 later integration startup after a 24-hour grace period; files still referenced
-by configured enrollment or pending promoted samples are preserved.
+by configured enrollment, a saved draft, or pending promoted samples are preserved.
 
 For recent decisions you can mark the result as:
 
@@ -919,8 +932,9 @@ history limits remain unchanged. No automatic self-training is performed.
 
 ### Advisory enrollment embedding checks
 
-Each captured browser or satellite enrollment recording is saved first, then
-analysed asynchronously by the authoritative local embedding engine. Once three
+Each staged enrollment recording is saved first, then analysed asynchronously by
+the authoritative local embedding engine. A clip with no usable signal is marked
+**Insufficient speech** so you can replace it before training. Once three usable
 staged samples exist, the panel shows **Good sample**, **Inconsistent sample — retake
 recommended**, or **Insufficient evidence yet**. Details show internal consistency
 and, when available, similarity to that user's existing profile. Preview never

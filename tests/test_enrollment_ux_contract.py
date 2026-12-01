@@ -75,7 +75,7 @@ def test_interactive_enrollment_reuses_transactional_profile_update() -> None:
     assert "CONF_PENDING_ENROLLMENT" not in websocket_source
     assert "async_update_entry(entry, options=options)" in websocket_source
     assert "async_apply_enrollment_update" in init_source
-    assert 'staged.pop(user_id, None)' in init_source
+    assert 'await async_consume_committed_drafts(hass, voice_samples)' in init_source
 
 
 def test_retake_cleans_the_superseded_staged_media_file() -> None:
@@ -83,7 +83,7 @@ def test_retake_cleans_the_superseded_staged_media_file() -> None:
     enrollment_source = (ROOT / "enrollment.py").read_text(encoding="utf-8")
 
     assert "previous = staged.get(sample_index)" in enrollment_source
-    assert "previous_path = _managed_media_path(hass, previous_media_id)" in enrollment_source
+    assert "_managed_media_path, hass, previous_media_id" in enrollment_source
     assert "previous_path != absolute_path" in enrollment_source
     assert "_delete_paths, [previous_path]" in enrollment_source
 

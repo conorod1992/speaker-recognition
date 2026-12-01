@@ -12,8 +12,9 @@ import time
 import wave
 
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.storage import Store
 
-from .const import DOMAIN
+from .const import CONF_SAMPLES, CONF_VOICE_SAMPLES, DOMAIN
 
 ENROLLMENT_PHRASES = (
     "The morning light is warm across the kitchen table.",
@@ -39,23 +40,122 @@ class SatelliteEnrollmentSession:
     sample_index: int
     expires_at: float
     claimed_utterance_sequence: int | None = None
+    replacement: dict | None = None
 
 
 def _domain_data(hass: HomeAssistant) -> dict:
     return hass.data.setdefault(DOMAIN, {})
 
 
-def _sample_lock(hass: HomeAssistant, user_id: str) -> asyncio.Lock:
-    """Serialize writes and discards for one speaker."""
-    return _domain_data(hass).setdefault("enrollment_sample_locks", {}).setdefault(
-        user_id, asyncio.Lock()
-    )
+def enrollment_draft_lock(hass: HomeAssistant) -> asyncio.Lock:
+    """Serialize changes to the shared draft store."""
+    return _domain_data(hass).setdefault("enrollment_draft_lock", asyncio.Lock())
 
 
-def staged_samples(hass: HomeAssistant, user_id: str) -> dict[int, dict[str, str]]:
+def staged_samples(hass: HomeAssistant, user_id: str) -> dict[int, dict]:
     """Return staged enrollment samples for a user."""
-    staged = _domain_data(hass).setdefault("enrollment_staged", {})
-    return staged.setdefault(user_id, {})
+    return _domain_data(hass).get("enrollment_staged", {}).get(user_id, {})
+
+
+def profile_recordings(profile: dict) -> list:
+    """Read recordings from both legacy and current enrollment options."""
+    samples = profile.get(CONF_SAMPLES, [])
+    return samples if isinstance(samples, list) else [samples]
+
+
+def _configured_media_ids(profiles: list[dict]) -> set[str]:
+    return {
+        sample["media_content_id"]
+        for profile in profiles
+        for sample in profile_recordings(profile)
+        if isinstance(sample, dict) and isinstance(sample.get("media_content_id"), str)
+    }
+
+
+def _active_media_ids(hass: HomeAssistant) -> set[str]:
+    return _configured_media_ids([
+        profile for entry in hass.config_entries.async_entries(DOMAIN)
+        for profile in entry.options.get(CONF_VOICE_SAMPLES, [])
+    ])
+
+
+def committed_draft_user(hass: HomeAssistant, profiles: list[dict]) -> str | None:
+    """Find an in-flight draft whose media references already reached config storage."""
+    committed = _configured_media_ids(profiles)
+    return next((user_id for user_id, drafts in _domain_data(hass).get("enrollment_staged", {}).items()
+                 if any(sample["media_content_id"] in committed for sample in drafts.values())), None)
+
+
+async def _load_drafts(hass: HomeAssistant) -> None:
+    """Load valid draft references while holding the store lock."""
+    data = _domain_data(hass)
+    if "enrollment_draft_store" in data:
+        return
+    store = Store(hass, 1, f"{DOMAIN}.enrollment_drafts")
+    saved = await store.async_load()
+    rows = saved.get("drafts", {}) if isinstance(saved, dict) else {}
+    drafts = {}
+    for user_id, samples in (rows.items() if isinstance(rows, dict) else ()):
+        if not isinstance(samples, dict):
+            continue
+        valid = {}
+        for index, sample in samples.items():
+            if str(index) not in {str(i) for i in range(len(ENROLLMENT_PHRASES))} or not isinstance(sample, dict):
+                continue
+            media_id = sample.get("media_content_id")
+            if not isinstance(media_id, str):
+                continue
+            replacement = sample.get("replacement")
+            if replacement is not None and (
+                not isinstance(replacement, dict)
+                or type(replacement.get("index")) is not int
+                or replacement["index"] < 0
+                or not isinstance(replacement.get("media_content_id"), str)
+            ):
+                continue
+            path = await hass.async_add_executor_job(_managed_media_path, hass, media_id)
+            if path is not None and await hass.async_add_executor_job(path.is_file):
+                valid[int(index)] = sample
+        if valid:
+            drafts[user_id] = valid
+    data["enrollment_staged"] = drafts
+    data["enrollment_draft_store"] = store
+
+
+async def async_setup_enrollment_drafts(hass: HomeAssistant) -> None:
+    """Restore drafts before the panel or orphan cleanup uses them."""
+    async with enrollment_draft_lock(hass):
+        await _load_drafts(hass)
+
+
+async def _save_drafts(hass: HomeAssistant, drafts: dict) -> None:
+    data = _domain_data(hass)
+    await data["enrollment_draft_store"].async_save({"drafts": drafts})
+    data["enrollment_staged"] = drafts
+
+
+async def async_consume_committed_drafts(hass: HomeAssistant, profiles: list[dict]) -> None:
+    """Drop draft metadata for successful commits while retaining trained WAVs."""
+    async with enrollment_draft_lock(hass):
+        await _load_drafts(hass)
+        committed = _configured_media_ids(profiles)
+        current = _domain_data(hass)["enrollment_staged"]
+        remaining = {}
+        for user_id, staged in current.items():
+            unused = {
+                index: sample for index, sample in staged.items()
+                if sample["media_content_id"] not in committed
+            }
+            if unused:
+                remaining[user_id] = unused
+        if remaining != current:
+            await _save_drafts(hass, remaining)
+
+
+def _check_draft_writable(hass: HomeAssistant, user_id: str) -> None:
+    waiter = _domain_data(hass).get("enrollment_commit_waiters", {}).get(user_id)
+    if waiter is not None and not waiter.done():
+        raise ValueError("Wait for this voice profile to finish training")
 
 
 def _sample_location(
@@ -106,16 +206,21 @@ def _managed_media_path(hass: HomeAssistant, media_id: str) -> Path | None:
 
 async def async_discard_staged_samples(hass: HomeAssistant, user_id: str) -> int:
     """Discard uncommitted audio for one user without touching active profiles."""
-    async with _sample_lock(hass, user_id):
-        staging = _domain_data(hass).setdefault("enrollment_staged", {})
+    async with enrollment_draft_lock(hass):
+        await _load_drafts(hass)
+        _check_draft_writable(hass, user_id)
+        staging = dict(_domain_data(hass)["enrollment_staged"])
         samples = staging.pop(user_id, {})
+        if samples:
+            await _save_drafts(hass, staging)
+        committed = _active_media_ids(hass)
         paths = []
         for sample in samples.values():
             if not isinstance(sample, dict):
                 continue
             media_id = sample.get("media_content_id")
-            if isinstance(media_id, str):
-                path = _managed_media_path(hass, media_id)
+            if isinstance(media_id, str) and media_id not in committed:
+                path = await hass.async_add_executor_job(_managed_media_path, hass, media_id)
                 if path is not None:
                     paths.append(path)
         if paths:
@@ -228,6 +333,8 @@ async def async_stage_pcm_sample(
     sample_index: int,
     pcm_data: bytes,
     sample_rate: int,
+    *,
+    replacement: dict | None = None,
 ) -> dict[str, float | bool | str]:
     """Persist one enrollment sample and return basic quality metrics."""
     if not 0 <= sample_index < len(ENROLLMENT_PHRASES):
@@ -237,18 +344,27 @@ async def async_stage_pcm_sample(
     if len(pcm_data) > sample_rate * 2 * 30:
         raise ValueError("Enrollment sample is too long")
 
-    async with _sample_lock(hass, user_id):
-        staged = staged_samples(hass, user_id)
+    async with enrollment_draft_lock(hass):
+        await _load_drafts(hass)
+        _check_draft_writable(hass, user_id)
+        staged = dict(staged_samples(hass, user_id))
+        if staged and any(sample.get("replacement") != replacement for sample in staged.values()):
+            raise ValueError("Finish or discard this voice's current draft before starting another")
         previous = staged.get(sample_index)
         previous_path: Path | None = None
         if isinstance(previous, dict):
             previous_media_id = previous.get("media_content_id")
-            if isinstance(previous_media_id, str):
-                previous_path = _managed_media_path(hass, previous_media_id)
+            if isinstance(previous_media_id, str) and previous_media_id not in _active_media_ids(hass):
+                previous_path = await hass.async_add_executor_job(
+                    _managed_media_path, hass, previous_media_id
+                )
 
         absolute_path, media_id = _sample_location(hass, user_id, sample_index)
         await hass.async_add_executor_job(_write_wav, absolute_path, pcm_data, sample_rate)
         staged[sample_index] = {"media_content_id": media_id}
+        if replacement is not None:
+            staged[sample_index]["replacement"] = replacement
+        await _save_drafts(hass, {**_domain_data(hass)["enrollment_staged"], user_id: staged})
 
         if previous_path is not None and previous_path != absolute_path:
             await hass.async_add_executor_job(_delete_paths, [previous_path])
@@ -310,7 +426,8 @@ def completed_satellite_capture_ids(hass: HomeAssistant) -> list[str]:
 
 
 def start_satellite_session(
-    hass: HomeAssistant, user_id: str, satellite_id: str, sample_index: int
+    hass: HomeAssistant, user_id: str, satellite_id: str, sample_index: int,
+    replacement: dict | None = None,
 ) -> str:
     """Expect exactly one enrollment turn from a chosen satellite."""
     session_id = secrets.token_urlsafe(12)
@@ -320,6 +437,7 @@ def start_satellite_session(
         satellite_id=satellite_id,
         sample_index=sample_index,
         expires_at=time.monotonic() + _SESSION_TIMEOUT,
+        replacement=replacement,
     )
     return session_id
 
@@ -396,6 +514,7 @@ async def async_capture_claimed_satellite_sample(
         session.sample_index,
         pcm_data,
         sample_rate,
+        replacement=session.replacement,
     )
     sessions.pop(session.satellite_id, None)
     _completed_satellite_captures(hass)[session.session_id] = time.monotonic()
@@ -435,6 +554,7 @@ async def async_capture_satellite_sample(
         session.sample_index,
         pcm_data,
         sample_rate,
+        replacement=session.replacement,
     )
     sessions.pop(satellite_id, None)
     _completed_satellite_captures(hass)[session.session_id] = time.monotonic()

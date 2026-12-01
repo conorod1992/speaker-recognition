@@ -307,7 +307,9 @@ class DecisionHistory:
             engine_id=engine_id,
             recognition_status=(
                 data.get("recognition_status", "evaluated")
-                if data.get("recognition_status", "evaluated") in ("evaluated", "timeout")
+                if data.get("recognition_status", "evaluated") in (
+                    "evaluated", "timeout", "insufficient_speech"
+                )
                 else "unavailable"
             ),
             backend_processing_seconds=float(

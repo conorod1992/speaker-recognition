@@ -28,6 +28,10 @@ MIN_PROFILE_SAMPLES = 3
 DEFAULT_ENGINE_ID = "resemblyzer"
 
 
+class InsufficientSpeechError(RuntimeError):
+    """The backend found no usable speech in this recording."""
+
+
 class RecognitionBackendUnavailable(RuntimeError):
     """Raised when the Speaker Recognition backend cannot provide valid status."""
 
@@ -164,6 +168,11 @@ class SpeakerRecognition:
             headers=self._request_headers(),
             timeout=ClientTimeout(total=timeout_seconds),
         ) as response:
+            if path == "/recognize" and response.status == 422:
+                body = await response.json()
+                detail = body.get("detail") if isinstance(body, dict) else None
+                if isinstance(detail, dict) and detail.get("code") == "insufficient_speech":
+                    raise InsufficientSpeechError("No usable speech was detected")
             response.raise_for_status()
             data = await response.json()
         if not isinstance(data, dict):

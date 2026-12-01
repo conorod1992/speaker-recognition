@@ -89,7 +89,7 @@ async def _analyze(hass, runtime, user_id):
                         not isinstance(item, dict)
                         or item.get("sample_index") != position
                         or item.get("assessment")
-                        not in ("good", "inconsistent", "insufficient_evidence")
+                        not in ("good", "inconsistent", "insufficient_evidence", "insufficient_speech")
                     ):
                         raise ValueError("Invalid sample assessment")
                     mapped[index] = dict(item)

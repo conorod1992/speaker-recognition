@@ -33,7 +33,7 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
       if (completed.includes(sessionId)) {
         this._busy = false;
         this._message = `Sample ${index + 1} captured from the satellite.`;
-        this._sampleIndex = this._nextIncompleteSample(index);
+        if (this._replacementIndex == null) this._sampleIndex = this._nextIncompleteSample(index);
         this._render();
         return;
       }
@@ -46,33 +46,6 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
       if (this.isConnected) this._pollTimer = setTimeout(poll, 1000);
     };
     if (this.isConnected) this._pollTimer = setTimeout(poll, 1000);
-  }
-
-  _pollForLiveTest(sessionId) {
-    if (this._livePollTimer) clearTimeout(this._livePollTimer);
-    const started = Date.now();
-    const poll = async () => {
-      if (!this.isConnected) return;
-      await this._refresh(true);
-      if (!this.isConnected || !this._status) return;
-      const result = this._status.live_test_result;
-      if (result && result.session_id === sessionId) {
-        this._liveBusy = false;
-        this._liveMessage = "Live test completed.";
-        await this._refreshHistory(true);
-        if (!this.isConnected) return;
-        this._render();
-        return;
-      }
-      if (Date.now() - started > 90000) {
-        this._liveBusy = false;
-        this._liveMessage = "No matching Assist turn was seen within 90 seconds. Make sure this pipeline uses the Speaker Recognition STT and Conversation proxies.";
-        this._render();
-        return;
-      }
-      if (this.isConnected) this._livePollTimer = setTimeout(poll, 1000);
-    };
-    if (this.isConnected) this._livePollTimer = setTimeout(poll, 1000);
   }
 
   async _refreshHistory(silent = false) {
@@ -438,7 +411,8 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     const total = (this._status.phrases || []).length;
     const configured = (this._status.enrolled_users || []).includes(this._userId);
     const enrolled = (this._status.backend_profiles || []).includes(this._userId);
-    const remaining = Math.max(0, minimum - staged.length);
+    const replacing = this._replacementIndex != null;
+    const remaining = Math.max(0, (replacing ? 1 : minimum) - staged.length);
 
     const existingStatus = card.querySelector("#selectedEnrollmentStatus");
     if (existingStatus) {
@@ -447,7 +421,7 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
         <div class="profileSummaryChips">
           <span class="profileChip ${enrolled ? "ready" : ""}">${enrolled ? "✓ Voice profile active" : configured ? "Voice profile pending or unavailable" : "No voice profile yet"}</span>
           ${staged.length ? `<span class="profileChip">Updating profile</span>` : ""}
-          <span class="profileChip ${staged.length >= minimum ? "ready" : ""}">${staged.length} of ${minimum} needed</span>
+          <span class="profileChip ${remaining === 0 ? "ready" : ""}">${replacing ? (remaining ? "Replacement needed" : "Replacement staged") : `${staged.length} of ${minimum} needed`}</span>
         </div>
         <p class="muted">${enrolled
           ? (staged.length
@@ -473,7 +447,7 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     }
 
     const phrase = card.querySelector(".phrase");
-    if (phrase) {
+    if (phrase && !replacing) {
       const label = phrase.querySelector("strong");
       if (label) label.textContent = `Phrase ${this._sampleIndex + 1} of ${total}`;
     }
@@ -482,9 +456,9 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     if (commit) {
       const actionRow = commit.closest(".row");
       if (actionRow) actionRow.classList.add("trainingAction");
-      commit.textContent = enrolled ? "Update voice profile" : "Create voice profile";
+      commit.textContent = replacing ? "Train with replacement" : enrolled ? "Update voice profile" : "Create voice profile";
       const guidance = commit.nextElementSibling;
-      if (guidance) {
+      if (guidance && !replacing) {
         guidance.textContent = remaining
           ? `${remaining} more recording${remaining === 1 ? "" : "s"} needed.`
           : `${staged.length} recording${staged.length === 1 ? "" : "s"} ready.`;
@@ -637,6 +611,15 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     const openSetupLiveTest = this.shadowRoot.getElementById("openSetupLiveTest");
     if (openSetupLiveTest) {
       openSetupLiveTest.onclick = () => {
+        this._panelSection = "recognition";
+        this._render();
+        this.shadowRoot.getElementById("liveSatelliteSelect")?.focus();
+      };
+    }
+    const testTrainedVoice = this.shadowRoot.getElementById("testTrainedVoice");
+    if (testTrainedVoice) {
+      testTrainedVoice.onclick = () => {
+        this._liveExpectedUserId = this._lastTrainedUserId;
         this._panelSection = "recognition";
         this._render();
         this.shadowRoot.getElementById("liveSatelliteSelect")?.focus();

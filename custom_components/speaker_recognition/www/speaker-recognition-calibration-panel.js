@@ -69,7 +69,7 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     const rendered = super._renderLiveResult(result);
     if (!result || !rendered) return rendered;
 
-    const whisperLabel = result.whisper_available === false
+    const whisperLabel = result.whisper_pending ? "Analysis pending" : result.whisper_available === false
       ? "Unavailable"
       : (result.whispering ? "Yes" : "No");
     const whisperScore = result.whisper_available === false
@@ -206,7 +206,9 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
 
     return decisions.slice(0, 10).map(item => {
       const applied = Boolean(item.identity_eligible && item.user_id);
-      const outcome = item.recognition_status === "timeout"
+      const outcome = item.recognition_status === "insufficient_speech"
+        ? "Insufficient speech"
+        : item.recognition_status === "timeout"
         ? "Speaker identity timed out"
         : item.recognition_status === "unavailable"
         ? "Recognition unavailable"

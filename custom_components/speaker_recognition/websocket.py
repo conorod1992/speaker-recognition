@@ -13,7 +13,7 @@ from homeassistant.components.assist_satellite import AssistSatelliteEntityFeatu
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 
-from .audio import decode_wav
+from .audio import MAX_LOCAL_WAV_BYTES, decode_wav
 from .calibration import analyze_backend_thresholds, analyze_thresholds
 from .const import (
     CONF_CONVERSATION_ENTITY,
@@ -35,17 +35,22 @@ from .enrollment import (
     async_stage_pcm_sample,
     cancel_satellite_session,
     completed_satellite_capture_ids,
+    enrollment_draft_lock,
+    profile_recordings,
     staged_samples,
     start_satellite_session,
 )
 from .review_audio_websocket import async_save_decision_feedback
 from .telemetry import get_decision_history
 from .promotions import pending_promotions, promotion_lock, async_promote_decision, async_discard_promotions
+from .recognition import InsufficientSpeechError
 
 _FEEDBACK_VALUES = ("correct", "wrong_speaker", "missed_speaker")
 _ENROLLMENT_SAMPLE_INDEX = vol.All(
     int, vol.Range(min=0, max=len(ENROLLMENT_PHRASES) - 1)
 )
+_WAV_BASE64 = vol.All(str, vol.Length(max=4 * ((MAX_LOCAL_WAV_BYTES + 2) // 3)))
+_REPLACEMENT_INDEX = vol.All(int, vol.Range(min=0))
 
 
 def _main_entry(hass: HomeAssistant) -> ConfigEntry | None:
@@ -96,6 +101,23 @@ def _replace_user_samples(
     return retained
 
 
+def _replacement_target(entry: ConfigEntry | None, msg: dict[str, Any]) -> dict | None:
+    index = msg.get("replacement_index")
+    if index is None:
+        return None
+    if type(index) is not int or msg["sample_index"] != 0:
+        raise ValueError("Choose one recording to replace")
+    profiles = entry.options.get(CONF_VOICE_SAMPLES, []) if entry else []
+    profile = next((row for row in profiles if row.get(CONF_USER) == msg["user_id"]), {})
+    recordings = profile_recordings(profile)
+    if index >= len(recordings) or not isinstance(recordings[index], dict):
+        raise ValueError("The selected profile recording is no longer available")
+    media_id = recordings[index].get("media_content_id")
+    if not isinstance(media_id, str):
+        raise ValueError("The selected profile recording is no longer available")
+    return {"index": index, "media_content_id": media_id}
+
+
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/status"})
 @websocket_api.require_admin
 @websocket_api.async_response
@@ -139,10 +161,29 @@ async def websocket_status(
             enrollment_satellites.append(satellite)
 
     staged: dict[str, list[int]] = {}
+    replacement_drafts = {}
+    profile_clips = {}
     domain_data = hass.data.setdefault(DOMAIN, {})
     for user_id, values in domain_data.get("enrollment_staged", {}).items():
         if isinstance(values, dict):
             staged[user_id] = sorted(int(index) for index in values)
+            replacement = values.get(0, {}).get("replacement")
+            if replacement is not None:
+                replacement_drafts[user_id] = replacement["index"]
+    for profile in entry.options.get(CONF_VOICE_SAMPLES, []) if entry else []:
+        if not isinstance(profile, dict) or not isinstance(profile.get(CONF_USER), str):
+            continue
+        metadata = profile.get("sample_metadata", [])
+        metadata = metadata if isinstance(metadata, list) else []
+        profile_clips[profile[CONF_USER]] = [
+            {
+                "index": index,
+                "phrase": metadata[index].get("phrase")
+                if index < len(metadata) and isinstance(metadata[index], dict) else None,
+            }
+            for index, item in enumerate(profile_recordings(profile))
+            if isinstance(item, dict) and isinstance(item.get("media_content_id"), str)
+        ]
 
     live_session, live_result = live_test_status(hass)
     connection.send_result(
@@ -158,6 +199,8 @@ async def websocket_status(
             "satellites": satellites,
             "enrollment_satellites": enrollment_satellites,
             "staged": staged,
+            "replacement_drafts": replacement_drafts,
+            "profile_clips": profile_clips,
             "enrollment_quality": domain_data.get("enrollment_quality", {}),
             "promoted_samples": pending_promotions(hass),
             "profile_promoted_counts": {
@@ -385,7 +428,8 @@ async def websocket_decision_feedback(
         vol.Required("type"): f"{DOMAIN}/stage_sample",
         vol.Required("user_id"): str,
         vol.Required("sample_index"): _ENROLLMENT_SAMPLE_INDEX,
-        vol.Required("wav_base64"): str,
+        vol.Required("wav_base64"): _WAV_BASE64,
+        vol.Optional("replacement_index"): _REPLACEMENT_INDEX,
     }
 )
 @websocket_api.require_admin
@@ -395,9 +439,12 @@ async def websocket_stage_sample(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Validate and stage a WAV sample recorded in the browser."""
+    """Validate and stage a WAV sample recorded in the browser or imported."""
     try:
+        replacement = _replacement_target(_main_entry(hass), msg)
         wav_data = base64.b64decode(msg["wav_base64"], validate=True)
+        if len(wav_data) > MAX_LOCAL_WAV_BYTES:
+            raise ValueError("WAV file exceeds the 16 MiB upload limit")
         pcm_data, sample_rate = await hass.async_add_executor_job(decode_wav, wav_data)
         quality = await async_stage_pcm_sample(
             hass,
@@ -405,8 +452,9 @@ async def websocket_stage_sample(
             msg["sample_index"],
             pcm_data,
             sample_rate,
+            replacement=replacement,
         )
-    except (ValueError, TypeError) as err:
+    except (ValueError, TypeError, OSError) as err:
         connection.send_error(msg["id"], "invalid_sample", str(err))
         return
     connection.send_result(msg["id"], quality)
@@ -418,6 +466,7 @@ async def websocket_stage_sample(
         vol.Required("user_id"): str,
         vol.Required("satellite_id"): str,
         vol.Required("sample_index"): _ENROLLMENT_SAMPLE_INDEX,
+        vol.Optional("replacement_index"): _REPLACEMENT_INDEX,
     }
 )
 @websocket_api.require_admin
@@ -444,8 +493,16 @@ async def websocket_start_satellite_sample(
         return
 
     sample_index = msg["sample_index"]
+    try:
+        replacement = _replacement_target(_main_entry(hass), msg)
+        staged = staged_samples(hass, msg["user_id"])
+        if any(sample.get("replacement") != replacement for sample in staged.values()):
+            raise ValueError("Finish or discard this voice's current draft before starting another")
+    except ValueError as err:
+        connection.send_error(msg["id"], "invalid_sample", str(err))
+        return
     session_id = start_satellite_session(
-        hass, msg["user_id"], satellite_id, sample_index
+        hass, msg["user_id"], satellite_id, sample_index, replacement
     )
     phrase = ENROLLMENT_PHRASES[sample_index]
     try:
@@ -544,7 +601,8 @@ async def websocket_commit_enrollment(
     previous = next((row for row in existing if row.get(CONF_USER) == msg["user_id"]), None)
     staged = staged_samples(hass, msg["user_id"])
     ordered = [(index, staged[index]) for index in sorted(staged)]
-    if len(ordered) < MIN_ENROLLMENT_SAMPLES and not (promoted and previous and not ordered):
+    single_replacement = staged.get(0, {}).get("replacement")
+    if not single_replacement and len(ordered) < MIN_ENROLLMENT_SAMPLES and not (promoted and previous and not ordered):
         connection.send_error(
             msg["id"],
             "too_few_samples",
@@ -556,7 +614,7 @@ async def websocket_commit_enrollment(
     domain_data = hass.data.setdefault(DOMAIN, {})
     waiters = domain_data.setdefault("enrollment_commit_waiters", {})
     update_lock = domain_data.get("main_update_lock")
-    if any(not waiter.done() for waiter in waiters.values()) or (
+    if enrollment_draft_lock(hass).locked() or any(not waiter.done() for waiter in waiters.values()) or (
         update_lock is not None and update_lock.locked()
     ):
         connection.send_error(
@@ -564,10 +622,31 @@ async def websocket_commit_enrollment(
         )
         return
 
+    quality = domain_data.get("enrollment_quality", {}).get(user_id, {}).get("samples", {})
+    if any(quality.get(index, {}).get("assessment") == "insufficient_speech" for index, _ in ordered):
+        connection.send_error(msg["id"], "insufficient_speech", "Re-record samples with no usable speech before training")
+        return
+    if single_replacement:
+        recordings = list(profile_recordings(previous or {}))
+        index = single_replacement["index"]
+        if (
+            index >= len(recordings)
+            or not isinstance(recordings[index], dict)
+            or recordings[index].get("media_content_id") != single_replacement["media_content_id"]
+        ):
+            connection.send_error(msg["id"], "profile_changed", "The profile changed. Discard the replacement and select a recording again.")
+            return
+        recordings[index] = {"media_content_id": staged[0]["media_content_id"]}
+        replacement = [
+            {**row, CONF_SAMPLES: recordings} if row is previous else row for row in existing
+        ]
+        promoted = []
+    else:
+        replacement = _replace_user_samples(existing, user_id, ordered) if ordered else [dict(row) for row in existing]
+
     completion = hass.loop.create_future()
     waiters[user_id] = completion
     options = dict(entry.options)
-    replacement = _replace_user_samples(existing, user_id, ordered) if ordered else [dict(row) for row in existing]
     for row in replacement:
         if row.get(CONF_USER) == user_id:
             base_samples = row.get(CONF_SAMPLES, [])
@@ -654,6 +733,9 @@ async def websocket_test_sample(
         wav_data = base64.b64decode(msg["wav_base64"], validate=True)
         pcm_data, sample_rate = await hass.async_add_executor_job(decode_wav, wav_data)
         result = await entry.runtime_data.async_recognize(pcm_data, sample_rate)
+    except InsufficientSpeechError as err:
+        connection.send_error(msg["id"], "insufficient_speech", str(err))
+        return
     except (ValueError, TypeError) as err:
         connection.send_error(msg["id"], "invalid_sample", str(err))
         return
@@ -686,7 +768,11 @@ async def websocket_discard_staged_samples(hass, connection, msg):
     if any(not waiter.done() for waiter in waiters.values()):
         connection.send_error(msg["id"], "commit_in_progress", "Enrollment is being saved")
         return
-    count = await async_discard_staged_samples(hass, msg["user_id"])
+    try:
+        count = await async_discard_staged_samples(hass, msg["user_id"])
+    except (ValueError, OSError) as err:
+        connection.send_error(msg["id"], "discard_failed", str(err))
+        return
     connection.send_result(msg["id"], {"discarded": count})
 
 

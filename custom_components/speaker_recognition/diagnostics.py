@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import logging
 import time
 from typing import Any
 from uuid import uuid4
@@ -14,9 +15,10 @@ from homeassistant.core import HomeAssistant
 from .const import CONF_BACKEND_TOKEN, DOMAIN
 from .correlation import CorrelatedRecognition
 from .telemetry import get_decision_history
-from .whisper import cached_detection
+from .whisper import WhisperDetection, detect_whisper
 
 _LIVE_TEST_TIMEOUT = 90.0
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -120,25 +122,45 @@ def claim_live_test_turn(hass: HomeAssistant, utterance_sequence: int) -> bool:
     return True
 
 
-def _whisper_diagnostics(
-    data: dict[str, Any], recognition: CorrelatedRecognition
-) -> dict[str, float]:
-    """Return component features from the exact whisper analysis, without raw audio."""
-    audio_cache = data.get("utterance_audio")
-    if not isinstance(audio_cache, dict):
-        return {}
+def schedule_whisper_analysis(
+    hass: HomeAssistant, sequence: int, entity_id: str | None, pcm: bytes, rate: int
+) -> bool:
+    """Run at most one optional analysis at a time, outside the Assist wait."""
+    data = _domain_data(hass)
+    current = data.get("whisper_task")
+    if current is not None and not current.done():
+        return False
 
-    cached_audio = audio_cache.get(recognition.utterance_sequence)
-    if (
-        not isinstance(cached_audio, tuple)
-        or len(cached_audio) != 2
-        or not isinstance(cached_audio[0], bytes)
-        or not isinstance(cached_audio[1], int)
-    ):
-        return {}
+    async def analyze() -> None:
+        try:
+            detection = await hass.async_add_executor_job(
+                detect_whisper, pcm[:rate * 2 * 30], rate
+            )
+        except Exception:
+            _LOGGER.exception("Whisper analysis failed for Assist turn %s", sequence)
+            detection = WhisperDetection(False, 0.0, False)
+        fields = {
+            "whispering": detection.whispering,
+            "whisper_score": detection.score,
+            "whisper_available": detection.available,
+            "whisper_pending": False,
+            "whisper_diagnostics": detection.diagnostics() if detection.available else {},
+        }
+        results = data.setdefault("whisper_results", {})
+        results[sequence] = fields
+        while len(results) > 8:
+            results.pop(next(iter(results)))
+        live_result = data.get("live_test_result")
+        if live_result is not None and live_result["utterance_sequence"] == sequence:
+            live_result.update(fields)
+        hass.bus.async_fire("speaker_recognition_whisper_detected", {
+            "entity_id": entity_id, "utterance_sequence": sequence, **fields,
+        })
 
-    detection = cached_detection(cached_audio[0], cached_audio[1])
-    return detection.diagnostics() if detection is not None else {}
+    data["whisper_task"] = hass.async_create_background_task(
+        analyze(), "Speaker Recognition whisper analysis"
+    )
+    return True
 
 
 def record_live_test_result(
@@ -191,7 +213,8 @@ def record_live_test_result(
         "whispering": recognition.whispering,
         "whisper_score": recognition.whisper_score,
         "whisper_available": recognition.whisper_available,
-        "whisper_diagnostics": _whisper_diagnostics(data, recognition),
+        "whisper_pending": recognition.whisper_pending,
+        "whisper_diagnostics": {},
         "stt_seconds": recognition.stt_seconds,
         "recognition_seconds": recognition.recognition_seconds,
         "preparation_seconds": recognition.preparation_seconds,
@@ -200,6 +223,9 @@ def record_live_test_result(
         "utterance_sequence": recognition.utterance_sequence,
         "stt_entity_id": recognition.stt_entity_id,
     }
+    data["live_test_result"].update(
+        data.get("whisper_results", {}).get(recognition.utterance_sequence, {})
+    )
     if conversation_checked:
         data.pop("live_test_session", None)
     return True

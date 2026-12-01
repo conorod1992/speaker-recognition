@@ -13,7 +13,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from speaker_recognition.const import DEFAULT_ENGINE_ID
-from speaker_recognition.engines import SpeakerEmbeddingEngine, create_engine
+from speaker_recognition.engines import InsufficientSpeechError, SpeakerEmbeddingEngine, create_engine
 from speaker_recognition.models import (
     AudioInput,
     Config,
@@ -500,25 +500,36 @@ class SpeakerRecognizer:
         if len(users) != 1 or len(request.voice_samples) > 12:
             raise ValueError("Quality preview requires one user and at most twelve staged samples")
         user_id = next(iter(users))
-        embeddings = np.stack([
-            self._normalize_embedding(self._staged_embedding(sample.audio, preview=True))
-            for sample in request.voice_samples
-        ]).astype(np.float32, copy=False)
-        if self._reference_embeddings and embeddings.shape[1] != next(iter(self._reference_embeddings.values())).size:
-            raise ValueError("Sample embedding dimensions do not match profiles")
-        enough = len(embeddings) >= MIN_PROFILE_SAMPLES
-        consistency, outliers = self._profile_diagnostics(embeddings)
+        assessments = []
+        embedded = []
+        for index, sample in enumerate(request.voice_samples, 1):
+            assessment = EnrollmentSampleQuality(sample_index=index, assessment="insufficient_evidence")
+            assessments.append(assessment)
+            try:
+                embedding = self._normalize_embedding(self._staged_embedding(sample.audio, preview=True))
+            except InsufficientSpeechError:
+                assessment.assessment = "insufficient_speech"
+                continue
+            embedded.append((assessment, embedding))
+
         reference = self._reference_embeddings.get(user_id)
+        consistency = None
+        if embedded:
+            embeddings = np.stack([embedding for _, embedding in embedded])
+            if self._reference_embeddings and embeddings.shape[1] != next(iter(self._reference_embeddings.values())).size:
+                raise ValueError("Sample embedding dimensions do not match profiles")
+            if len(embeddings) >= MIN_PROFILE_SAMPLES:
+                consistency, outliers = self._profile_diagnostics(embeddings)
+                for index, (assessment, _) in enumerate(embedded, 1):
+                    assessment.outlier = index in outliers
+                    assessment.assessment = "inconsistent" if assessment.outlier or consistency < 0.5 else "good"
+            if reference is not None:
+                for assessment, embedding in embedded:
+                    assessment.profile_similarity = float(np.dot(embedding, reference))
         return EnrollmentQualityResult(
             engine_id=self.engine_id,
-            consistency=consistency if enough else None,
-            samples=[EnrollmentSampleQuality(
-                sample_index=index + 1,
-                assessment=("insufficient_evidence" if not enough else
-                            "inconsistent" if index + 1 in outliers or consistency < 0.5 else "good"),
-                outlier=enough and index + 1 in outliers,
-                profile_similarity=float(np.dot(embedding, reference)) if reference is not None else None,
-            ) for index, embedding in enumerate(embeddings)],
+            consistency=consistency,
+            samples=assessments,
         )
 
     def train(self, request: TrainingRequest) -> TrainingResult:

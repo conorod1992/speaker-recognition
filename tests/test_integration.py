@@ -3,7 +3,7 @@
 import base64
 import socket
 import wave
-from multiprocessing import Process
+from multiprocessing import get_context
 from pathlib import Path
 
 import pytest
@@ -48,26 +48,31 @@ def api_server() -> str:
         port = server_socket.getsockname()[1]
 
     api_base_url = f"http://{API_HOST}:{port}"
-    server_process = Process(target=start_api_server, args=(port,))
+    # The suite can initialize Torch in the parent before the API subprocess.
+    # A fresh interpreter avoids inheriting its worker threads/locks on Linux.
+    server_process = get_context("spawn").Process(target=start_api_server, args=(port,))
     server_process.start()
 
-    for attempt in range(30):
-        try:
-            response = httpx.get(f"{api_base_url}/health", timeout=1.0)
-            if response.status_code == 200:
-                break
-        except (httpx.ConnectError, httpx.TimeoutException):
-            if attempt == 29:
-                server_process.terminate()
-                server_process.join(timeout=5)
-                raise RuntimeError("Server failed to start within timeout")
+    try:
+        deadline = time.monotonic() + 45
+        while server_process.is_alive() and time.monotonic() < deadline:
+            try:
+                response = httpx.get(f"{api_base_url}/health", timeout=1.0)
+                if response.status_code == 200:
+                    break
+            except (httpx.ConnectError, httpx.TimeoutException):
+                pass
             time.sleep(0.5)
-
-    yield api_base_url
-    server_process.terminate()
-    server_process.join(timeout=5)
-    if server_process.is_alive():
-        server_process.kill()
+        else:
+            raise RuntimeError(f"API server did not become ready (exit code {server_process.exitcode})")
+        yield api_base_url
+    finally:
+        if server_process.is_alive():
+            server_process.terminate()
+        server_process.join(timeout=5)
+        if server_process.is_alive():
+            server_process.kill()
+            server_process.join()
 
 
 @pytest.mark.asyncio
@@ -122,6 +127,20 @@ async def test_train_and_recognize_speakers(api_server: str):
         persisted_status = await client.health_check()
         assert persisted_status.trained
         assert {"speaker1", "speaker2"} <= set(persisted_status.enrolled_users)
+
+        import httpx
+
+        # This input has a nonzero peak but contains only an impulse and silence.
+        impulse = b"\x14\x00" + b"\x00\x00" * 31999
+        async with httpx.AsyncClient() as http:
+            rejected = await http.post(f"{api_server}/recognize", json={
+                "audio": {
+                    "audio_data": base64.b64encode(impulse).decode("ascii"),
+                    "sample_rate": 16000,
+                },
+            })
+        assert rejected.status_code == 422
+        assert rejected.json()["detail"]["code"] == "insufficient_speech"
 
         speaker1_recognition_audio, speaker1_rec_rate = read_audio_file_as_base64(
             speaker1_recognition_file

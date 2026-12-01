@@ -25,7 +25,13 @@ from .const import (
     effective_backend_url,
 )
 from .enhancement_websocket import async_register_enhancement_websocket
-from .enrollment import async_cleanup_managed_samples, async_cleanup_orphaned_samples
+from .enrollment import (
+    async_cleanup_managed_samples,
+    async_cleanup_orphaned_samples,
+    async_consume_committed_drafts,
+    async_setup_enrollment_drafts,
+    committed_draft_user,
+)
 from .frontend import async_register_frontend
 from .lifecycle import (
     EnrollmentUpdateFailed,
@@ -113,6 +119,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     await async_register_frontend(hass)
     history = await async_setup_decision_history(hass)
     await async_setup_promotions(hass)
+    await async_setup_enrollment_drafts(hass)
     await async_setup_live_model_evaluation(hass)
     domain_data = hass.data.setdefault(DOMAIN, {})
 
@@ -214,6 +221,9 @@ async def async_setup_main_entry(
 
     pending_user_value = entry.options.get(CONF_PENDING_ENROLLMENT)
     pending_user = pending_user_value if isinstance(pending_user_value, str) else None
+    # HA can restart after saving new config references but before training finishes.
+    if pending_user is None:
+        pending_user = committed_draft_user(hass, voice_samples)
     try:
         pending_succeeded = await async_initialize_recognition(recognition, pending_user)
     except (RecognitionBackendUnavailable, ProfileReconciliationFailed) as error:
@@ -228,6 +238,8 @@ async def async_setup_main_entry(
 
     try:
         await async_reconcile_promotions(hass, voice_samples)
+        if pending_user is None or pending_succeeded:
+            await async_consume_committed_drafts(hass, voice_samples)
     except OSError:
         _LOGGER.warning("Unable to reconcile promoted sample metadata; will retry on reload")
     try:
@@ -329,13 +341,9 @@ async def _async_update_main_entry(
         )
         try:
             await async_reconcile_promotions(hass, voice_samples)
+            await async_consume_committed_drafts(hass, voice_samples)
         except OSError:
-            _LOGGER.warning("Promoted sample metadata cleanup deferred until reload")
-
-    staged = hass.data.get(DOMAIN, {}).get("enrollment_staged")
-    if changed_users and isinstance(staged, dict):
-        for user_id in changed_users:
-            staged.pop(user_id, None)
+            _LOGGER.warning("Enrollment draft metadata cleanup deferred until reload")
 
     try:
         await hass.config_entries.async_reload(entry.entry_id)

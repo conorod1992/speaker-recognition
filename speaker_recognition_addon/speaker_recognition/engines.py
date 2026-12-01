@@ -50,6 +50,10 @@ class SpeakerEmbeddingEngine(Protocol):
         """Create one speaker embedding from an engine-prepared waveform."""
 
 
+class InsufficientSpeechError(ValueError):
+    """The audio has no usable speech for a speaker embedding."""
+
+
 class ResemblyzerEngine:
     """Resemblyzer speaker embedding engine."""
 
@@ -73,13 +77,15 @@ class ResemblyzerEngine:
         audio_bytes = base64.b64decode(audio_input.audio_data)
         audio_array_int16 = np.frombuffer(audio_bytes, dtype=np.int16).copy()
         if audio_array_int16.size == 0:
-            raise ValueError("Empty audio data")
+            raise InsufficientSpeechError("Empty audio data")
         audio_array_float32 = audio_array_int16.astype(np.float32) / 32768.0
         if float(np.max(np.abs(audio_array_float32))) < 1e-5:
-            raise ValueError("Audio data contains no usable speech signal")
+            raise InsufficientSpeechError("Audio data contains no usable speech signal")
         result: NDArray[np.float32] = resemblyzer.preprocess_wav(
             audio_array_float32, source_sr=audio_input.sample_rate
         )
+        if result.size == 0:
+            raise InsufficientSpeechError("No speech remained after preprocessing")
         return result
 
     def embed_prepared(self, waveform: NDArray[np.float32]) -> NDArray[np.float32]:

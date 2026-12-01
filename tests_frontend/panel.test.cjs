@@ -153,6 +153,24 @@ test("setup requires evidence from the conversation proxy", t => {
   assert.match(setupStatus(), /○ Satellite test recognised/);
 });
 
+test("a WAV can be imported for one profile recording", async t => {
+  const { p, w } = setup(t);
+  p._status.staged.alice = [];
+  p._status.profile_clips = { alice: [{ index: 1, phrase: "Voice phrase" }] };
+  p._render();
+  const select = p.shadowRoot.getElementById("replaceSampleSelect");
+  select.value = "1";
+  select.dispatchEvent(new w.Event("change"));
+  const sent = [];
+  p._call = async msg => { sent.push(msg); return { duration: 1 }; };
+  await p._importWav({ size: 4, arrayBuffer: async () => Uint8Array.of(1, 2, 3, 4).buffer });
+  await p._useRecording();
+  assert.equal(sent[0].type, "speaker_recognition/stage_sample");
+  assert.equal(sent[0].sample_index, 0);
+  assert.equal(sent[0].replacement_index, 1);
+  assert.equal(sent[0].wav_base64, "AQIDBA==");
+});
+
 test("quality refresh preserves settings draft, caret, focus, and disclosure", t => {
   const { p, w } = setup(t);
   p._panelSection = "settings";

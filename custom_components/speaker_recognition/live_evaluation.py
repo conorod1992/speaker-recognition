@@ -426,11 +426,14 @@ class LiveEvaluationSpeakerRecognition(SpeakerRecognition):
             if evaluation is not None and self.shadow_ready
             else None
         )
-        result = await super().async_recognize(audio_data, sample_rate=sample_rate)
-        if key is not None and evaluation is not None:
-            evaluation.record_authoritative_result(
-                key, result, call_seconds=perf_counter() - started
-            )
+        result = None
+        try:
+            result = await super().async_recognize(audio_data, sample_rate=sample_rate)
+        finally:
+            if key is not None and evaluation is not None:
+                evaluation.record_authoritative_result(
+                    key, result, call_seconds=perf_counter() - started
+                )
         return result
 
 
