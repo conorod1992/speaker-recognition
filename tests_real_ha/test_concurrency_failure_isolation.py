@@ -155,6 +155,18 @@ class EarlyReturnSourceSTT(ConcurrentSourceSTT):
         return stt.SpeechResult("partial", stt.SpeechResultState.SUCCESS)
 
 
+class EarlyErrorSourceSTT(ConcurrentSourceSTT):
+    """Provider that fails after reading part of the stream without raising."""
+
+    async def async_process_audio_stream(
+        self, metadata: stt.SpeechMetadata, stream: AsyncIterable[bytes]
+    ) -> stt.SpeechResult:
+        del metadata
+        async for _chunk in stream:
+            break
+        return stt.SpeechResult(None, stt.SpeechResultState.ERROR)
+
+
 class MarkerRecognition:
     """Return deterministic identities from the first PCM sample byte."""
 
@@ -328,16 +340,17 @@ async def test_recognition_failure_in_one_stt_turn_does_not_poison_sibling(
 
 
 @pytest.mark.asyncio
-async def test_source_returning_before_eof_skips_recognition_without_stale_identity(
+async def test_source_returning_before_eof_recognizes_audio_it_read(
     hass: HomeAssistant,
 ) -> None:
-    """An STT provider that abandons the stream cannot correlate partial audio."""
+    """A provider that ends the utterance itself is recognized on what it read."""
     alice = await hass.auth.async_create_user("Alice")
+    bob = await hass.auth.async_create_user("Bob")
     main = _main_entry(hass)
     main.runtime_data = MarkerRecognition({1: alice.id})
     entity = _stt_entity(hass, main)
 
-    set_correlated_recognition(_correlated(alice.id, 99))
+    set_correlated_recognition(_correlated(bob.id, 99))
     with patch(
         "custom_components.speaker_recognition.stt.async_get_speech_to_text_entity",
         return_value=EarlyReturnSourceSTT(),
@@ -347,8 +360,36 @@ async def test_source_returning_before_eof_skips_recognition_without_stale_ident
     correlated = take_correlated_recognition()
     assert result.text == "partial"
     assert correlated is not None
+    assert correlated.utterance_sequence != 99
+    assert correlated.user_id == alice.id
+    assert correlated.accepted is True
+    assert correlated.audio_seconds == 0.25
+
+
+@pytest.mark.asyncio
+async def test_source_failing_before_eof_skips_recognition_without_stale_identity(
+    hass: HomeAssistant,
+) -> None:
+    """A provider that fails on a partly read stream cannot correlate the fragment."""
+    alice = await hass.auth.async_create_user("Alice")
+    main = _main_entry(hass)
+    main.runtime_data = MarkerRecognition({1: alice.id})
+    entity = _stt_entity(hass, main)
+
+    set_correlated_recognition(_correlated(alice.id, 99))
+    with patch(
+        "custom_components.speaker_recognition.stt.async_get_speech_to_text_entity",
+        return_value=EarlyErrorSourceSTT(),
+    ):
+        result = await entity.async_process_audio_stream(_metadata(), _stream(1))
+
+    correlated = take_correlated_recognition()
+    assert result.result == stt.SpeechResultState.ERROR
+    assert correlated is not None
+    assert correlated.utterance_sequence != 99
     assert correlated.user_id is None
     assert correlated.accepted is False
+    assert correlated.audio_seconds is None
 
 
 @pytest.mark.asyncio
