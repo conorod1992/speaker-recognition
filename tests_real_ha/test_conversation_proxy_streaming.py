@@ -11,11 +11,12 @@ from unittest.mock import patch
 
 import pytest
 from homeassistant.components import conversation, tts
-from homeassistant.components.assist_pipeline.models import PipelineEvent, PipelineStage
-from homeassistant.components.assist_pipeline.pipeline import (
+from homeassistant.components.assist_pipeline import (
     Pipeline,
+    PipelineEvent,
     PipelineInput,
     PipelineRun,
+    PipelineStage,
 )
 from homeassistant.components.conversation.const import DATA_COMPONENT
 from homeassistant.config_entries import ConfigEntryState
