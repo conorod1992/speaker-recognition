@@ -82,7 +82,8 @@ async def test_recognition_failure_preserves_stt_result() -> None:
 
 
 @pytest.mark.asyncio
-async def test_recognition_deadline_returns_stt_before_late_result() -> None:
+@pytest.mark.parametrize("early_return", [False, True])
+async def test_recognition_deadline_returns_stt_before_late_result(early_return) -> None:
     stream_module = _load_stream_module()
     started = asyncio.Event()
     cancelled = asyncio.Event()
@@ -94,6 +95,12 @@ async def test_recognition_deadline_returns_stt_before_late_result() -> None:
         yield b"audio"
 
     async def stt_handler(stream):
+        if early_return:
+            async for chunk in stream:
+                assert chunk == b"audio"
+                break
+            assert not started.is_set()
+            return "transcription"
         assert [chunk async for chunk in stream] == [b"audio"]
         await started.wait()
         return "transcription"
@@ -111,7 +118,9 @@ async def test_recognition_deadline_returns_stt_before_late_result() -> None:
     result = await asyncio.wait_for(
         stream_module.async_process_buffered_stream(
             incoming_stream(), stt_handler, recognition_handler,
-            recognition_wait_seconds=0.01, on_recognition_timeout=lambda: timeouts.append(True),
+            recognition_wait_seconds=0.01,
+            on_recognition_timeout=lambda: timeouts.append(True),
+            accept_early_return=lambda result: result == "transcription",
         ),
         timeout=1,
     )
@@ -149,3 +158,157 @@ async def test_oversized_audio_is_forwarded_but_not_recognized(monkeypatch) -> N
 
     assert result == ("transcription", None)
     assert recognition_called is False
+
+
+@pytest.mark.asyncio
+async def test_early_return_without_acceptance_skips_recognition() -> None:
+    """Without a caller decision, audio read before an early return is ignored."""
+    stream_module = _load_stream_module()
+    recognition_called = False
+
+    async def incoming_stream():
+        yield b"first"
+        yield b"second"
+
+    async def stt_handler(stream):
+        async for _chunk in stream:
+            break
+        return "transcription"
+
+    async def recognition_handler(audio: bytes):
+        nonlocal recognition_called
+        recognition_called = True
+        return audio
+
+    result = await stream_module.async_process_buffered_stream(
+        incoming_stream(), stt_handler, recognition_handler
+    )
+
+    assert result == ("transcription", None)
+    assert recognition_called is False
+
+
+@pytest.mark.asyncio
+async def test_accepted_early_return_recognizes_audio_read_by_provider() -> None:
+    """A provider that ends the utterance itself still gets speaker recognition."""
+    stream_module = _load_stream_module()
+    checked_results = []
+
+    async def incoming_stream():
+        yield b"first"
+        yield b"second"
+        yield b"never-read"
+
+    async def stt_handler(stream):
+        received = []
+        async for chunk in stream:
+            received.append(chunk)
+            if len(received) == 2:
+                break
+        return "transcription"
+
+    async def recognition_handler(audio: bytes):
+        return audio
+
+    def accept_early_return(stt_result) -> bool:
+        checked_results.append(stt_result)
+        return True
+
+    result = await stream_module.async_process_buffered_stream(
+        incoming_stream(),
+        stt_handler,
+        recognition_handler,
+        accept_early_return=accept_early_return,
+    )
+
+    assert result == ("transcription", b"firstsecond")
+    assert checked_results == ["transcription"]
+
+
+@pytest.mark.asyncio
+async def test_rejected_early_return_skips_recognition() -> None:
+    """A failed early return never feeds a fragment to recognition."""
+    stream_module = _load_stream_module()
+    recognition_called = False
+
+    async def incoming_stream():
+        yield b"fragment"
+        yield b"rest"
+
+    async def stt_handler(stream):
+        async for _chunk in stream:
+            break
+        return "error"
+
+    async def recognition_handler(audio: bytes):
+        nonlocal recognition_called
+        recognition_called = True
+        return audio
+
+    result = await stream_module.async_process_buffered_stream(
+        incoming_stream(),
+        stt_handler,
+        recognition_handler,
+        accept_early_return=lambda stt_result: stt_result != "error",
+    )
+
+    assert result == ("error", None)
+    assert recognition_called is False
+
+
+@pytest.mark.asyncio
+async def test_failing_early_return_check_preserves_stt_result() -> None:
+    """An exception in the acceptance check skips recognition, never STT."""
+    stream_module = _load_stream_module()
+
+    async def incoming_stream():
+        yield b"audio"
+        yield b"rest"
+
+    async def stt_handler(stream):
+        async for _chunk in stream:
+            break
+        return "transcription"
+
+    async def recognition_handler(audio: bytes):
+        return audio
+
+    def accept_early_return(stt_result) -> bool:
+        raise RuntimeError("broken check")
+
+    result = await stream_module.async_process_buffered_stream(
+        incoming_stream(),
+        stt_handler,
+        recognition_handler,
+        accept_early_return=accept_early_return,
+    )
+
+    assert result == ("transcription", None)
+
+
+@pytest.mark.asyncio
+async def test_acceptance_check_is_not_consulted_after_full_consumption() -> None:
+    """Fully consumed input keeps recognition overlapping STT completion."""
+    stream_module = _load_stream_module()
+
+    async def incoming_stream():
+        yield b"audio"
+
+    async def stt_handler(stream):
+        assert [chunk async for chunk in stream] == [b"audio"]
+        return "transcription"
+
+    async def recognition_handler(audio: bytes):
+        return audio
+
+    def accept_early_return(stt_result) -> bool:
+        raise AssertionError("only consulted for an early return")
+
+    result = await stream_module.async_process_buffered_stream(
+        incoming_stream(),
+        stt_handler,
+        recognition_handler,
+        accept_early_return=accept_early_return,
+    )
+
+    assert result == ("transcription", b"audio")

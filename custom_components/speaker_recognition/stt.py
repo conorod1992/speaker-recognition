@@ -408,6 +408,12 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
                 None if enrollment_turn_claimed else self._speaker_wait_ms / 1000
             ),
             on_recognition_timeout=on_recognition_timeout,
+            # Providers with their own endpointing (Home Assistant Cloud STT v2)
+            # can return before the input ends. Only pass buffered audio to
+            # recognition or enrollment on a successful early return.
+            accept_early_return=lambda stt_result: (
+                stt_result.result == SpeechResultState.SUCCESS
+            ),
         )
 
         added_latency_seconds = 0.0

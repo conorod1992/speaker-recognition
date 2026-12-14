@@ -247,6 +247,17 @@ By default, Assist waits up to **300 ms** after speech-to-text finishes and
 continues without a speaker identity if the deadline expires. You can change
 **Maximum wait for speaker identity** in each STT proxy's panel settings.
 
+Some providers, including Home Assistant Cloud's new speech-to-text engine,
+detect the end of speech and return before the audio stream ends. On a
+successful early return, speaker recognition starts with the audio the
+provider read. The full recognition time then counts towards the wait limit.
+
+If the live test repeatedly shows **Speaker identity timed out**, try
+**1,000 ms** on the affected proxy and repeat the same command a few times.
+Use **added Assist latency** to choose the shortest wait that reliably
+identifies the speaker. A longer wait can delay Assist when recognition is
+slow. Increasing the wait won't help with **Insufficient speech**.
+
 The live test shows **Insufficient speech** when Resemblyzer preprocessing
 leaves no usable signal. Whisper analysis runs separately and may arrive after
 the identity result. Automations that use whisper detection can listen for
