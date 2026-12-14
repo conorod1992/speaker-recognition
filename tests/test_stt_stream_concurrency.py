@@ -82,7 +82,8 @@ async def test_recognition_failure_preserves_stt_result() -> None:
 
 
 @pytest.mark.asyncio
-async def test_recognition_deadline_returns_stt_before_late_result() -> None:
+@pytest.mark.parametrize("early_return", [False, True])
+async def test_recognition_deadline_returns_stt_before_late_result(early_return) -> None:
     stream_module = _load_stream_module()
     started = asyncio.Event()
     cancelled = asyncio.Event()
@@ -94,6 +95,12 @@ async def test_recognition_deadline_returns_stt_before_late_result() -> None:
         yield b"audio"
 
     async def stt_handler(stream):
+        if early_return:
+            async for chunk in stream:
+                assert chunk == b"audio"
+                break
+            assert not started.is_set()
+            return "transcription"
         assert [chunk async for chunk in stream] == [b"audio"]
         await started.wait()
         return "transcription"
@@ -111,7 +118,9 @@ async def test_recognition_deadline_returns_stt_before_late_result() -> None:
     result = await asyncio.wait_for(
         stream_module.async_process_buffered_stream(
             incoming_stream(), stt_handler, recognition_handler,
-            recognition_wait_seconds=0.01, on_recognition_timeout=lambda: timeouts.append(True),
+            recognition_wait_seconds=0.01,
+            on_recognition_timeout=lambda: timeouts.append(True),
+            accept_early_return=lambda result: result == "transcription",
         ),
         timeout=1,
     )

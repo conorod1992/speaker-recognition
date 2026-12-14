@@ -24,7 +24,7 @@ async def async_process_buffered_stream(
     on_recognition_timeout: Callable[[], None] | None = None,
     accept_early_return: Callable[[SttResultT], bool] | None = None,
 ) -> tuple[SttResultT, RecognitionResultT | None]:
-    """Feed STT immediately and start recognition when input reaches EOF.
+    """Feed STT immediately and recognize at EOF or on an accepted early return.
 
     The wrapped STT controls backpressure while yielded chunks are copied into a
     bounded utterance buffer. If the recognition buffer limit is exceeded, STT
@@ -61,7 +61,7 @@ async def async_process_buffered_stream(
         stream_was_fully_consumed = True
         stream_finished.set()
 
-    async def recognize_after_eof() -> RecognitionResultT | None:
+    async def recognize_buffered_audio() -> RecognitionResultT | None:
         await stream_finished.wait()
         if (
             not (stream_was_fully_consumed or early_return_accepted)
@@ -77,7 +77,7 @@ async def async_process_buffered_stream(
             return None
 
     recognition_task = asyncio.create_task(
-        recognize_after_eof(), name="speaker-recognition-after-audio-eof"
+        recognize_buffered_audio(), name="speaker-recognition-buffered-audio"
     )
     try:
         stt_result = await stt_handler(buffered_stream())

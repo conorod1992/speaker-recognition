@@ -409,9 +409,8 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
             ),
             on_recognition_timeout=on_recognition_timeout,
             # Providers with their own endpointing (Home Assistant Cloud STT v2)
-            # return before the input ends. A successful result means they
-            # heard a complete utterance; a failed one may have read a
-            # fragment, which must reach neither recognition nor enrollment.
+            # can return before the input ends. Only pass buffered audio to
+            # recognition or enrollment on a successful early return.
             accept_early_return=lambda stt_result: (
                 stt_result.result == SpeechResultState.SUCCESS
             ),
