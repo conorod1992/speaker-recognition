@@ -441,7 +441,8 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     const heading = card.querySelector("h2");
     if (heading) heading.textContent = "Voice enrollment";
 
-    const staged = this._stagedIndexes();
+    const staged = this._readyIndexes();
+    const unavailable = this._unavailableIndexes();
     const minimum = Number(this._status.minimum_samples || 5);
     const total = (this._status.phrases || []).length;
     const configured = (this._status.enrolled_users || []).includes(this._userId);
@@ -456,7 +457,7 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     if (samples) {
       const progress = document.createElement("div");
       progress.className = "sampleProgress";
-      const count = configured && !staged.length ? "Optional full retraining" :
+      const count = configured && !staged.length && !unavailable.length ? "Optional full retraining" :
         remaining ? `${staged.length} of ${minimum} recordings ready` : `${staged.length} recordings ready`;
       progress.innerHTML = `<strong>Training phrases</strong><span>${count}</span>`;
       samples.insertAdjacentElement("beforebegin", progress);
@@ -464,7 +465,9 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
         const index = Number(button.dataset.sample);
         button.classList.toggle("active", index === this._sampleIndex);
         button.setAttribute("aria-current", index === this._sampleIndex ? "step" : "false");
-        button.title = staged.includes(index)
+        button.title = unavailable.includes(index)
+          ? `Phrase ${index + 1}: recording unavailable`
+          : staged.includes(index)
           ? `Phrase ${index + 1}: recording ready`
           : `Phrase ${index + 1}: not recorded`;
       }
@@ -483,7 +486,7 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
       commit.textContent = replacing ? "Train with replacement" : configured ? "Update voice profile" : "Create voice profile";
       const guidance = commit.nextElementSibling;
       if (guidance && !replacing) {
-        guidance.textContent = configured && !staged.length
+        guidance.textContent = configured && !staged.length && !unavailable.length
           ? `For a full update, record at least ${minimum} phrases.`
           : remaining
           ? `${remaining} more recording${remaining === 1 ? "" : "s"} needed.`

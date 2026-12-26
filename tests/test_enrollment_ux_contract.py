@@ -121,7 +121,8 @@ def test_panel_advances_to_the_next_incomplete_phrase() -> None:
     panel = (ROOT / "www" / "speaker-recognition-panel.js").read_text(encoding="utf-8")
 
     assert "_nextIncompleteSample(afterIndex = -1)" in panel
-    assert "new Set(this._stagedIndexes())" in panel
+    assert "new Set(this._readyIndexes())" in panel
+    assert "this._stagedIndexes().filter(index => !unavailable.includes(index))" in panel
     assert "this._sampleIndex = this._nextIncompleteSample(savedIndex)" in panel
     assert "this._sampleIndex = this._nextIncompleteSample(index)" in panel
     assert "Math.min(staged.length" not in panel

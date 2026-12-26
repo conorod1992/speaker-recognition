@@ -112,7 +112,7 @@ async def _load_drafts(hass: HomeAssistant) -> None:
             if str(index) not in {str(i) for i in range(len(ENROLLMENT_PHRASES))} or not isinstance(sample, dict):
                 continue
             media_id = sample.get("media_content_id")
-            if not isinstance(media_id, str):
+            if not managed_reference(media_id):
                 continue
             replacement = sample.get("replacement")
             if replacement is not None and (
@@ -122,9 +122,9 @@ async def _load_drafts(hass: HomeAssistant) -> None:
                 or not isinstance(replacement.get("media_content_id"), str)
             ):
                 continue
-            path = await hass.async_add_executor_job(_managed_media_path, hass, media_id)
-            if path is not None and await hass.async_add_executor_job(path.is_file):
-                valid[int(index)] = sample
+            # Media mounts can be absent at boot. Keep the reference even
+            # while unavailable so the next user's save cannot erase it.
+            valid[int(index)] = sample
         if valid:
             drafts[user_id] = valid
     data["enrollment_staged"] = drafts
@@ -136,6 +136,35 @@ async def async_setup_enrollment_drafts(hass: HomeAssistant) -> None:
     """Restore drafts before the panel or orphan cleanup uses them."""
     async with enrollment_draft_lock(hass):
         await _load_drafts(hass)
+
+
+def _unavailable_recordings(hass, media_ids: set[str]) -> set[str]:
+    """Resolve the bounded pending samples off the event loop."""
+    missing = set()
+    for media_id in media_ids:
+        try:
+            path = _managed_media_path(hass, media_id)
+            if path is not None and path.is_file():
+                continue
+        except (OSError, RuntimeError):
+            pass
+        missing.add(media_id)
+    return missing
+
+
+async def async_check_pending_recordings(hass: HomeAssistant) -> None:
+    """Check media on setup and reload, never on every status poll."""
+    data = _domain_data(hass)
+    media_ids = {row["media_content_id"] for row in data.get("promoted_samples", [])}
+    media_ids.update(
+        sample["media_content_id"]
+        for drafts in data.get("enrollment_staged", {}).values()
+        for sample in drafts.values()
+    )
+    data["unavailable_recordings"] = (
+        await hass.async_add_executor_job(_unavailable_recordings, hass, media_ids)
+        if media_ids else set()
+    )
 
 
 def pending_deletions(saved) -> set[str]:

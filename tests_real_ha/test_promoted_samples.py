@@ -1180,3 +1180,48 @@ async def test_shutdown_cannot_acknowledge_unflushed_storage(
                 await history.async_set_retention(clear=True)
     finally:
         hass.set_state(state)
+
+
+@pytest.mark.asyncio
+async def test_offline_media_at_startup_preserves_drafts_and_promotions(
+    hass, tmp_path, promotion_environment
+):
+    """Saving for a second person must not overwrite inaccessible recordings."""
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    before = await async_stage_pcm_sample(hass, alice.id, 0, bytes(16000), 16000)
+    ident = decision(actual=alice.id)
+    assert (await send("promote_decision", decision_id=ident))["success"]
+    promotion = pending_promotions(hass, alice.id)[0]
+
+    async def restart_media():
+        for key in ("enrollment_draft_store", "promotion_store"):
+            hass.data[DOMAIN].pop(key)
+        await async_setup_enrollment_drafts(hass)
+        await async_setup_promotions(hass)
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        return (await send("status"))["result"]
+
+    roots = hass.config.media_dirs
+    hass.config.media_dirs = {"other": str(tmp_path / "secondary")}
+    offline = await restart_media()
+    assert offline["staged"][alice.id] == [0]
+    assert offline["unavailable_drafts"][alice.id] == [0]
+    assert offline["unavailable_promotions"] == [alice.id]
+    assert pending_promotions(hass, alice.id) == [promotion]
+    assert (await send("commit_enrollment", user_id=alice.id))["error"]["code"] == "media_unavailable"
+    await async_stage_pcm_sample(hass, bob.id, 0, bytes(16000), 16000)
+    assert (await send("promote_decision", decision_id=decision(actual=bob.id)))["success"]
+    hass.config.media_dirs = {**roots, **hass.config.media_dirs}
+    restored = await restart_media()
+    assert not restored["unavailable_drafts"]
+    assert not restored["unavailable_promotions"]
+    assert staged_samples(hass, alice.id)[0]["media_content_id"] == before["media_content_id"]
+    assert pending_promotions(hass, alice.id) == [promotion]
+    assert restored["staged"][bob.id] == [0]
+    # A missing take can also be re-recorded or discarded after a reload.
+    path = _managed_media_path(hass, before["media_content_id"])
+    await hass.async_add_executor_job(path.unlink)
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    assert (await send("status"))["result"]["unavailable_drafts"][alice.id] == [0]
+    await async_stage_pcm_sample(hass, alice.id, 0, bytes(16000), 16000)
+    assert not (await send("status"))["result"]["unavailable_drafts"]

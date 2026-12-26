@@ -785,3 +785,27 @@ test("identical live clips keep both players on refresh and stop both on dismiss
   assert.equal(original.hasAttribute("src"), false);
   assert.equal(enhanced.hasAttribute("src"), false);
 });
+
+test("offline media is visible, excluded from ready counts and recoverable", t => {
+  const { p } = setup(t);
+  p._status.staged = { alice: [0, 1, 2, 3, 4] };
+  p._status.unavailable_drafts = { alice: [1] };
+  p._render();
+  const button = p.shadowRoot.querySelector('[data-sample="1"]');
+  assert.match(button.title, /unavailable/i);
+  assert.doesNotMatch(button.textContent, /\u2713/);
+  assert.match(p.shadowRoot.querySelector(".sampleProgress").textContent, /4 of 5/);
+  assert.equal(p._nextIncompleteSample(-1), 1);
+  assert.ok(p.shadowRoot.querySelector("#commitBtn").disabled);
+  assert.ok(!p.shadowRoot.querySelector("#discardStagedBtn").disabled);
+  p._status.unavailable_drafts = {};
+  p._render();
+  assert.ok(!p.shadowRoot.querySelector("#commitBtn").disabled);
+  p._status.staged = {};
+  p._status.promoted_samples = [{ user: "alice" }];
+  p._status.unavailable_promotions = ["alice"];
+  p._render();
+  assert.ok(p.shadowRoot.querySelector("#trainPromotedBtn").disabled);
+  assert.ok(!p.shadowRoot.querySelector("#discardPromotedBtn").disabled);
+  assert.match(p.shadowRoot.textContent, /restore media access/i);
+});

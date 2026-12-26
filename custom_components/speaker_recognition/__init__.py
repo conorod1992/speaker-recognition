@@ -27,6 +27,7 @@ from .const import (
     effective_backend_url,
 )
 from .enrollment import (
+    async_check_pending_recordings,
     async_cleanup_managed_samples,
     async_cleanup_orphaned_samples,
     async_consume_committed_drafts,
@@ -224,6 +225,7 @@ async def async_setup_main_entry(
     hass: HomeAssistant, entry: SpeakerRecognitionConfigEntry
 ) -> bool:
     """Set up main config entry."""
+    await async_check_pending_recordings(hass)
     backend_url = effective_backend_url(entry.data, entry.options)
     backend_token = effective_backend_token(entry.data, entry.options)
     voice_samples = entry.options.get(CONF_VOICE_SAMPLES, [])

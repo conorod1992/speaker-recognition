@@ -11,9 +11,10 @@ from homeassistant.helpers.storage import Store
 from .calibration import _actual_user_for_engine_trial, contradictory_feedback
 from .const import DOMAIN
 from .enrollment import (
-    _delete_paths, _managed_media_path, _sample_location, _write_wav,
+    _delete_paths, _sample_location, _write_wav,
     async_retry_deletions, async_save_recordings, pending_deletions,
 )
+from .profile_state import managed_reference
 from .telemetry import get_decision_history
 
 MAX_PROMOTED_PER_USER = 6
@@ -87,13 +88,13 @@ async def async_setup_promotions(hass) -> None:
     saved = await store.async_load()
     rows = saved.get("samples", []) if isinstance(saved, dict) else []
     rows = rows if isinstance(rows, list) else []
-    data["promoted_samples"] = await hass.async_add_executor_job(_valid_promotions, hass, rows)
+    data["promoted_samples"] = _valid_promotions(rows)
     data["promotion_store"] = store
     data["promotion_store_cleanup"] = pending_deletions(saved)
 
 
-def _valid_promotions(hass, rows):
-    """Check media paths in a worker. Resolution can access the filesystem."""
+def _valid_promotions(rows):
+    """Keep well-formed references across a temporary media outage."""
     return [
         row
         for row in rows
@@ -102,7 +103,7 @@ def _valid_promotions(hass, rows):
             isinstance(row.get(key), str) and row[key]
             for key in ("user", "decision_id", "media_content_id")
         )
-        and _managed_media_path(hass, row["media_content_id"]) is not None
+        and managed_reference(row["media_content_id"])
     ][:MAX_PENDING_PROMOTIONS]
 
 

@@ -191,12 +191,18 @@ async def websocket_status(
             enrollment_satellites.append(satellite)
 
     staged: dict[str, list[int]] = {}
+    unavailable_drafts = {}
     replacement_drafts = {}
     profile_clips = {}
     domain_data = hass.data.setdefault(DOMAIN, {})
+    unavailable = domain_data.get("unavailable_recordings", set())
+    promoted = pending_promotions(hass)
     for user_id, values in domain_data.get("enrollment_staged", {}).items():
         if isinstance(values, dict):
             staged[user_id] = sorted(int(index) for index in values)
+            missing = [i for i in staged[user_id] if values[i].get("media_content_id") in unavailable]
+            if missing:
+                unavailable_drafts[user_id] = missing
             replacement = values.get(0, {}).get("replacement")
             if replacement is not None:
                 replacement_drafts[user_id] = replacement["index"]
@@ -269,7 +275,11 @@ async def websocket_status(
             "replacement_drafts": replacement_drafts,
             "profile_clips": profile_clips,
             "enrollment_quality": domain_data.get("enrollment_quality", {}),
-            "promoted_samples": pending_promotions(hass),
+            "promoted_samples": promoted,
+            "unavailable_drafts": unavailable_drafts,
+            "unavailable_promotions": sorted({
+                row["user"] for row in promoted if row["media_content_id"] in unavailable
+            }),
             "profile_promoted_counts": {
                 row.get("user"): sum(isinstance(item, dict) and item.get("source") == "assist"
                                      for item in (row.get("samples", []) if isinstance(row.get("samples", []), list) else [row.get("samples")]))
@@ -702,6 +712,14 @@ async def websocket_commit_enrollment(
     staged = staged_samples(hass, msg["user_id"])
     ordered = [(index, staged[index]) for index in sorted(staged)]
     single_replacement = staged.get(0, {}).get("replacement")
+    missing = hass.data[DOMAIN].get("unavailable_recordings", set())
+    if (any(item["media_content_id"] in missing for item in staged.values())
+            or (not single_replacement and any(item["media_content_id"] in missing for item in promoted))):
+        connection.send_error(
+            msg["id"], "media_unavailable",
+            "A pending recording is unavailable. Restore media access and reload, or retake or discard it.",
+        )
+        return
     rebuilding = bool(msg.get("replace_backend") and previous and not ordered)
     if not rebuilding and not single_replacement and len(ordered) < MIN_ENROLLMENT_SAMPLES and not (promoted and previous and not ordered):
         connection.send_error(

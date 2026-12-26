@@ -148,10 +148,19 @@ class SpeakerRecognitionPanel extends HTMLElement {
     return this._status.staged[this._userId] || [];
   }
 
+  _unavailableIndexes() {
+    return this._status?.unavailable_drafts?.[this._userId] || [];
+  }
+
+  _readyIndexes() {
+    const unavailable = this._unavailableIndexes();
+    return this._stagedIndexes().filter(index => !unavailable.includes(index));
+  }
+
   _nextIncompleteSample(afterIndex = -1) {
     const count = this._status && this._status.phrases ? this._status.phrases.length : 0;
     if (!count) return 0;
-    const staged = new Set(this._stagedIndexes());
+    const staged = new Set(this._readyIndexes());
     for (let offset = 1; offset <= count; offset++) {
       const index = (afterIndex + offset + count) % count;
       if (!staged.has(index)) return index;
@@ -827,7 +836,12 @@ class SpeakerRecognitionPanel extends HTMLElement {
     const prompt = replacing ? clips.find(item => item.index === this._replacementIndex)?.prompt_index ?? 0 : this._sampleIndex;
     const phrase = s?.phrases?.[prompt] || "";
     const quality = s?.enrollment_quality?.[this._userId]?.samples || {};
-    const invalidDraft = staged.some(index => quality[index]?.assessment === "insufficient_speech");
+    const unavailable = this._unavailableIndexes();
+    const missingPromotions = !replacing && s?.unavailable_promotions?.includes(this._userId);
+    const missingMessage = replacing ? "The replacement recording is unavailable." :
+      `Missing audio for ${unavailable.length === 1 ? "phrase" : "phrases"} ${unavailable.map(i => Number(i) + 1).join(", ")}.`;
+    const invalidDraft = unavailable.length || missingPromotions ||
+      staged.some(index => quality[index]?.assessment === "insufficient_speech");
     const micAvailable = this._canUseMicrophone();
     const restoreError = s?.training_errors?.[this._userId];
     const progress = s?.training_status;
@@ -900,12 +914,14 @@ class SpeakerRecognitionPanel extends HTMLElement {
               <p>This voice is paused until you approve rebuilding it from Home Assistant recordings on this backend.</p>
               ${canRebuild ? `<button id="rebuildProfileBtn" ${blocked ? "disabled" : ""}>Rebuild from saved recordings</button>` : ""}
             </div>` : ""}
+            ${unavailable.length ? `<p class="warning" role="status">${missingMessage} Restore media access and reload the integration, record again or discard the draft.</p>` : ""}
+            ${missingPromotions ? '<p class="warning" role="status">A confirmed recording is unavailable. Restore media access and reload the integration or discard the pending copies.</p>' : ""}
             ${this._renderEnrollmentQuality()}
             ${clips.length && s.versioned_profiles === false ? '<p class="muted">Update the backend to replace a single recording safely.</p>' : ""}
             ${clips.length && s.versioned_profiles !== false && !staged.length && !replacing ? `<label>Replace one profile recording <select id="replaceSampleSelect" ${this._busy ? "disabled" : ""}><option value="">Choose a recording</option>${clips.map(clip => `<option value="${Number(clip.index)}">${Number(clip.index) + 1}. ${this._escape(clip.promoted ? "Confirmed Assist recording" : clip.phrase || "Recording")}</option>`).join("")}</select></label>` : ""}
             ${replacing
               ? `<p><strong>Replacing recording ${this._replacementIndex + 1}</strong> ${staged.length ? "" : '<button class="secondary" id="cancelReplaceBtn">Cancel replacement</button>'}</p>`
-              : `<div class="samples">${s.phrases.map((_, i) => `<button class="sample ${staged.includes(i) ? "done" : "secondary"}" data-sample="${i}">${i + 1}${staged.includes(i) ? " ✓" : ""}</button>`).join("")}</div>`}
+              : `<div class="samples">${s.phrases.map((_, i) => `<button class="sample ${staged.includes(i) && !unavailable.includes(i) ? "done" : "secondary"}" data-sample="${i}">${i + 1}${unavailable.includes(i) ? " !" : staged.includes(i) ? " ✓" : ""}</button>`).join("")}</div>`}
             <div class="phrase"><strong>${replacing ? "Replacement phrase" : `Phrase ${this._sampleIndex + 1}`}</strong><br>${this._escape(phrase)}</div>
             <label>Import WAV <input type="file" id="importEnrollmentWav" accept=".wav,audio/wav" ${this._busy || this._recordingPending || this._recording ? "disabled" : ""}></label>
             <h3>Record with this device</h3>
@@ -919,7 +935,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
             ${this._satelliteCapture ? '<button id="cancelCaptureBtn" class="secondary">Cancel capture</button>' : ""}
             <p class="muted">Only a successful turn from the selected satellite is saved. Use the Conversation proxy if the source cannot be confirmed during transcription.</p>
             ${s.profile_promoted_counts?.[this._userId] ? `<p class="muted">Current profile includes ${s.profile_promoted_counts[this._userId]} confirmed real-world recording(s).</p>` : ""}
-            ${promoted.length && !replacing ? `<div class="result"><strong>Confirmed real-world recordings: ${promoted.length}</strong><p>These confirmed recordings can be used to improve the voice profile. Keep the recordings until training is confirmed. Voice matching may pause during the update.</p><button id="trainPromotedBtn" ${this._busy || blocked || staged.length ? "disabled" : ""}>Update with confirmed recordings</button><button id="discardPromotedBtn" class="secondary" ${this._busy ? "disabled" : ""}>Discard recordings</button>${staged.length ? `<p>Finish recording the selected phrases first.</p>` : ""}</div>` : ""}
+            ${promoted.length && !replacing ? `<div class="result"><strong>Confirmed real-world recordings: ${promoted.length}</strong><p>These confirmed recordings can be used to improve the voice profile. Keep the recordings until training is confirmed. Voice matching may pause during the update.</p><button id="trainPromotedBtn" ${this._busy || blocked || staged.length || missingPromotions ? "disabled" : ""}>Update with confirmed recordings</button><button id="discardPromotedBtn" class="secondary" ${this._busy ? "disabled" : ""}>Discard recordings</button>${staged.length ? `<p>Finish recording the selected phrases first.</p>` : ""}</div>` : ""}
             <div class="row"><button id="commitBtn" ${staged.length < (replacing ? 1 : minimum) || invalidDraft || this._busy || blocked || !this._userId ? "disabled" : ""}>${replacing ? "Train with replacement" : `Train with ${staged.length} staged sample${staged.length === 1 ? "" : "s"}`}</button><span class="muted">${replacing ? "The other recordings will be kept." : `Minimum ${minimum}; up to ${s.phrases.length}.`}</span>${staged.length ? `<button class="secondary" id="discardStagedBtn" ${this._busy ? "disabled" : ""}>Discard unfinished recordings</button>` : ""}</div>
             ${s.removal_previews?.[this._userId] ? `<p><button class="secondary" data-remove-profile="${this._escape(this._userId)}" ${blocked ? "disabled" : ""}>Remove selected voice…</button></p>` : ""}
             ${s.inactive_profiles?.length || s.inactive_drafts?.length ? `<div class="result"><strong>Inactive or deleted accounts</strong>

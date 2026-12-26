@@ -352,6 +352,9 @@ Protect access to events, diagnostics, media, storage and backups.
 Unfinished browser, satellite, or imported enrollment samples are saved as WAV
 files within Home Assistant's managed media directory. Reopen **Voices** and
 select the same person to resume the draft after a Home Assistant restart.
+If media was unavailable at startup, restore access and reload the integration.
+Unavailable recordings stay in the draft and are marked in **Voices**. You can
+record the affected phrases again or discard the draft.
 You can select **Discard unfinished recordings** without deleting an existing
 voice profile. Files abandoned by interrupted enrollment are cleaned during
 later integration startup after a 24-hour grace period; files still referenced
