@@ -129,3 +129,39 @@ def test_python39_release_packaging_uses_a_supported_runner() -> None:
         package = source.split("\n  package:\n", 1)[1].split("\n  docker:\n", 1)[0]
         assert "runs-on: ubuntu-24.04" in package
         assert 'python-version: "3.9"' in package
+
+
+def test_release_requires_all_source_checks_before_publishing() -> None:
+    workflows = ROOT / ".github/workflows"
+    release = (workflows / "release.yml").read_text(encoding="utf-8")
+    gates = {
+        "check-code": "quality",
+        "check-ui": "integration-quality",
+        "check-ha": "real-ha",
+        "check-addon": "addon-acceptance",
+        "check-bridge": "real-ha-addon-bridge",
+    }
+    for job, workflow in gates.items():
+        gate = release.split(f"  {job}:\n", 1)[1].split("\n\n", 1)[0]
+        assert f"uses: ./.github/workflows/{workflow}.yml" in gate
+        assert "continue-on-error" not in gate
+        source = (workflows / f"{workflow}.yml").read_text(encoding="utf-8")
+        assert "  workflow_call:" in source
+    assert "release_gate: true" in release
+    assert f"  prepare:\n    needs: [{', '.join(gates)}]" in release
+    assert 'if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]]' in release
+    for job in ("package", "docker", "build-addon"):
+        assert f"  {job}:\n    needs: prepare" in release
+
+
+def test_harness_compatibility_constraint_is_scoped_to_affected_version() -> None:
+    file = "tests_real_ha/constraints-0.13.375.txt"
+    assert "habluetooth==9.0.0" in (ROOT / file).read_text(encoding="utf-8")
+    workflows = ROOT / ".github/workflows"
+    for job in ("real-ha", "real-ha-addon-bridge"):
+        text = (workflows / f"{job}.yml").read_text(encoding="utf-8")
+        assert "outputs.harness-version == '0.13.375'" in text
+        setting = f'PIP_CONSTRAINT=$GITHUB_WORKSPACE/{file}" >> "$GITHUB_ENV"'
+        assert text.index(setting) < text.index("python -m pip install")
+    probe = (workflows / "real-ha.yml").read_text(encoding="utf-8")
+    assert """inputs.release_gate && '["stable"]'""" in probe

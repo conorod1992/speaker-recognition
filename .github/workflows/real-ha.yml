@@ -1,6 +1,12 @@
 name: Real Home Assistant
 
 on:
+  workflow_call:
+    inputs:
+      release_gate:
+        description: Run only the harness-pinned stable lane for a release.
+        type: boolean
+        default: false
   workflow_dispatch:
   pull_request:
     types:
@@ -14,7 +20,7 @@ on:
     - cron: "30 0 * * *"
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: real-ha-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -41,11 +47,13 @@ jobs:
           HARNESS_VERSION="$(python scripts/resolve_ha_python.py harness-version)"
           echo "harness-version=$HARNESS_VERSION" >> "$GITHUB_OUTPUT"
           python scripts/resolve_ha_python.py stable --harness-version "$HARNESS_VERSION" --github-output "$GITHUB_OUTPUT"
-          python scripts/resolve_ha_python.py upcoming --github-output "$GITHUB_OUTPUT"
+          if [[ "${{ inputs.release_gate }}" != "true" ]]; then
+            python scripts/resolve_ha_python.py upcoming --github-output "$GITHUB_OUTPUT"
+          fi
 
       - name: Resolve latest published stable HA and Python
         id: latest
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' && !inputs.release_gate
         run: python scripts/resolve_ha_python.py latest-stable --github-output "$GITHUB_OUTPUT"
 
   real-ha:
@@ -57,7 +65,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        home-assistant: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["stable", "upcoming", "latest-stable"]' || '["stable", "upcoming"]') }}
+        home-assistant: ${{ fromJSON(inputs.release_gate && '["stable"]' || (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["stable", "upcoming", "latest-stable"]' || '["stable", "upcoming"]') }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -68,7 +76,13 @@ jobs:
           python-version: ${{ needs.prepare.outputs[format('{0}-python', matrix.home-assistant)] }}
           allow-prereleases: true
           cache: pip
-          cache-dependency-path: tests_real_ha/requirements.txt
+          cache-dependency-path: |
+            tests_real_ha/requirements.txt
+            tests_real_ha/constraints-0.13.375.txt
+
+      - name: Constrain the affected HA test harness across all pip installations
+        if: needs.prepare.outputs.harness-version == '0.13.375'
+        run: echo "PIP_CONSTRAINT=$GITHUB_WORKSPACE/tests_real_ha/constraints-0.13.375.txt" >> "$GITHUB_ENV"
 
       - name: Install Real HA test harness
         run: |
