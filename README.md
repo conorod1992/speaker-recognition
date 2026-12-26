@@ -209,8 +209,11 @@ place. Retake the replacement or discard its draft.
 While **Checking training status** is visible, keep the recordings and let HA
 reconcile the operation. Matching may pause for that person. Closing the sidebar
 does not cancel training. Reopen **Voices** or select **Check status**. HA checks
-the committed revision after a lost response and retries unfinished work on
-setup. A rejected draft stays available for correction. If HA cannot read a WAV,
+the committed revision after a lost response or interruption. It resumes
+unfinished work on reload or restart. Wait for the update to finish before
+changing backend settings or submitting another enrollment. If the native
+form reports a busy profile, resubmit the same form once training finishes.
+A rejected draft stays available for correction. If HA cannot read a WAV,
 restore access or capture a fresh set.
 
 After changing backend, review **Confirm the backend profile** before selecting
@@ -234,8 +237,9 @@ Inactive accounts are excluded from matching. If someone left before finishing
 enrollment, use **Discard recordings** under **Inactive or deleted accounts** to
 remove their draft. Profile removal remains an explicit administrator action.
 If an engine is offline, check the panel for cleanup status. A disabled shadow
-engine must be enabled again to reconcile its stored copies. An independently changed copy is preserved. Use **Clear all review
-audio** separately to remove retained review clips.
+engine must be enabled again to reconcile its stored copies. An independently
+changed copy is preserved. Use **Clear all review audio** separately to
+remove retained review clips.
 
 ---
 

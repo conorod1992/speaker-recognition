@@ -31,6 +31,7 @@ from .const import (
     effective_speaker_wait_ms,
     effective_use_basic_dsp,
 )
+from .profile_state import profile_update_busy
 from .proxy import validate_proxy_source
 from .telemetry import get_decision_history
 
@@ -242,6 +243,11 @@ def websocket_update_settings(
     options = dict(entry.options)
 
     if entry_type == ENTRY_TYPE_MAIN:
+        if profile_update_busy(hass.data.get(DOMAIN, {})):
+            connection.send_error(
+                msg["id"], "commit_in_progress", "Wait for the profile update before changing backend settings."
+            )
+            return
         backend_url = msg.get(CONF_BACKEND_URL)
         if not isinstance(backend_url, str) or backend_origin(backend_url.strip()) is None:
             connection.send_error(

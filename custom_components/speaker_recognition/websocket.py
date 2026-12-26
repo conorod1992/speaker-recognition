@@ -25,6 +25,8 @@ from .const import (
     DOMAIN,
     ENTRY_TYPE_CONVERSATION,
     ENTRY_TYPE_MAIN,
+    effective_backend_token,
+    effective_backend_url,
 )
 from .diagnostics import live_test_status, start_live_test
 from .enrollment import (
@@ -42,12 +44,12 @@ from .enrollment import (
 )
 from .review_audio_websocket import async_save_decision_feedback
 from .telemetry import get_decision_history
-from .profile_state import fingerprint, managed_reference, mark_change
+from .profile_state import fingerprint, managed_reference, mark_change, profile_update_busy
 from .promotions import (
     async_discard_promotions, async_promote_decision, pending_promotions,
     promotion_lock, validate_promoted_labels,
 )
-from .recognition import InsufficientSpeechError
+from .recognition import InsufficientSpeechError, SpeakerRecognition
 
 _FEEDBACK_VALUES = ("correct", "wrong_speaker", "missed_speaker")
 _ENROLLMENT_SAMPLE_INDEX = vol.All(
@@ -154,13 +156,8 @@ async def websocket_status(
     backend_profiles = sorted((set(configured) & remote & active) - conflicts
                               - set(getattr(runtime, "restore_failures", set())))
     receipts = {}
-    if runtime is not None and entry.state is ConfigEntryState.LOADED:
-        for user, item in getattr(getattr(runtime, "profiles", None), "confirmed", {}).items():
-            if user in backend_profiles and item.get("id"):
-                receipts[item["id"]] = "trained"
-        for user, item in getattr(getattr(runtime, "profiles", None), "removing", {}).items():
-            if user not in configured and item.get("primary_complete"):
-                receipts[item["id"]] = "removed"
+    if isinstance(runtime, SpeakerRecognition) and entry.state is ConfigEntryState.LOADED:
+        receipts = runtime.operation_receipts(active)
     conflicts |= (active & remote) - set(configured)
     names = {user.id: user.name for user in auth_users if not user.system_generated}
     inactive = [{"id": user, "name": names.get(user) or "Deleted account"}
@@ -701,11 +698,7 @@ async def websocket_commit_enrollment(
 
     user_id = msg["user_id"]
     domain_data = hass.data.setdefault(DOMAIN, {})
-    waiters = domain_data.setdefault("enrollment_commit_waiters", {})
-    update_lock = domain_data.get("main_update_lock")
-    if enrollment_draft_lock(hass).locked() or any(not waiter.done() for waiter in waiters.values()) or (
-        update_lock is not None and update_lock.locked()
-    ):
+    if enrollment_draft_lock(hass).locked() or profile_update_busy(domain_data):
         connection.send_error(
             msg["id"], "commit_in_progress", "Another enrollment is being committed; try again after it finishes"
         )
@@ -773,6 +766,13 @@ async def _commit_change(hass, connection, msg, entry, options, success):
     waiters = domain.setdefault("enrollment_commit_waiters", {})
     user_id = msg["user_id"]
     runtime = entry.runtime_data
+    # Guard the gap after a native edit and before HA runs its update listener.
+    if (not runtime.matches_connection(
+            effective_backend_url(entry.data, entry.options),
+            effective_backend_token(entry.data, entry.options),
+        ) or runtime.voice_samples != entry.options.get(CONF_VOICE_SAMPLES, [])):
+        connection.send_error(msg["id"], "not_ready", "Settings changed. Wait for the backend to reload.")
+        return
     completion = hass.loop.create_future()
     waiters[user_id] = completion
 
@@ -845,10 +845,8 @@ async def websocket_remove_profile(hass, connection, msg):
         connection.send_error(msg["id"], "not_ready", "Wait for the backend to reconnect.")
         return
     domain = hass.data[DOMAIN]
-    lock = domain.get("main_update_lock")
     if (promotion_lock(hass).locked() or enrollment_draft_lock(hass).locked()
-            or (lock and lock.locked())
-            or any(not item.done() for item in domain.get("enrollment_commit_waiters", {}).values())):
+            or profile_update_busy(domain)):
         connection.send_error(msg["id"], "commit_in_progress", "Wait for the current update to finish.")
         return
     user = msg["user_id"]

@@ -214,6 +214,14 @@ class ProfileState:
         }
 
 
+def profile_update_busy(domain: dict[str, Any]) -> bool:
+    """Cover both the queued sidebar operation and the running update listener."""
+    lock = domain.get("main_update_lock")
+    return (lock is not None and lock.locked()) or any(
+        not waiter.done() for waiter in domain.get("enrollment_commit_waiters", {}).values()
+    )
+
+
 def mark_change(options: dict, user: str, *, required_sample: int | None = None,
                 replace_backend: str | None = None) -> dict:
     """Write intent with the new options, even before HA starts its listener."""

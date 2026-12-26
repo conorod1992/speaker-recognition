@@ -554,3 +554,41 @@ async def test_native_password_selector_and_origin_binding(hass):
         })
         assert saved["type"] is FlowResultType.CREATE_ENTRY
         assert effective_backend_token(entry.data, entry.options) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step", ["main_options", "enrollment_complete"])
+async def test_native_options_keep_the_form_open_during_a_profile_commit(
+    hass, tmp_path, step,
+):
+    """The user can retry the same form after the other transaction completes."""
+    alice = await hass.auth.async_create_user("Alice")
+    entry = _main_entry("http://backend.invalid", [_enrollment(alice.id, "old")])
+    entry.add_to_hass(hass)
+    initial = entry.options
+    waiter = hass.loop.create_future()
+    hass.data.setdefault(DOMAIN, {})["enrollment_commit_waiters"] = {alice.id: waiter}
+    try:
+        if step == "main_options":
+            flow = await _start_options_flow(hass, entry)
+            flow = await hass.config_entries.options.async_configure(
+                flow["flow_id"], {"next_step_id": "main_options"}
+            )
+            submit = {CONF_BACKEND_URL: "http://new.invalid"}
+            result = await hass.config_entries.options.async_configure(flow["flow_id"], submit)
+        else:
+            wav = tmp_path / "new.wav"
+            _write_wav(wav)
+            submit = {}
+            result = await _complete_five_sample_enrollment(
+                hass, await _open_options_enrollment(hass, entry), alice.id, wav, "new"
+            )
+        assert result["type"] is FlowResultType.FORM
+        assert result["step_id"] == step
+        assert result["errors"]["base"] == "profile_busy"
+        assert entry.options == initial
+    finally:
+        waiter.cancel()
+    saved = await hass.config_entries.options.async_configure(result["flow_id"], submit)
+    assert saved["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options != initial

@@ -611,3 +611,21 @@ test("a former user's unfinished recordings can be removed without clearing the 
   assert.equal(sent[0].type, "speaker_recognition/discard_staged_samples");
   assert.equal(p._replacementIndex, 1);
 });
+
+
+test("ready without the promised receipt cannot confirm a recording replacement", t => {
+  const { p } = setup(t);
+  p._replacementIndex = 0;
+  p._pendingTraining = { user: "alice", id: "original", index: 0 };
+  p._status.training_receipts = {};
+  p._status.training_status = { state: "ready", operation_id: "original" };
+  p._status.backend_profiles = ["alice"];
+  p._checkTrainingStatus();
+  assert.equal(p._lastTrainedUserId, null);
+  assert.equal(p._replacementIndex, 0);
+  assert.match(p._message, /could not be confirmed/);
+  p._status.training_receipts.original = "trained";
+  p._checkTrainingStatus();
+  assert.match(p._message, /Recording 1 replaced/);
+  assert.equal(p._lastTrainedUserId, "alice");
+});

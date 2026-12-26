@@ -176,6 +176,10 @@ class SpeakerRecognition:
         self.shadow_cleanup_pending = False
         self.shadow_conflicts: set[str] = set()
 
+    def matches_connection(self, url: str, token: str) -> bool:
+        """A loaded runtime may still predate the latest connection edit."""
+        return self._base_url == url.rstrip("/") and self._api_token == token.strip()
+
     def _request_headers(self) -> dict[str, str]:
         """Return authorization headers for a secured remote backend."""
         if not self._api_token:
@@ -435,6 +439,25 @@ class SpeakerRecognition:
                 for user in users
             },
         })
+
+    def operation_receipts(self, active: set[str] | None = None) -> dict[str, str]:
+        """Only report outcomes that still match the reconciled runtime."""
+        configured = self.configured_users
+        available = (configured & self._enrolled_users) - self.conflicts - self.restore_failures
+        available -= self._uncertain | self.profiles.pending.keys()
+        if active is not None:
+            available &= active
+        receipts = {
+            item["id"]: "trained"
+            for user, item in self.profiles.confirmed.items()
+            if user in available and item.get("id")
+        }
+        receipts.update({
+            item["id"]: "removed"
+            for user, item in self.profiles.removing.items()
+            if user not in configured and item.get("primary_complete")
+        })
+        return receipts
 
     def revision_token(self, user: str) -> str:
         """Bind explicit administrator confirmation to this backend and revision."""

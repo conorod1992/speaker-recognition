@@ -50,7 +50,7 @@ from .const import (
     effective_use_basic_dsp,
 )
 from .proxy import proxy_unique_id, validate_proxy_source
-from .profile_state import mark_change
+from .profile_state import mark_change, profile_update_busy
 from .recognition import SpeakerRecognition
 
 from .audio import decode_wav, read_bounded_wav
@@ -511,7 +511,9 @@ class SpeakerRecognitionOptionsFlow(EnrollmentFlowMixin, OptionsFlow):
         errors = {}
         if user_input is not None:
             current_url = user_input[CONF_BACKEND_URL].strip()
-            if backend_origin(current_url) is None:
+            if profile_update_busy(self.hass.data.get(DOMAIN, {})):
+                errors["base"] = "profile_busy"
+            elif backend_origin(current_url) is None:
                 errors[CONF_BACKEND_URL] = "invalid_backend_url"
             else:
                 options = backend_options(
@@ -533,6 +535,13 @@ class SpeakerRecognitionOptionsFlow(EnrollmentFlowMixin, OptionsFlow):
         )
 
     async def _async_save_enrollment(self) -> ConfigFlowResult:
+        if profile_update_busy(self.hass.data.get(DOMAIN, {})):
+            return self.async_show_form(
+                step_id="enrollment_complete",
+                data_schema=vol.Schema({}),
+                description_placeholders={"accepted": str(len(self._enrollment_samples))},
+                errors={"base": "profile_busy"},
+            )
         current_voice_samples = self.config_entry.options.get(CONF_VOICE_SAMPLES, [])
         current_url = effective_backend_url(
             self.config_entry.data, self.config_entry.options

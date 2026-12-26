@@ -283,7 +283,8 @@ async def async_setup_main_entry(
     progress = domain.get("training_status", {})
     if progress.get("state") == "retrying":
         user = progress.get("user_id")
-        if user in recognition.conflicts:
+        operation = progress.get("operation_id")
+        if user in recognition.conflicts or (operation and operation not in recognition.operation_receipts()):
             domain["training_status"] = _training_status(
                 {"user": user, "id": progress.get("operation_id")}, "failed",
                 "The backend profile changed. Review it before retrying.",
@@ -398,9 +399,28 @@ async def async_update_main_listener(
     hass: HomeAssistant, entry: SpeakerRecognitionConfigEntry
 ) -> None:
     """Handle main config options update."""
-    lock = hass.data.setdefault(DOMAIN, {}).setdefault("main_update_lock", asyncio.Lock())
+    domain = hass.data.setdefault(DOMAIN, {})
+    lock = domain.setdefault("main_update_lock", asyncio.Lock())
     async with lock:
-        await _async_update_main_entry(hass, entry)
+        intent = entry.options.get("profile_change") or {}
+        user = intent.get("user")
+        try:
+            await _async_update_main_entry(hass, entry)
+        except (asyncio.CancelledError, Exception):
+            # The POST may already be durable. Re-read its revision before
+            # retrying. During shutdown the same journal is read at startup.
+            if user:
+                domain["training_status"] = _training_status(
+                    intent, "retrying", "The update was interrupted. Checking the saved profile."
+                )
+                if not hass.is_stopping and entry.state is ConfigEntryState.LOADED:
+                    hass.config_entries.async_schedule_reload(entry.entry_id)
+            raise
+        finally:
+            # Wake a still-connected panel even on cancellation, exceptions
+            # or a reload before training. Only a verified commit can say True.
+            if user:
+                _resolve_enrollment_commits(hass, {user}, None)
 
 
 async def _async_update_main_entry(
@@ -415,7 +435,10 @@ async def _async_update_main_entry(
     previous_samples = list(recognition.voice_samples)
     domain = hass.data.setdefault(DOMAIN, {})
     if isinstance(recognition, SpeakerRecognition):
-        if recognition._base_url != effective_backend_url(entry.data, entry.options).rstrip("/"):
+        if not recognition.matches_connection(
+            effective_backend_url(entry.data, entry.options),
+            effective_backend_token(entry.data, entry.options),
+        ):
             await hass.config_entries.async_reload(entry.entry_id)
             return
         recognition.profiles.change = entry.options.get("profile_change", {})
@@ -485,6 +508,18 @@ async def _async_update_main_entry(
     try:
         reloaded = await hass.config_entries.async_reload(entry.entry_id)
         if changed_users and reloaded:
+            # A different writer can supersede an acknowledged POST while
+            # HA reloads. Check exactly the same receipt as the polling UI.
+            current = getattr(entry, "runtime_data", None)
+            if requested_change and isinstance(current, SpeakerRecognition):
+                expected = "removed" if requested_change.get("remove") else "trained"
+                if current.operation_receipts().get(requested_change.get("id")) != expected:
+                    domain["training_status"] = _training_status(
+                        requested_change, "failed",
+                        "The backend profile changed during the update. Review its current status.",
+                    )
+                    _resolve_enrollment_commits(hass, {requested_change["user"]}, False)
+                    return
             domain["training_status"] = _training_status(
                 requested_change, "ready", "Voice profiles updated."
             )

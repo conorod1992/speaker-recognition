@@ -434,7 +434,9 @@ class SpeakerRecognitionPanel extends HTMLElement {
     const receipt = pending?.id && this._status.training_receipts?.[pending.id];
     const confirmed = pending && receipt === (pending.remove ? "removed" : "trained");
     const finished = pending?.id && progress.operation_id === pending.id && ["ready", "failed"].includes(progress.state);
-    if (pending && (confirmed || finished)) {
+    if (pending && finished && progress.state === "ready" && this._status.training_receipts && !confirmed) {
+      this._message = "The profile update could not be confirmed. Refresh the profile before trying again.";
+    } else if (pending && (confirmed || finished)) {
       this._pendingTraining = null;
       const success = confirmed || progress.state === "ready";
       const outcome = pending.remove ? "Voice profile removed." : (pending.index != null
@@ -468,6 +470,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
     const confirm = this._status.profile_conflicts?.[user];
     if (confirm && !window.confirm(`Rebuild ${this._userName(user)} on the selected backend using these Home Assistant recordings? This will replace any different backend copy.`)) return;
     this._busy = true;
+    this._pendingTraining = null;
     this._lastTrainedUserId = null;
     this._message = index == null ? "Training the updated profile…" : `Checking replacement for recording ${index + 1}…`;
     this._render();
@@ -509,6 +512,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
     ];
     if (!window.confirm(impact.join("\n\n"))) return;
     this._busy = true;
+    this._pendingTraining = null;
     this._message = "Removing voice profile…";
     this._render();
     try {

@@ -836,3 +836,147 @@ async def test_interrupted_local_only_removal_never_deletes_the_remote(hass, pro
     for sample in old["samples"]:
         path = _managed_media_path(hass, sample["media_content_id"])
         assert not await hass.async_add_executor_job(path.exists)
+
+
+@pytest.mark.asyncio
+async def test_second_panel_cannot_switch_connection_mid_commit(
+    hass, hass_ws_client, promotion_environment,
+):
+    """The notification listener and its waiter must refer to the same backend."""
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    ident = decision(actual=alice.id)
+    assert (await send("promote_decision", decision_id=ident))["success"]
+    other = await hass_ws_client(hass)
+    runtime = entry.runtime_data
+    original = runtime._async_post
+    attempted = []
+
+    async def during_training(path, *args, **kwargs):
+        if path == "/train":
+            await other.send_json_auto_id({
+                "type": f"{DOMAIN}/update_settings", "entry_id": entry.entry_id,
+                "backend_url": backend.url + "/", "acceptance_thresholds": {
+                    "min_similarity": .59, "min_margin": .10,
+                },
+            })
+            attempted.append(await other.receive_json())
+        return await original(path, *args, **kwargs)
+
+    with patch.object(runtime, "_async_post", side_effect=during_training):
+        response = await send("commit_enrollment", user_id=alice.id)
+    await hass.async_block_till_done()
+    assert attempted[0].get("error", {}).get("code") == "commit_in_progress"
+    assert response["result"]["committed"]
+    assert entry.runtime_data.profiles.confirmed[alice.id]["id"] == backend.revisions[alice.id]
+    assert not hass.data[DOMAIN].get("enrollment_commit_waiters")
+    assert (await send("update_settings", entry_id=entry.entry_id,
+                       backend_url=backend.url))["success"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["commit_enrollment", "remove_profile"])
+async def test_connection_change_before_listener_cannot_target_the_old_runtime(
+    hass, promotion_environment, operation,
+):
+    """Simulate a just-saved URL or credential while the old entry is still loaded."""
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    if operation == "commit_enrollment":
+        ident = decision(actual=alice.id)
+        assert (await send("promote_decision", decision_id=ident))["success"]
+        values = {}
+    else:
+        status = (await send("status"))["result"]
+        values = {"confirmation": status["removal_previews"][alice.id]["confirmation"]}
+    backend.requests.clear()
+    with patch.object(entry.runtime_data, "_api_token", "obsolete"):
+        result = await send(operation, user_id=alice.id, **values)
+    assert result.get("error", {}).get("code") == "not_ready"
+    assert not [path for path, _ in backend.requests if path.startswith("POST ")]
+    assert not hass.data[DOMAIN].get("enrollment_commit_waiters")
+    assert len(entry.options["voice_samples"]) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["before_write", "after_write"])
+async def test_cancelled_training_listener_releases_waiter_and_reconciles_once(
+    hass, promotion_environment, when,
+):
+    """Cancel the actual config-entry listener with a live sidebar waiting."""
+    import asyncio
+
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    ident = decision(actual=alice.id)
+    assert (await send("promote_decision", decision_id=ident))["success"]
+    runtime = entry.runtime_data
+    original = runtime._async_post
+    interrupted = asyncio.Event()
+    operation = None
+
+    async def cancel(path, payload, **kwargs):
+        nonlocal operation
+        if path != "/train":
+            return await original(path, payload, **kwargs)
+        operation = payload["transaction"]["operation_id"]
+        if when == "after_write":
+            await original(path, payload, **kwargs)
+        interrupted.set()
+        raise asyncio.CancelledError
+
+    with patch.object(runtime, "_async_post", side_effect=cancel):
+        task = asyncio.create_task(send("commit_enrollment", user_id=alice.id))
+        try:
+            async with asyncio.timeout(5):
+                await interrupted.wait()
+                async with hass.data[DOMAIN]["main_update_lock"]:
+                    waiters = hass.data[DOMAIN]["enrollment_commit_waiters"]
+                    assert all(item.done() for item in waiters.values())
+        finally:
+            # Release a failed assertion without waiting for the UI's 30s poll.
+            for waiter in list(hass.data[DOMAIN].get("enrollment_commit_waiters", {}).values()):
+                if not waiter.done():
+                    waiter.set_result(None)
+            response = await task
+
+    await hass.async_block_till_done()
+    assert response["result"]["pending"]
+    assert response["result"]["operation_id"] == operation
+    assert entry.runtime_data is not runtime
+    assert entry.runtime_data.profiles.confirmed[alice.id]["id"] == operation
+    assert backend.revisions[alice.id] == operation
+    assert sum(name == "POST /train" for name, _ in backend.requests) == 1
+    assert not pending_promotions(hass)
+    status = (await send("status"))["result"]
+    assert status["training_receipts"][operation] == "trained"
+    assert status["training_status"]["state"] == "ready"
+
+
+@pytest.mark.asyncio
+async def test_another_revision_during_reload_is_not_reported_as_active(
+    hass, promotion_environment,
+):
+    """The backend acknowledged the POST but a different revision now wins."""
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    ident = decision(actual=alice.id)
+    assert (await send("promote_decision", decision_id=ident))["success"]
+    runtime = entry.runtime_data
+    original = runtime._async_post
+    operation = None
+
+    async def replace_after_commit(path, payload, **kwargs):
+        nonlocal operation
+        response = await original(path, payload, **kwargs)
+        if path == "/train":
+            operation = payload["transaction"]["operation_id"]
+            backend.revisions[alice.id] = "c" * 32
+        return response
+
+    with patch.object(runtime, "_async_post", side_effect=replace_after_commit):
+        result = await send("commit_enrollment", user_id=alice.id)
+    status = (await send("status"))["result"]
+    assert alice.id in status["profile_conflicts"]
+    assert alice.id not in status["backend_profiles"]
+    assert operation not in status["training_receipts"]
+    assert not result["success"]
+    assert "changed" in result["error"]["message"]
+    assert status["training_status"]["state"] == "failed"
+    assert status["training_status"]["operation_id"] == operation
