@@ -15,7 +15,7 @@ from aiohttp import ClientError, ClientResponseError, ClientTimeout
 from homeassistant.components import media_source
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .profile_state import ProfileState, TrainingPending, index_profiles
+from .profile_state import ProfileState, TrainingPending, fingerprint, index_profiles
 from .audio import decode_persisted_training_wav, read_bounded_wav
 
 if TYPE_CHECKING:
@@ -93,6 +93,7 @@ class RecognitionResult:
     accepted: bool
     all_scores: dict[str, float]
     processing_seconds: float = 0.0
+    profile_signature: str | None = None
 
 
 @dataclass(frozen=True)
@@ -145,6 +146,8 @@ class SpeakerRecognition:
         self._revisions: dict[str, str] = {}
         self._shadow_revisions: dict[str, str] = {}
         self.versioned = False
+        self.engine_id = DEFAULT_ENGINE_ID
+        self.backend_policy = {"min_similarity": 0.55, "min_margin": 0.05}
         self.training_error: str | None = None
         self.invalid_profile_count = 0
         self.conflicts: set[str] = set()
@@ -393,6 +396,18 @@ class SpeakerRecognition:
             raise ValueError("Invalid profile revision map")
         return dict(revisions)
 
+    def profile_signature(self, users: set[str]) -> str:
+        """Bind calibration to a destination and the exact profile set scored."""
+        confirmed = self.profiles.confirmed
+        return fingerprint({
+            "backend": self.profiles.backend,
+            "versions": {
+                user: self._revisions.get(user) or confirmed.get(user, {}).get("id")
+                or fingerprint(confirmed.get(user, {}).get("row"))
+                for user in users
+            },
+        })
+
     def revision_token(self, user: str) -> str:
         """Bind explicit administrator confirmation to this backend and revision."""
         revision = self._revisions.get(user, "legacy" if user in self._enrolled_users else "absent")
@@ -460,6 +475,14 @@ class SpeakerRecognition:
             if response.get("profiles_busy"):
                 raise ValueError("Profile update is in progress")
             self.versioned = response.get("profile_protocol") == 1
+            self.engine_id = response.get("engine_id", DEFAULT_ENGINE_ID)
+            defaults = response.get("acceptance_thresholds", self.backend_policy)
+            if (not isinstance(self.engine_id, str) or not self.engine_id
+                    or not isinstance(defaults, dict)
+                    or not _number(defaults.get("min_similarity"), 0, 1)
+                    or not _number(defaults.get("min_margin"), 0, 2)):
+                raise ValueError("Invalid recognition defaults")
+            self.backend_policy = dict(defaults)
             self._revisions = self._revision_map(response, "profile_revisions")
             self._shadow_revisions = self._revision_map(response, "shadow_profile_revisions")
             self.invalid_profile_count = response.get("invalid_profile_count", 0)
@@ -864,6 +887,7 @@ class SpeakerRecognition:
                 accepted=accepted,
                 all_scores={user: float(score) for user, score in all_scores.items()},
                 processing_seconds=float(processing_seconds),
+                profile_signature=self.profile_signature(set(all_scores)),
             )
             key = self._audio_key(audio_data)
             self._authoritative_diagnostics[key] = (

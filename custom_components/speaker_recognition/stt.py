@@ -460,6 +460,7 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
         else:
             correlated = CorrelatedRecognition(
                 user_id=recognition_result.user_id,
+                profile_signature=getattr(recognition_result, "profile_signature", None),
                 engine_id=getattr(recognition_result, "engine_id", "resemblyzer"),
                 backend_processing_seconds=getattr(recognition_result, "processing_seconds", 0.0),
                 candidate_user_id=recognition_result.candidate_user_id,
@@ -515,6 +516,9 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
                 "accepted": correlated.accepted,
                 "recognition_status": correlated.recognition_status,
                 "all_scores": correlated.all_scores,
+                "profile_signature": correlated.profile_signature,
+                "engine_id": correlated.engine_id,
+                "backend_processing_seconds": correlated.backend_processing_seconds,
                 "whispering": correlated.whispering,
                 "whisper_score": correlated.whisper_score,
                 "whisper_available": correlated.whisper_available,

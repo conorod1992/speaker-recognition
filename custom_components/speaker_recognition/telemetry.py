@@ -50,6 +50,8 @@ class DecisionRecord:
     stt_entity_id: str | None
     recognition_status: str = "evaluated"
     engine_id: str = "resemblyzer"
+    profile_signature: str | None = None
+    conversation_entry_id: str | None = None
     backend_processing_seconds: float = 0.0
     feedback: str | None = None
     actual_user_id: str | None = None
@@ -66,6 +68,7 @@ class DecisionHistory:
 
     def __init__(self, hass: HomeAssistant) -> None:
         self._hass = hass
+        self.revision = 0
         self._store = Store[dict[str, Any]](hass, _STORAGE_VERSION, _STORAGE_KEY)
         self._audio_store = Store[dict[str, Any]](
             hass, _AUDIO_STORAGE_VERSION, _AUDIO_STORAGE_KEY
@@ -124,6 +127,7 @@ class DecisionHistory:
 
     def _schedule_save(self) -> None:
         """Coalesce persistence so ordinary Assist use does not write every turn."""
+        self.revision += 1
         self._store.async_delay_save(
             lambda: {"records": self._records[-_MAX_DECISIONS:]}, _SAVE_DELAY
         )
@@ -305,6 +309,7 @@ class DecisionHistory:
             utterance_sequence=sequence,
             stt_entity_id=stt_entity_id,
             engine_id=engine_id,
+            profile_signature=data.get("profile_signature"),
             recognition_status=(
                 data.get("recognition_status", "evaluated")
                 if data.get("recognition_status", "evaluated") in (
@@ -348,6 +353,7 @@ class DecisionHistory:
         *,
         threshold: float,
         identity_eligible: bool,
+        conversation_entry_id: str | None = None,
     ) -> str:
         """Record or enrich a recognition decision without inlining audio."""
         existing = self._find_turn(
@@ -357,6 +363,8 @@ class DecisionHistory:
             existing.update(
                 {
                     "satellite_id": satellite_id,
+                    "profile_signature": recognition.profile_signature,
+                    "conversation_entry_id": conversation_entry_id,
                     "user_id": recognition.user_id,
                     "candidate_user_id": recognition.candidate_user_id,
                     "confidence": recognition.confidence,
@@ -393,6 +401,8 @@ class DecisionHistory:
             decision_id=uuid4().hex,
             created_at=datetime.now(timezone.utc).isoformat(),
             satellite_id=satellite_id,
+            profile_signature=recognition.profile_signature,
+            conversation_entry_id=conversation_entry_id,
             user_id=recognition.user_id,
             candidate_user_id=recognition.candidate_user_id,
             confidence=recognition.confidence,

@@ -14,9 +14,8 @@ from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
 
 from .audio import MAX_LOCAL_WAV_BYTES, decode_wav
-from .calibration import analyze_backend_thresholds, analyze_thresholds
+from .calibration_runtime import CalibrationChanged, async_calibration
 from .const import (
-    CONF_CONVERSATION_ENTITY,
     CONF_ENTRY_TYPE,
     CONF_MIN_CONFIDENCE,
     CONF_SAMPLES,
@@ -316,46 +315,31 @@ def websocket_decision_history(
 
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/calibration_analysis"})
 @websocket_api.require_admin
-@callback
-def websocket_calibration_analysis(
+@websocket_api.async_response
+async def websocket_calibration_analysis(
     hass: HomeAssistant,
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
     """Return evidence-based threshold guidance for each Conversation proxy."""
-    history = get_decision_history(hass)
-    records = history.labelled() if history is not None else []
-    entries = []
-    for entry in _conversation_entries(hass):
-        threshold = _conversation_threshold(entry)
-        entries.append(
-            {
-                "entry_id": entry.entry_id,
-                "title": entry.title,
-                "conversation_entity": entry.options.get(
-                    CONF_CONVERSATION_ENTITY,
-                    entry.data.get(CONF_CONVERSATION_ENTITY),
-                ),
-                "analysis": analyze_thresholds(records, threshold),
-            }
-        )
-    main = _main_entry(hass)
-    backend = None
-    if main is not None:
-        policy = main.options.get("acceptance_thresholds", {"min_similarity": 0.55, "min_margin": 0.05})
-        backend = {"entry_id": main.entry_id, "analysis": analyze_backend_thresholds(records, policy)}
-    connection.send_result(msg["id"], {"conversation_entries": entries, "backend": backend})
+    try:
+        result = await async_calibration(hass)
+    except CalibrationChanged:
+        connection.send_error(msg["id"], "evidence_changed", "Evidence changed. Refresh the analysis.")
+        return
+    connection.send_result(msg["id"], result)
 
 
 @websocket_api.websocket_command(
     {
         vol.Required("type"): f"{DOMAIN}/apply_recommended_threshold",
         vol.Required("entry_id"): str,
+        vol.Optional("analysis_id"): str,
     }
 )
 @websocket_api.require_admin
-@callback
-def websocket_apply_recommended_threshold(
+@websocket_api.async_response
+async def websocket_apply_recommended_threshold(
     hass: HomeAssistant,
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
@@ -381,7 +365,15 @@ def websocket_apply_recommended_threshold(
         return
 
     current_threshold = _conversation_threshold(entry)
-    analysis = analyze_thresholds(history.labelled(), current_threshold)
+    try:
+        result = await async_calibration(hass, applying=True, analysis_id=msg.get("analysis_id"))
+        analysis = next(row["analysis"] for row in result["conversation_entries"]
+                        if row["entry_id"] == entry.entry_id)
+        if entry not in _conversation_entries(hass) or analysis["current_threshold"] != current_threshold:
+            raise CalibrationChanged
+    except (CalibrationChanged, StopIteration):
+        connection.send_error(msg["id"], "evidence_changed", "Evidence changed. Review the latest recommendation.")
+        return
     recommendation = analysis.get("recommended_threshold")
     if not analysis.get("ready") or not isinstance(recommendation, (int, float)):
         connection.send_error(
@@ -408,11 +400,12 @@ def websocket_apply_recommended_threshold(
     {
         vol.Required("type"): f"{DOMAIN}/apply_recommended_backend_thresholds",
         vol.Required("entry_id"): str,
+        vol.Optional("analysis_id"): str,
     }
 )
 @websocket_api.require_admin
-@callback
-def websocket_apply_recommended_backend_thresholds(
+@websocket_api.async_response
+async def websocket_apply_recommended_backend_thresholds(
     hass: HomeAssistant,
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
@@ -422,9 +415,15 @@ def websocket_apply_recommended_backend_thresholds(
     if entry is None or entry.entry_id != msg["entry_id"]:
         connection.send_error(msg["id"], "unknown_entry", "Main config entry was not found")
         return
-    history = get_decision_history(hass)
-    policy = entry.options.get("acceptance_thresholds", {"min_similarity": 0.55, "min_margin": 0.05})
-    analysis = analyze_backend_thresholds(history.labelled() if history else [], policy)
+    try:
+        result = await async_calibration(hass, applying=True, analysis_id=msg.get("analysis_id"))
+        if _main_entry(hass) is not entry or not result["backend"]:
+            raise CalibrationChanged
+    except CalibrationChanged:
+        connection.send_error(msg["id"], "evidence_changed", "Evidence changed. Review the latest recommendation.")
+        return
+    analysis = result["backend"]["analysis"]
+    policy = analysis["current_policy"]
     recommendation = analysis["recommended_policy"]
     if not analysis["ready"] or recommendation is None:
         connection.send_error(msg["id"], "insufficient_evidence", "There is no validated threshold recommendation to apply")

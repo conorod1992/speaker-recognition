@@ -345,6 +345,7 @@ class SpeakerRecognitionConversationEntity(
                     user_input.satellite_id,
                     threshold=min_confidence,
                     identity_eligible=identity_eligible,
+                    conversation_entry_id=self._config_entry.entry_id,
                 )
 
             if identity_eligible:

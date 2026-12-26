@@ -342,6 +342,8 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     };
     const recoveries = analysis.potential_recoveries;
     return `<p>${analysis.labelled_count} usable reviews · ${evidence.unenrolled_count} unenrolled-speaker trials</p>
+      ${analysis.backend_policy ? `<p class="muted">Scored with current similarity ${Number(analysis.backend_policy.min_similarity).toFixed(2)} and margin ${Number(analysis.backend_policy.min_margin).toFixed(2)}.</p>` : ""}
+      ${analysis.excluded_count ? `<p class="muted">${Number(analysis.excluded_count)} reviews excluded because the scores, profiles, engine or proxy are no longer comparable.</p>` : ""}
       ${evidence.validation_count ? `<p class="muted">Validation: ${evidence.validation_known} enrolled and ${evidence.validation_unenrolled} unenrolled trials from later recording days.</p>` : ""}
       ${guidance[evidence.status] ? `<p class="muted">${guidance[evidence.status]}</p>` : ""}
       ${evidence.unenrolled_count === 0 ? '<p>False accepts are unmeasured. Reviewing your own commands is enough to diagnose missed matches.</p>' : ""}
@@ -386,7 +388,7 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     this._calibrationBusy = true;
     this._render();
     try {
-      await this._call({ type: "speaker_recognition/apply_recommended_backend_thresholds", entry_id: backend.entry_id });
+      await this._call({ type: "speaker_recognition/apply_recommended_backend_thresholds", entry_id: backend.entry_id, analysis_id: this._calibration.analysis_id });
       this._calibrationMessage = "Recognition settings updated using your reviewed results.";
       await this._refreshHistory(true);
     } catch (err) {
@@ -466,6 +468,7 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
       await this._call({
         type: "speaker_recognition/apply_recommended_threshold",
         entry_id: entry.entry_id,
+        analysis_id: this._calibration.analysis_id,
       });
       this._calibrationMessage = `Identity setting updated.`;
       await this._refreshCalibration(true);

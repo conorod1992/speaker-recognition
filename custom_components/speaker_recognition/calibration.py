@@ -68,6 +68,8 @@ class EngineMetrics:
 
 def _would_apply_identity(record: dict[str, Any], threshold: float) -> bool:
     """Return whether HA would apply the backend candidate at this threshold."""
+    if "replayed_user" in record:
+        return bool(record["replayed_user"] and record["similarity"] >= threshold)
     return bool(
         record.get("accepted")
         and record.get("user_id")
@@ -86,42 +88,47 @@ def contradictory_feedback(record: dict[str, Any]) -> bool:
 
 def _classify(record: dict[str, Any], threshold: float) -> tuple[str, int]:
     """Classify one labelled historical decision under a simulated threshold."""
-    feedback = record.get("feedback")
-    applies = _would_apply_identity(record, threshold)
-    candidate_user_id = record.get("user_id") or record.get("candidate_user_id")
-    actual_user_id = record.get("actual_user_id")
-
-    if feedback == "correct":
-        originally_applied = bool(record.get("identity_eligible") and record.get("user_id"))
-        if originally_applied:
-            if applies:
-                return "correct_identity", 0
-            return "missed_speaker", MISSED_SPEAKER_WEIGHT
-        if applies:
-            return "false_accept", FALSE_ACCEPT_WEIGHT
-        return "correct_rejection", 0
-
-    if feedback == "wrong_speaker":
-        # A wrong-speaker label without an enrolled actual user represents
-        # an unknown voice. Rejecting it is a success, not a missed speaker.
-        if actual_user_id is None:
-            if applies:
-                return "false_accept", FALSE_ACCEPT_WEIGHT
+    # Ground truth uses the original decision. Simulation uses the current
+    # backend winner, even if the historical engine rejected that speaker.
+    actual = _actual_user_for_engine_trial(record)
+    candidate = record.get("replayed_user", record.get("user_id"))
+    if not _would_apply_identity(record, threshold):
+        if actual is None:
             return "correct_rejection", 0
-        if applies and candidate_user_id != actual_user_id:
-            return "wrong_speaker", FALSE_ACCEPT_WEIGHT
-        if applies and candidate_user_id == actual_user_id:
-            return "correct_identity", 0
         return "missed_speaker", MISSED_SPEAKER_WEIGHT
+    if actual is None:
+        return "false_accept", FALSE_ACCEPT_WEIGHT
+    if candidate == actual:
+        return "correct_identity", 0
+    return "wrong_speaker", FALSE_ACCEPT_WEIGHT
 
-    if feedback == "missed_speaker":
-        if applies and candidate_user_id == actual_user_id:
-            return "correct_identity", 0
-        if applies:
-            return "wrong_speaker", FALSE_ACCEPT_WEIGHT
-        return "missed_speaker", MISSED_SPEAKER_WEIGHT
 
-    raise ValueError("Decision is not labelled")
+def _accepts(similarity: float, margin: float | None, minimum: float, gap: float) -> bool:
+    return similarity >= minimum and (margin is None or (margin > 0 and margin >= gap))
+
+
+def _raw_trial(record: dict[str, Any]) -> _EngineTrial | None:
+    """Only evaluated, labelled raw scores can be replayed under a new policy."""
+    if (contradictory_feedback(record)
+            or record.get("feedback") not in ("correct", "wrong_speaker", "missed_speaker")
+            or record.get("recognition_status", "evaluated") != "evaluated"
+            or not _has_ground_truth(record)):
+        return None
+    candidate = record.get("candidate_user_id")
+    similarity = record.get("similarity")
+    margin = record.get("margin")
+    if (not isinstance(candidate, str) or not candidate
+            or type(similarity) not in (int, float) or not -1 <= similarity <= 1
+            or "margin" not in record
+            or (margin is not None and (type(margin) not in (int, float) or not 0 <= margin <= 2))
+            or (margin is None and isinstance(record.get("all_scores"), dict)
+                and len(record["all_scores"]) > 1)):
+        return None
+    return _EngineTrial(
+        actual_user_id=_actual_user_for_engine_trial(record),
+        candidate_user_id=candidate, similarity=float(similarity),
+        margin=float(margin) if margin is not None else None, latency_seconds=None,
+    )
 
 
 def simulate_threshold(
@@ -194,33 +201,42 @@ def _calibration_evidence(records: list[dict[str, Any]]) -> tuple[list, list, di
 
 
 def analyze_thresholds(
-    records: Iterable[dict[str, Any]], current_threshold: float
+    records: Iterable[dict[str, Any]], current_threshold: float,
+    backend_policy: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Return conservative HA-threshold guidance from explicitly labelled decisions."""
-    labelled = [
-        dict(record)
-        for record in records
-        if record.get("feedback") in ("correct", "wrong_speaker", "missed_speaker")
-        and not contradictory_feedback(record)
-        # A failed/unavailable recognition is not a valid unknown-speaker trial.
-        and isinstance(record.get("candidate_user_id"), str)
-        and bool(record["candidate_user_id"])
-        and record.get("recognition_status", "evaluated") == "evaluated"
-        and isinstance(record.get("confidence"), (int, float))
-        and isfinite(record["confidence"])
-        and _has_ground_truth(record)
-    ]
+    labelled = []
+    for record in records:
+        if backend_policy is not None:
+            trial = _raw_trial(record)
+            if trial is None:
+                continue
+            accepted = _accepts(
+                trial.similarity, trial.margin,
+                backend_policy["min_similarity"], backend_policy["min_margin"],
+            )
+            labelled.append({**record, "replayed_user": trial.candidate_user_id if accepted else None})
+        elif (record.get("feedback") in ("correct", "wrong_speaker", "missed_speaker")
+              and not contradictory_feedback(record)
+              and isinstance(record.get("candidate_user_id"), str)
+              and record["candidate_user_id"]
+              and record.get("recognition_status", "evaluated") == "evaluated"
+              and type(record.get("confidence")) in (int, float)
+              and isfinite(record["confidence"]) and _has_ground_truth(record)):
+            # Historical-only simulation for callers without a current policy.
+            labelled.append(dict(record))
+
     backend_rejected_misses = sum(
         1
         for record in labelled
-        if record.get("feedback") == "missed_speaker" and not record.get("accepted")
+        if record.get("feedback") == "missed_speaker" and not record.get("replayed_user", record.get("accepted"))
     )
     actionable_misses = sum(
         1
         for record in labelled
         if record.get("feedback") == "missed_speaker"
-        and record.get("accepted")
-        and (record.get("user_id") or record.get("candidate_user_id"))
+        and record.get("replayed_user", record.get("accepted"))
+        and record.get("replayed_user", record.get("user_id") or record.get("candidate_user_id"))
         == record.get("actual_user_id")
     )
 
@@ -231,6 +247,7 @@ def analyze_thresholds(
         "minimum_labelled": MIN_LABELLED_DECISIONS,
         "ready": False,
         "current_threshold": float(current_threshold),
+        "backend_policy": backend_policy,
         "current_metrics": asdict(current),
         "backend_rejected_misses": backend_rejected_misses,
         "threshold_actionable_misses": actionable_misses,
@@ -340,9 +357,7 @@ def _evaluate_engine(
     latencies: list[float] = []
 
     for trial in trials:
-        accepted = trial.similarity >= similarity_threshold and (
-            trial.margin is None or trial.margin >= margin_threshold
-        )
+        accepted = _accepts(trial.similarity, trial.margin, similarity_threshold, margin_threshold)
         predicted = trial.candidate_user_id if accepted else None
         if trial.latency_seconds is not None and trial.latency_seconds >= 0:
             latencies.append(trial.latency_seconds)
@@ -474,46 +489,21 @@ def analyze_engine_comparison(records: Iterable[dict[str, Any]]) -> dict[str, An
 
 
 def analyze_backend_thresholds(
-    records: Iterable[dict[str, Any]], current_policy: dict[str, float]
+    records: Iterable[dict[str, Any]], current_policy: dict[str, float], *, engine_id: str = "resemblyzer"
 ) -> dict[str, Any]:
     """Enumerate a small joint grid using existing explicit feedback and raw scores.
 
     Missing raw evidence is excluded rather than reconstructed from confidence or
     an accepted identity. A None margin retains the backend's single-profile rule.
     """
-    labelled = []
-    for record in records:
-        if contradictory_feedback(record) or record.get("feedback") not in ("correct", "wrong_speaker", "missed_speaker"):
-            continue
-        if record.get("recognition_status", "evaluated") != "evaluated":
-            continue
-        candidate = record.get("candidate_user_id")
-        similarity = record.get("similarity")
-        margin = record.get("margin")
-        if (
-            not isinstance(candidate, str) or not candidate
-            or not isinstance(similarity, (int, float)) or isinstance(similarity, bool)
-            or not isfinite(similarity) or not -1 <= similarity <= 1
-            or "margin" not in record
-            or margin is not None and (
-                not isinstance(margin, (int, float)) or isinstance(margin, bool)
-                or not isfinite(margin) or not 0 <= margin <= 2
-            )
-            or not _has_ground_truth(record)
-        ):
-            continue
-        trial = _EngineTrial(
-            actual_user_id=_actual_user_for_engine_trial(record),
-            candidate_user_id=candidate,
-            similarity=float(similarity),
-            margin=float(margin) if margin is not None else None,
-            latency_seconds=None,
-        )
-        labelled.append({**record, "trial": trial})
+    labelled = [
+        {**record, "trial": trial} for record in records
+        if (trial := _raw_trial(record)) is not None
+    ]
     trials = [record["trial"] for record in labelled]
     similarity = float(current_policy["min_similarity"])
     margin = float(current_policy["min_margin"])
-    current = _evaluate_engine("resemblyzer", trials, similarity, margin)
+    current = _evaluate_engine(engine_id, trials, similarity, margin)
     tuning, validation, evidence = _calibration_evidence(labelled)
     result: dict[str, Any] = {
         "ready": False,
@@ -525,7 +515,7 @@ def analyze_backend_thresholds(
         "recommended_metrics": None,
         "validation_current_metrics": None,
         "evidence": evidence,
-        "potential_recoveries": _evaluate_engine("resemblyzer", trials, 0.0, 0.0).correct_identity - current.correct_identity,
+        "potential_recoveries": _evaluate_engine(engine_id, trials, 0.0, 0.0).correct_identity - current.correct_identity,
         "summary": "Thresholds are tuned on earlier recording days and checked on later days. A wrong identity costs five times a miss. Recommendations require your approval.",
     }
     if evidence["status"] != "ready":
@@ -537,7 +527,7 @@ def analyze_backend_thresholds(
     tuning_trials = [record["trial"] for record in tuning]
     validation_trials = [record["trial"] for record in validation]
     best_similarity, best_margin, _ = min(
-        ((s, m, _evaluate_engine("resemblyzer", tuning_trials, s, m)) for s in similarities for m in margins),
+        ((s, m, _evaluate_engine(engine_id, tuning_trials, s, m)) for s in similarities for m in margins),
         key=lambda trial: (
             trial[2].score, trial[2].false_identifications,
             abs(trial[0] - similarity) + abs(trial[1] - margin),
@@ -551,8 +541,8 @@ def analyze_backend_thresholds(
     ):
         evidence["status"] = "need_validation_voices"
         return result
-    baseline = _evaluate_engine("resemblyzer", validation_trials, similarity, margin)
-    evaluated = _evaluate_engine("resemblyzer", validation_trials, best_similarity, best_margin)
+    baseline = _evaluate_engine(engine_id, validation_trials, similarity, margin)
+    evaluated = _evaluate_engine(engine_id, validation_trials, best_similarity, best_margin)
     result["validation_current_metrics"] = asdict(baseline)
     if policy != current_policy and (
         evaluated.score >= baseline.score
