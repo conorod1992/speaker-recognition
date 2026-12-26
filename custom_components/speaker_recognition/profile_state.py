@@ -9,6 +9,10 @@ from typing import Any
 from uuid import uuid4
 
 
+class ProfileWriteError(OSError):
+    """Home Assistant did not persist the new profile journal."""
+
+
 class TrainingPending(RuntimeError):
     """The request may have committed. Keep the requested media until reconciled."""
 
@@ -100,15 +104,30 @@ class ProfileState:
         })
         if self.store is not None and snapshot != self._saved:
             await self.store.async_save(snapshot)
+            # HA Store can log an I/O failure and return normally. Do not send
+            # a write or release old media without a durable matching record.
+            if await self.store.async_load() != snapshot:
+                raise ProfileWriteError("The profile journal could not be verified")
             self._saved = snapshot
+
+    @property
+    def requested_user(self) -> str | None:
+        """An explicit retrain can reuse paths whose WAV contents changed."""
+        user = self.change.get("user")
+        operation = self.change.get("id")
+        if (not operation or self.change.get("remove")
+                or self.confirmed.get(user, {}).get("id") == operation):
+            return None
+        return user
 
     def begin(self, row: dict, revision: str | None) -> dict:
         user = row["user"]
         existing = self.pending.get(user)
-        if existing and existing["row"] == row:
+        change = self.change if self.requested_user == user else {}
+        if (existing and existing["row"] == row and existing["expected_revision"] == revision
+                and (not change or existing["id"] == change.get("id"))):
             return existing
         prior = self.confirmed.get(user, {})
-        change = self.change if self.change.get("user") == user else {}
         item = {
             "id": change.get("id") or uuid4().hex,
             "row": row,
@@ -127,10 +146,11 @@ class ProfileState:
         if previous.get("row") and previous["row"] != item["row"]:
             self.defer_cleanup(previous["row"])
         owned = set(previous.get("shadow_owned", []))
-        if previous.get("revision"):
+        if previous.get("revision") and previous.get("shadow_enabled"):
             owned.add(shadow_revision(previous["revision"]))
         self.confirmed[user] = {
-            "shadow_owned": sorted(owned), "supersedes": item.get("supersedes"),
+            "shadow_owned": sorted(owned), "shadow_enabled": previous.get("shadow_enabled", False),
+            "supersedes": item.get("supersedes"),
             "id": item["id"], "row": item["row"], "revision": revision,
             "previous": item["previous"], "details": details,
         }
@@ -153,7 +173,7 @@ class ProfileState:
         previous = self.confirmed.pop(user)
         self.defer_cleanup(previous["row"])
         owned = set(previous.get("shadow_owned", []))
-        if previous.get("revision"):
+        if previous.get("revision") and previous.get("shadow_enabled"):
             owned.add(shadow_revision(previous["revision"]))
         self.removing[user] = {
             "id": (self.change.get("id") if self.change.get("user") == user else None) or uuid4().hex,

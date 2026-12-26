@@ -138,3 +138,49 @@ async def test_unrelated_task_cannot_claim_active_satellite(hass):
         session = enrollment.claim_satellite_enrollment_turn(hass, 2)
         assert session.source_verified
         assert session.claimed_utterance_sequence == 2
+
+
+@pytest.mark.parametrize("event", ["cancel", "rearm", "deactivate"])
+async def test_cancel_during_satellite_retake_preserves_previous_draft(
+    hass, promotion_environment, event
+):
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    before = await enrollment.async_stage_pcm_sample(hass, alice.id, 0, bytes(16000), 16000)
+    old = enrollment._managed_media_path(hass, before["media_content_id"])
+    satellite = "assist_satellite.kitchen"
+    hass.states.async_set(satellite, "listening")
+    first = enrollment.start_satellite_session(hass, alice.id, satellite, 0)
+    with patch.object(enrollment, "_satellite_pipeline_task", return_value=asyncio.current_task()):
+        session = enrollment.claim_satellite_enrollment_turn(hass, 1)
+    original = enrollment._save_drafts
+    writes = 0
+
+    async def interrupt(hass, drafts):
+        nonlocal writes
+        await original(hass, drafts)
+        writes += 1
+        if writes == 1:
+            if event == "rearm":
+                enrollment.start_satellite_session(hass, alice.id, satellite, 1)
+            else:
+                enrollment.cancel_satellite_session(hass, satellite, first)
+
+    if event == "deactivate":
+        await hass.auth.async_deactivate_user(alice)
+        assert not await enrollment.async_capture_claimed_satellite_sample(
+            hass, session, 1, bytes(32000), 16000,
+        )
+    else:
+        with patch.object(enrollment, "_save_drafts", side_effect=interrupt):
+            with pytest.raises(ValueError, match="cancelled or replaced"):
+                await enrollment.async_capture_claimed_satellite_sample(
+                    hass, session, 1, bytes(32000), 16000,
+                )
+        assert writes == 2
+    assert first not in enrollment.completed_satellite_capture_ids(hass)
+    assert first in enrollment.failed_satellite_capture_ids(hass)
+    assert enrollment.staged_samples(hass, alice.id)[0]["media_content_id"] == before["media_content_id"]
+    assert await hass.async_add_executor_job(old.is_file)
+    assert len(await hass.async_add_executor_job(lambda: list(old.parent.glob("*.wav")))) == 6
+    if event == "rearm":
+        assert enrollment._satellite_sessions(hass)[satellite].sample_index == 1

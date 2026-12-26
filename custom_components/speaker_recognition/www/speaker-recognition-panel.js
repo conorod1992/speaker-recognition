@@ -395,17 +395,23 @@ class SpeakerRecognitionPanel extends HTMLElement {
     if (this.isConnected) this._pollTimer = setTimeout(poll, 1000);
   }
 
-  async _discardStagedEnrollment() {
-    if (!this._userId || !window.confirm("Discard unfinished voice recordings? Your active profile will be kept.")) return;
+  async _discardStagedEnrollment(user = this._userId) {
+    const inactive = this._status?.inactive_drafts?.find(item => item.id === user);
+    const question = inactive
+      ? `Discard ${inactive.count} unfinished recording(s) for ${inactive.name}? This cannot be undone.`
+      : "Discard unfinished voice recordings? Your active profile will be kept.";
+    if (!user || this._busy || !window.confirm(question)) return;
     this._busy = true;
     this._render();
     try {
       const result = await this._call({
         type: "speaker_recognition/discard_staged_samples",
-        user_id: this._userId,
+        user_id: user,
       });
-      this._lastWav = null;
-      this._replacementIndex = null;
+      if (user === this._userId) {
+        this._lastWav = null;
+        this._replacementIndex = null;
+      }
       this._message = `${result.discarded} unfinished recording(s) discarded. Active profile unchanged.`;
       await this._refresh(true);
     } catch (err) {
@@ -496,7 +502,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
     const preview = this._status.removal_previews?.[user];
     if (!preview || this._busy || this._trainingBlocked()) return;
     const impact = [
-      `Remove the voice profile for ${this._userName(user)}?`,
+      `Remove the voice profile for ${this._status.inactive_profiles?.find(item => item.id === user)?.name || this._userName(user)}?`,
       preview.paired ? "The paired backend voice and its configured shadow copy will be removed." : "This removes the local profile only. The unpaired backend copy will stay.",
       `This deletes ${preview.managed} managed recordings, ${preview.drafts} drafts and ${preview.promoted} pending training clips.`,
       `${preview.external} external WAVs, review history and the Home Assistant account will stay.`,
@@ -769,6 +775,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
     const quality = s?.enrollment_quality?.[this._userId]?.samples || {};
     const invalidDraft = staged.some(index => quality[index]?.assessment === "insufficient_speech");
     const micAvailable = this._canUseMicrophone();
+    const restoreError = s?.training_errors?.[this._userId];
     const progress = s?.training_status;
     const blocked = this._trainingBlocked();
     const unpaired = s?.profile_conflicts?.[this._userId];
@@ -821,9 +828,9 @@ class SpeakerRecognitionPanel extends HTMLElement {
             <h2>Enroll or retrain a voice</h2>
             <label for="userSelect">User</label>
             <select id="userSelect">${s.users.map(u => `<option value="${u.id}" ${u.id === this._userId ? "selected" : ""}>${this._escape(u.name)}</option>`).join("")}</select>
-            ${blocked || progress?.state === "failed" && (!progress.user_id || progress.user_id === this._userId) ? `
+            ${blocked || restoreError || progress?.state === "failed" && (!progress.user_id || progress.user_id === this._userId) ? `
               <div id="trainingStatus" class="result" role="status" aria-live="polite">
-                ${this._escape(progress?.message || "Waiting for the backend. You can keep recording a draft.")}
+                ${this._escape((!blocked && restoreError) || progress?.message || "Waiting for the backend. You can keep recording a draft.")}
                 <button class="secondary" id="refreshTrainingBtn">Check status</button>
               </div>` : ""}
             ${summary ? `<p class="muted" id="profileTrainingDetails">Last training · ${this._escape(summary)}</p>` : ""}
@@ -832,6 +839,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
             ${s.shadow_conflict_count ? `<p class="warning">A different experimental profile was found. That copy was left unchanged and excluded from comparisons.</p>` : ""}
             ${s.changed_remote_count ? `<p class="warning">A backend profile changed independently during removal. Its newer copy was kept outside this installation.</p>` : ""}
             ${s.media_cleanup_pending ? `<p class="warning">Some old recordings could not be removed. Check media access. Cleanup will retry on reload.</p>` : ""}
+            ${s.shadow_cleanup_deferred ? '<p class="warning">Re-enable the experimental engine to finish removing its voice profile copies.</p>' : ""}
             ${s.shadow_cleanup_pending ? `<p class="warning">The experimental engine still needs to finish profile removal. Home Assistant will retry.</p>` : ""}
             ${unpaired ? `<div class="result warningStatus"><strong>Confirm the backend profile</strong>
               <p>This voice is paused until you approve rebuilding it from Home Assistant recordings on this backend.</p>
@@ -859,9 +867,10 @@ class SpeakerRecognitionPanel extends HTMLElement {
             ${promoted.length && !replacing ? `<div class="result"><strong>Confirmed real-world recordings: ${promoted.length}</strong><p>These confirmed recordings can be used to improve the voice profile. Keep the recordings until training is confirmed. Voice matching may pause during the update.</p><button id="trainPromotedBtn" ${this._busy || blocked || staged.length ? "disabled" : ""}>Update with confirmed recordings</button><button id="discardPromotedBtn" class="secondary" ${this._busy ? "disabled" : ""}>Discard recordings</button>${staged.length ? `<p>Finish recording the selected phrases first.</p>` : ""}</div>` : ""}
             <div class="row"><button id="commitBtn" ${staged.length < (replacing ? 1 : minimum) || invalidDraft || this._busy || blocked || !this._userId ? "disabled" : ""}>${replacing ? "Train with replacement" : `Train with ${staged.length} staged sample${staged.length === 1 ? "" : "s"}`}</button><span class="muted">${replacing ? "The other recordings will be kept." : `Minimum ${minimum}; up to ${s.phrases.length}.`}</span>${staged.length ? `<button class="secondary" id="discardStagedBtn" ${this._busy ? "disabled" : ""}>Discard unfinished recordings</button>` : ""}</div>
             ${s.removal_previews?.[this._userId] ? `<p><button class="secondary" data-remove-profile="${this._escape(this._userId)}" ${blocked ? "disabled" : ""}>Remove selected voice…</button></p>` : ""}
-            ${s.inactive_profiles?.length ? `<div class="result"><strong>Inactive or deleted accounts</strong>
+            ${s.inactive_profiles?.length || s.inactive_drafts?.length ? `<div class="result"><strong>Inactive or deleted accounts</strong>
               <p>These voices are excluded from matching. Review the impact before removing their recordings.</p>
-              ${s.inactive_profiles.map(user => `<p>${this._escape(user.name)} <button class="secondary" data-remove-profile="${this._escape(user.id)}" ${blocked ? "disabled" : ""}>Remove profile…</button></p>`).join("")}
+              ${(s.inactive_profiles || []).map(user => `<p>${this._escape(user.name)} <button class="secondary" data-remove-profile="${this._escape(user.id)}" ${blocked ? "disabled" : ""}>Remove profile…</button></p>`).join("")}
+              ${(s.inactive_drafts || []).map(item => `<p>${this._escape(item.name)} · ${Number(item.count)} unfinished <button class="secondary" data-discard-draft="${this._escape(item.id)}">Discard recordings…</button></p>`).join("")}
             </div>` : ""}
             ${this._lastTrainedUserId === this._userId && liveSatellites.length ? '<button class="secondary" id="testTrainedVoice">Test this voice on a satellite</button>' : ""}
             ${this._message ? `<div class="message" role="status" aria-live="polite">${this._escape(this._message)}</div>` : ""}
@@ -912,7 +921,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
     }
     for (const node of previousNodes) node.remove();
     if (this._busy || this._recording || this._recordingPending || this._status?.training_status?.state === "training") {
-      for (const control of this.shadowRoot.querySelectorAll("#userSelect, [data-sample], #replaceSampleSelect, #cancelReplaceBtn, #satelliteSelect, #satelliteBtn, #commitBtn, #trainPromotedBtn, #discardStagedBtn, #discardPromotedBtn, [data-remove-profile], #rebuildProfileBtn")) control.disabled = true;
+      for (const control of this.shadowRoot.querySelectorAll("#userSelect, [data-sample], #replaceSampleSelect, #cancelReplaceBtn, #satelliteSelect, #satelliteBtn, #commitBtn, #trainPromotedBtn, #discardStagedBtn, #discardPromotedBtn, [data-remove-profile], [data-discard-draft], #rebuildProfileBtn")) control.disabled = true;
     }
     this._restoreViewState(viewState);
     this._bindEvents();
@@ -988,6 +997,9 @@ class SpeakerRecognitionPanel extends HTMLElement {
     if ($("commitBtn")) $("commitBtn").onclick = () => this._commitEnrollment();
     if ($("rebuildProfileBtn")) $("rebuildProfileBtn").onclick = () => this._commitEnrollment();
     if ($("refreshTrainingBtn")) $("refreshTrainingBtn").onclick = () => this._refresh(true);
+    for (const button of this.shadowRoot.querySelectorAll("[data-discard-draft]")) {
+      button.onclick = () => this._discardStagedEnrollment(button.dataset.discardDraft);
+    }
     for (const button of this.shadowRoot.querySelectorAll("[data-remove-profile]")) {
       button.onclick = () => this._removeProfile(button.dataset.removeProfile);
     }

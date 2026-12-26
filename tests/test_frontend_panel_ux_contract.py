@@ -29,11 +29,13 @@ def test_enrollment_surface_explains_active_profile_and_progress() -> None:
     """Enrollment distinguishes an active profile from an update in progress."""
     source = _source()
 
-    assert "✓ Voice profile active" in source
-    assert "Updating profile" in source
+    summary = (ROOT / "www" / "speaker-recognition-calibration-panel.js").read_text(encoding="utf-8")
+    assert "✓ Voice profile active" in summary
+    assert "Checking voice profile status" in summary
     assert "Training phrases" in source
-    assert "of ${minimum} needed" in source
-    assert "Record at least ${minimum} of the ${total} phrases below." in source
+    assert "of ${minimum} recordings ready" in source
+    assert "Record at least ${minimum} of the ${total} phrases below" in summary
+    assert "existingStatus.innerHTML" not in source
     assert 'button.classList.toggle("active", index === this._sampleIndex)' in source
     assert "aria-current" in source
     assert 'commit.textContent = replacing ? "Train with replacement"' in source

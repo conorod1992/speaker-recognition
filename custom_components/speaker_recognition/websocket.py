@@ -220,7 +220,17 @@ async def websocket_status(
             "training_receipts": receipts,
             "training_details": getattr(runtime, "training_details", {}),
             "restore_failures": sorted(getattr(runtime, "restore_failures", set())),
+            "training_errors": getattr(runtime, "restore_errors", {}),
+            "shadow_cleanup_deferred": bool(
+                runtime and not getattr(runtime, "shadow_engine_id", None)
+                and any(not item.get("complete") and item.get("shadow_owned")
+                        for item in getattr(getattr(runtime, "profiles", None), "removing", {}).values())
+            ),
             "inactive_profiles": inactive,
+            "inactive_drafts": [
+                {"id": user, "name": names.get(user) or "Deleted account", "count": len(staged[user])}
+                for user in sorted(staged.keys() - active - set(configured)) if staged[user]
+            ],
             "unmanaged_count": len(remote - set(configured)),
             "invalid_profile_count": getattr(runtime, "invalid_profile_count", 0),
             "shadow_cleanup_pending": getattr(runtime, "shadow_cleanup_pending", False),
@@ -285,7 +295,7 @@ async def websocket_profile_health(hass, connection, msg):
             raise ValueError("Invalid profile diagnostics")
         users = {user.id: user.name or user.id for user in await hass.auth.async_get_users()
                  if user.is_active and not user.system_generated}
-        eligible = runtime.configured_users & set(users)
+        eligible = (await runtime._eligible_users()) & runtime.enrolled_users & set(users)
         result = []
         for row in rows:
             if not isinstance(row, dict) or row.get("user_id") not in eligible:
@@ -574,6 +584,9 @@ async def websocket_start_satellite_sample(
             },
             blocking=True,
         )
+    except asyncio.CancelledError:
+        cancel_satellite_session(hass, satellite_id, session_id)
+        raise
     except Exception as err:  # Home Assistant may surface platform-specific service errors.
         cancel_satellite_session(hass, satellite_id, session_id)
         connection.send_error(msg["id"], "satellite_error", str(err))

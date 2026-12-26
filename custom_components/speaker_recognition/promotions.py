@@ -10,7 +10,7 @@ from homeassistant.helpers.storage import Store
 
 from .calibration import _actual_user_for_engine_trial, contradictory_feedback
 from .const import DOMAIN
-from .enrollment import _delete_paths, _managed_media_path, _sample_location, _write_wav
+from .enrollment import _delete_managed, _delete_paths, _managed_media_path, _sample_location, _write_wav
 from .telemetry import get_decision_history
 
 MAX_PROMOTED_PER_USER = 6
@@ -72,11 +72,17 @@ async def async_setup_promotions(hass) -> None:
     data = hass.data.setdefault(DOMAIN, {})
     if "promotion_store" in data:
         return
-    store = Store(hass, 1, f"{DOMAIN}.promoted_samples")
+    store = Store(hass, 1, f"{DOMAIN}.promoted_samples", private=True, atomic_writes=True)
     saved = await store.async_load()
     rows = saved.get("samples", []) if isinstance(saved, dict) else []
     rows = rows if isinstance(rows, list) else []
-    data["promoted_samples"] = [
+    data["promoted_samples"] = await hass.async_add_executor_job(_valid_promotions, hass, rows)
+    data["promotion_store"] = store
+
+
+def _valid_promotions(hass, rows):
+    """Check media paths in a worker. Resolution can access the filesystem."""
+    return [
         row
         for row in rows
         if isinstance(row, dict)
@@ -86,12 +92,15 @@ async def async_setup_promotions(hass) -> None:
         )
         and _managed_media_path(hass, row["media_content_id"]) is not None
     ][:MAX_PENDING_PROMOTIONS]
-    data["promotion_store"] = store
 
 
 async def _save(hass, rows) -> None:
     data = hass.data[DOMAIN]
-    await data["promotion_store"].async_save({"samples": rows})
+    store = data["promotion_store"]
+    payload = {"samples": rows}
+    await store.async_save(payload)
+    if await store.async_load() != payload:
+        raise OSError("Could not save the training queue. Check Home Assistant storage.")
     data["promoted_samples"] = rows
 
 
@@ -124,14 +133,11 @@ async def async_reconcile_promotions(hass, samples) -> None:
         ]
         if retained != rows:
             await _save(hass, retained)
-        paths = [
-            _managed_media_path(hass, row["media_content_id"])
-            for row in rows
+        removed = {
+            row["media_content_id"] for row in rows
             if row["user"] not in users and row["decision_id"] not in committed
-        ]
-        await hass.async_add_executor_job(
-            _delete_paths, [path for path in paths if path is not None]
-        )
+        }
+        await hass.async_add_executor_job(_delete_managed, hass, removed)
 
 
 async def async_promote_decision(hass, entry, decision_id: str) -> dict:
@@ -257,11 +263,8 @@ async def async_discard_promotions(hass, user_id: str) -> None:
         rows = pending_promotions(hass)
         discarded = [row for row in rows if row["user"] == user_id]
         await _save(hass, [row for row in rows if row["user"] != user_id])
-        paths = [
-            _managed_media_path(hass, row["media_content_id"]) for row in discarded
-        ]
         await hass.async_add_executor_job(
-            _delete_paths, [path for path in paths if path is not None]
+            _delete_managed, hass, {row["media_content_id"] for row in discarded}
         )
         from .enrollment_quality import schedule_quality_analysis
 

@@ -39,10 +39,12 @@ class EnrollmentUpdateFailed(RuntimeError):
         self,
         changed_users: set[str],
         previous_samples: list[dict[str, Any]],
+        committed_users: set[str] | None = None,
     ) -> None:
         super().__init__("Speaker enrollment update failed")
         self.changed_users = changed_users
         self.previous_samples = previous_samples
+        self.committed_users = committed_users or set()
 
 
 class ProfileReconciliationFailed(RuntimeError):
@@ -67,6 +69,9 @@ async def async_initialize_recognition(
     await recognition.async_refresh_status()
     configured = recognition.configured_users
     missing = configured - recognition.enrolled_users
+    requested = getattr(getattr(recognition, "profiles", None), "requested_user", None)
+    if requested in configured:
+        missing.add(requested)
     if pending_user is not None and pending_user in configured:
         missing.add(pending_user)
 
@@ -100,13 +105,25 @@ async def async_apply_enrollment_update(
         if previous.get(user_id) != sample
     }
 
-    change = getattr(getattr(recognition, "profiles", None), "change", {})
-    if isinstance(change, dict) and change.get("replace_backend") and change.get("user") in current:
-        changed_users.add(change["user"])
+    requested = getattr(getattr(recognition, "profiles", None), "requested_user", None)
+    if requested in current:
+        changed_users.add(requested)
     recognition.update_voice_samples(voice_samples)
-    if changed_users and not await recognition.async_train(changed_users):
-        recognition.update_voice_samples(previous_samples)
-        raise EnrollmentUpdateFailed(changed_users, previous_samples)
+    committed: set[str] = set()
+    for user in sorted(changed_users):
+        if await recognition.async_train({user}):
+            committed.add(user)
+            continue
+        # The backend has already committed the earlier users. Keep those
+        # rows, restore failed and unattempted edits, and defer all removals.
+        retained = [
+            current[row["user"]] if row.get("user") in committed else row
+            for row in previous_samples
+        ]
+        added = committed - previous.keys()
+        retained.extend(row for row in voice_samples if row.get("user") in added)
+        recognition.update_voice_samples(retained)
+        raise EnrollmentUpdateFailed(changed_users - committed, previous_samples, committed)
 
     # Do not roll back a successfully trained configuration merely because stale
     # profile cleanup failed. The new profile is already authoritative, and

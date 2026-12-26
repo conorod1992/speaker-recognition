@@ -499,3 +499,269 @@ async def test_conversation_checks_current_revision_before_applying_identity(
     assert history.recent()[0]["identity_applied"] is (
         None if turn == "authenticated" else turn == "current"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restart", [False, True])
+async def test_explicit_retrain_same_paths_runs_once(hass, promotion_environment, restart):
+    """External media can change in place without a change to the selected paths."""
+    from custom_components.speaker_recognition.profile_state import mark_change
+
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    options = mark_change(dict(entry.options), alice.id)
+    operation = options["profile_change"]["id"]
+    if restart:
+        assert await hass.config_entries.async_unload(entry.entry_id)
+    hass.config_entries.async_update_entry(entry, options=options)
+    if restart:
+        assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert backend.revisions[alice.id] == operation
+    assert "profile_change" not in entry.options
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    assert [body["transaction"]["operation_id"] for name, body in backend.requests
+            if name == "POST /train"] == [operation]
+    assert (await send("status"))["result"]["training_receipts"][operation] == "trained"
+
+
+@pytest.mark.asyncio
+async def test_reconfirm_supersedes_stale_pending_operation(hass, promotion_environment):
+    """An interrupted update cannot keep replaying its old precondition after approval."""
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    state = entry.runtime_data.profiles
+    old = state.begin(entry.options["voice_samples"][0], backend.revisions[alice.id])
+    await state.save()
+    backend.revisions[alice.id] = "e" * 32
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    status = (await send("status"))["result"]
+    assert set(status["backend_profiles"]) == {bob.id}
+    reply = await send("commit_enrollment", user_id=alice.id,
+                       replace_backend=status["profile_conflicts"][alice.id])
+    assert reply["success"], reply
+    calls = [body["transaction"] for name, body in backend.requests if name == "POST /train"]
+    assert len(calls) == 1
+    assert calls[0]["expected_revision"] == "e" * 32
+    assert calls[0]["operation_id"] != old["id"]
+    assert not entry.runtime_data.profiles.pending
+    assert not entry.runtime_data.conflicts
+
+
+@pytest.mark.asyncio
+async def test_silent_store_failure_does_not_send_training(hass, promotion_environment):
+    """HA Store may swallow a write error. Preserve the draft and active voice."""
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    ident = decision(actual=alice.id)
+    assert (await send("promote_decision", decision_id=ident))["success"]
+    original = entry.options["voice_samples"][0]
+    store = entry.runtime_data.profiles.store
+    with patch.object(type(store), "async_save", return_value=None):
+        response = await send("commit_enrollment", user_id=alice.id)
+    assert response["error"]["code"] == "training_failed"
+    assert "storage" in response["error"]["message"]
+    assert not any(name == "POST /train" for name, _ in backend.requests)
+    await hass.async_block_till_done()
+    assert entry.options["voice_samples"][0] == original
+    assert pending_promotions(hass, alice.id)
+    assert (await send("commit_enrollment", user_id=alice.id))["success"]
+
+
+@pytest.mark.asyncio
+async def test_unwritten_retake_keeps_previous_draft_and_media(hass, promotion_environment):
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    before = await async_stage_pcm_sample(hass, alice.id, 0, bytes(32000), 16000)
+    state = hass.data[DOMAIN]
+    store = state["enrollment_draft_store"]
+    with patch.object(type(store), "async_save", return_value=None):
+        with pytest.raises(OSError, match="recording draft"):
+            await async_stage_pcm_sample(hass, alice.id, 0, bytes(16000), 16000)
+    state.pop("enrollment_draft_store")
+    await async_setup_enrollment_drafts(hass)
+    item = staged_samples(hass, alice.id)[0]
+    assert item["media_content_id"] == before["media_content_id"]
+    assert await hass.async_add_executor_job(_managed_media_path(hass, item["media_content_id"]).is_file)
+
+
+@pytest.mark.asyncio
+async def test_unwritten_promotion_is_recoverable(hass, promotion_environment):
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    ident = decision(actual=alice.id)
+    store = hass.data[DOMAIN]["promotion_store"]
+    with patch.object(type(store), "async_save", return_value=None):
+        result = await send("promote_decision", decision_id=ident)
+    assert result["error"]["code"] == "promotion_failed"
+    assert not pending_promotions(hass)
+    assert (await send("promote_decision", decision_id=ident))["success"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["reject", "conflict", "lost_profile"])
+async def test_restart_keeps_replacement_draft_until_confirmed(hass, promotion_environment, outcome):
+    """Keep the original WAV even after the 24-hour orphan cleanup grace period."""
+    import os
+    from custom_components.speaker_recognition.profile_state import mark_change
+
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    original, other = entry.options["voice_samples"]
+    media_id = original["samples"][2]["media_content_id"]
+    path = _managed_media_path(hass, media_id)
+    await hass.async_add_executor_job(os.utime, path, (1, 1))
+    replacement = await async_stage_pcm_sample(
+        hass, alice.id, 0, bytes(32000), 16000,
+        replacement={"media_content_id": media_id, "index": 2},
+    )
+    desired = {**original, "samples": list(original["samples"])}
+    desired["samples"][2] = {"media_content_id": replacement["media_content_id"]}
+    options = mark_change({"voice_samples": [desired, other]}, alice.id, required_sample=3)
+    state = entry.runtime_data.profiles
+    state.change = options["profile_change"]
+    state.begin(desired, backend.revisions[alice.id])
+    await state.save()
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    hass.config_entries.async_update_entry(entry, options=options)
+    if outcome == "conflict":
+        backend.revisions[alice.id] = "d" * 32
+    else:
+        backend.fail_training = True
+        if outcome == "lost_profile":
+            backend.revisions.pop(alice.id)
+            backend.enrolled_users.remove(alice.id)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    status = (await send("status"))["result"]
+    assert status["replacement_drafts"][alice.id] == 2
+    assert await hass.async_add_executor_job(path.is_file)
+    assert bob.id in status["backend_profiles"]
+    if outcome == "conflict":
+        assert alice.id in status["profile_conflicts"]
+        assert not any(name == "POST /train" for name, _ in backend.requests)
+    else:
+        assert "rejected" in status["training_errors"][alice.id]
+        assert status["training_status"]["state"] == "failed"
+    if outcome == "reject":
+        assert alice.id in status["backend_profiles"]
+        assert entry.options["voice_samples"][0] == original
+    else:
+        assert alice.id not in status["backend_profiles"]
+    # The pending draft must still target the original recording on retry.
+    backend.fail_training = False
+    confirmation = status["profile_conflicts"].get(alice.id)
+    kwargs = {"replace_backend": confirmation} if confirmation else {}
+    result = await send("commit_enrollment", user_id=alice.id, **kwargs)
+    assert result["success"], result
+    assert entry.options["voice_samples"][0] == desired
+    assert not staged_samples(hass, alice.id)
+    assert not await hass.async_add_executor_job(path.exists)
+    assert backend.requests[-1][0] == "GET /health"
+
+
+@pytest.mark.asyncio
+async def test_deleted_account_with_only_a_draft_can_be_cleaned_up(hass, promotion_environment):
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    former = await hass.auth.async_create_user("Former")
+    staged = await async_stage_pcm_sample(hass, former.id, 0, bytes(32000), 16000)
+    path = _managed_media_path(hass, staged["media_content_id"])
+    await hass.auth.async_remove_user(former)
+    status = (await send("status"))["result"]
+    assert status["inactive_drafts"] == [{"id": former.id, "name": "Deleted account", "count": 1}]
+    assert former.id not in status["removal_previews"]
+    assert (await send("discard_staged_samples", user_id=former.id))["result"]["discarded"] == 1
+    assert not await hass.async_add_executor_job(path.exists)
+    assert not (await send("status"))["result"]["inactive_drafts"]
+    assert not any(name.startswith("POST") for name, _ in backend.requests)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event", ["missing", "changed", "busy"])
+async def test_live_roster_conflict_is_coalesced_without_blocking_assist(hass, promotion_environment, event):
+    import asyncio
+    from aiohttp import ClientResponseError
+
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    runtime = entry.runtime_data
+    backend.requests.clear()
+    if event == "missing":
+        backend.enrolled_users.remove(alice.id)
+        backend.revisions.pop(alice.id)
+    elif event == "changed":
+        backend.revisions[alice.id] = "c" * 32
+
+    started = asyncio.Event()
+    calls = 0
+
+    async def stale(path, payload):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            started.set()
+        await asyncio.wait_for(started.wait(), timeout=1)
+        raise ClientResponseError(None, (), status=503 if event == "busy" else 409)
+
+    lock = hass.data[DOMAIN].setdefault("main_update_lock", asyncio.Lock())
+    async with lock, asyncio.timeout(3):
+        with patch.object(runtime, "_async_post", side_effect=stale):
+            assert await asyncio.gather(runtime.async_recognize(bytes(64)),
+                                        runtime.async_recognize(bytes(64))) == [None, None]
+        assert not backend.requests
+        if event != "busy":
+            assert not await runtime._eligible_users()
+    await hass.async_block_till_done()
+    if event == "busy":
+        assert not backend.requests
+        assert entry.runtime_data is runtime
+        assert alice.id in await runtime._eligible_users()
+        return
+    assert entry.runtime_data is not runtime
+    assert sum(name == "GET /health" for name, _ in backend.requests) == 1
+    calls = [body for name, body in backend.requests if name == "POST /train"]
+    status = (await send("status"))["result"]
+    assert bob.id in status["backend_profiles"]
+    if event == "missing":
+        assert len(calls) == 1
+        assert calls[0]["transaction"]["expected_revision"] is None
+        assert alice.id in status["backend_profiles"]
+    else:
+        assert not calls
+        assert alice.id in status["profile_conflicts"]
+        assert alice.id not in status["backend_profiles"]
+
+
+@pytest.mark.asyncio
+async def test_changed_remote_profile_gets_no_draft_preview_or_health_report(hass, promotion_environment):
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    backend.revisions[alice.id] = "d" * 32
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    runtime = entry.runtime_data
+    with patch.object(runtime, "_async_post") as post:
+        await async_stage_pcm_sample(hass, alice.id, 0, bytes(16000), 16000)
+        await hass.async_block_till_done()
+        post.assert_not_awaited()
+    rows = [{"user_id": alice.id}, {"user_id": bob.id, "nearest_user_id": alice.id}]
+    with patch.object(runtime, "_async_get", return_value={"profiles": rows}):
+        result = await send("profile_health")
+        assert result["success"], result
+        profiles = result["result"]["profiles"]
+        assert [row["user_id"] for row in profiles] == [bob.id]
+        assert profiles[0]["nearest_user_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_training_json_encoding_runs_outside_the_ha_loop(hass, promotion_environment, monkeypatch):
+    import threading
+    from custom_components.speaker_recognition import recognition
+    from custom_components.speaker_recognition.profile_state import mark_change
+
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    thread = threading.get_ident()
+    calls = []
+    encode = recognition._training_json
+
+    def checked(payload):
+        calls.append(threading.get_ident())
+        return encode(payload)
+
+    monkeypatch.setattr(recognition, "_training_json", checked)
+    options = mark_change(dict(entry.options), alice.id)
+    hass.config_entries.async_update_entry(entry, options=options)
+    await hass.async_block_till_done()
+    assert len(calls) == 1 and calls[0] != thread
+    assert backend.revisions[alice.id] == options["profile_change"]["id"]

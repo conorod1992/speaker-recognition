@@ -577,3 +577,37 @@ test("the visible profile summary respects backend conflicts, busy state and ava
   p._status.backend_loaded = false;
   assert.match(summary().textContent, /profile paused/);
 });
+
+test("one resident's restore problem stays visible after another profile succeeds", t => {
+  const { p } = setup(t);
+  p._status.training_status = { user_id: "bob", state: "ready", message: "Finished" };
+  p._status.training_errors = { alice: "Choose fewer recordings." };
+  p._status.shadow_cleanup_deferred = true;
+  p._render();
+  assert.match(p.shadowRoot.getElementById("trainingStatus").textContent, /Choose fewer/);
+  assert.match(p.shadowRoot.textContent, /Re-enable the experimental engine/);
+  p._userId = "bob";
+  p._render();
+  assert.equal(p.shadowRoot.getElementById("trainingStatus"), null);
+});
+
+test("a former user's unfinished recordings can be removed without clearing the selected draft", async t => {
+  const { p, w } = setup(t);
+  p._status.inactive_drafts = [{ id: "inactive", name: "<i>Former</i>", count: 2 }];
+  p._replacementIndex = 1;
+  p._render();
+  const button = p.shadowRoot.querySelector('[data-discard-draft="inactive"]');
+  assert.ok(button);
+  assert.equal(button.parentElement.querySelector("i"), null);
+  const sent = [];
+  p._refresh = async () => {};
+  p._call = async msg => { sent.push(msg); return { discarded: 2 }; };
+  w.confirm = () => false;
+  button.click();
+  assert.equal(sent.length, 0);
+  w.confirm = question => question.includes("2 unfinished");
+  await p._discardStagedEnrollment("inactive");
+  assert.equal(sent[0].user_id, "inactive");
+  assert.equal(sent[0].type, "speaker_recognition/discard_staged_samples");
+  assert.equal(p._replacementIndex, 1);
+});

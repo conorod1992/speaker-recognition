@@ -5,17 +5,20 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import json
 import logging
 from math import isclose, isfinite
 from dataclasses import dataclass
 from time import perf_counter
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 from aiohttp import ClientError, ClientResponseError, ClientTimeout
 from homeassistant.components import media_source
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .profile_state import ProfileState, TrainingPending, fingerprint, index_profiles, shadow_revision
+from .profile_state import (
+    ProfileState, ProfileWriteError, TrainingPending, fingerprint, index_profiles, shadow_revision,
+)
 from .audio import decode_persisted_training_wav, read_bounded_wav
 
 if TYPE_CHECKING:
@@ -27,11 +30,23 @@ DEFAULT_ADDON_URL = "http://localhost:8099"
 RECOGNITION_TIMEOUT_SECONDS = 4.0
 SHADOW_RECOGNITION_TIMEOUT_SECONDS = 12.0
 MIN_PROFILE_SAMPLES = 3
+MAX_TRAINING_SAMPLES = 48
+MAX_TRAINING_AUDIO_BYTES = 64 * 1024 * 1024
 DEFAULT_ENGINE_ID = "resemblyzer"
 
 
 def _number(value: object, minimum: float, maximum: float) -> bool:
-    return type(value) in (float, int) and minimum <= value <= maximum and isfinite(value)
+    if type(value) not in (float, int):
+        return False
+    try:
+        return minimum <= value <= maximum and isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _training_json(payload: dict) -> bytes:
+    """Serialize multi-recording requests in a worker, before aiohttp."""
+    return json.dumps(payload, allow_nan=False, separators=(",", ":")).encode("utf-8")
 
 
 def _valid_scores(candidate, similarity, margin, scores, seconds) -> bool:
@@ -63,6 +78,10 @@ def duplicate_positions(samples: list[dict]) -> list[int]:
             duplicates.append(index)
         seen.add(key)
     return duplicates
+
+
+class ProfileTooLarge(ValueError):
+    """An individual profile cannot be split without losing recordings."""
 
 
 class InsufficientSpeechError(RuntimeError):
@@ -146,6 +165,7 @@ class SpeakerRecognition:
         self._revisions: dict[str, str] = {}
         self._shadow_revisions: dict[str, str] = {}
         self.versioned = False
+        self.on_revision_conflict: Callable[[], None] | None = None
         self.engine_id = DEFAULT_ENGINE_ID
         self.backend_policy = {"min_similarity": 0.55, "min_margin": 0.05}
         self.training_error: str | None = None
@@ -153,6 +173,7 @@ class SpeakerRecognition:
         self.conflicts: set[str] = set()
         self.training_details: dict[str, dict] = {}
         self.restore_failures: set[str] = set()
+        self.restore_errors: dict[str, str] = {}
         self.shadow_cleanup_pending = False
         self.shadow_conflicts: set[str] = set()
 
@@ -214,10 +235,16 @@ class SpeakerRecognition:
     ) -> dict[str, Any]:
         """Call the local Speaker Recognition app without external dependencies."""
         session = async_get_clientsession(self.hass)
+        headers = self._request_headers()
+        if path in {"/train", "/shadow/train", "/enrollment/quality"}:
+            body = {"data": await self.hass.async_add_executor_job(_training_json, payload)}
+            headers["Content-Type"] = "application/json"
+        else:
+            body = {"json": payload}
         async with session.post(
             f"{self._base_url}{path}",
-            json=payload,
-            headers=self._request_headers(),
+            **body,
+            headers=headers,
             allow_redirects=False,
             timeout=ClientTimeout(total=timeout_seconds),
         ) as response:
@@ -313,8 +340,8 @@ class SpeakerRecognition:
             media_items = (
                 selected_media if isinstance(selected_media, list) else [selected_media]
             )
-            if len(media_items) > 48:
-                raise ValueError("Too many recordings in a profile")
+            if len(voice_sample_models) + len(media_items) > MAX_TRAINING_SAMPLES:
+                raise ProfileTooLarge("A profile can contain up to 48 recordings. Choose fewer recordings.")
             for media_item in media_items:
                 if not isinstance(media_item, dict):
                     raise ValueError("Invalid media reference")
@@ -325,9 +352,10 @@ class SpeakerRecognition:
                 pcm_data, sample_rate = await self.hass.async_add_executor_job(
                     decode_persisted_training_wav, audio_data
                 )
-                total_bytes += len(pcm_data) + 2
-                if total_bytes > 64 * 1024 * 1024:
-                    raise ValueError("Combined recording size exceeds the training budget")
+                # Same upper bound as the server's base64 length check.
+                total_bytes += ((len(pcm_data) + 2) // 3) * 3
+                if total_bytes > MAX_TRAINING_AUDIO_BYTES:
+                    raise ProfileTooLarge("This profile exceeds 64 MiB. Choose shorter or fewer recordings.")
                 encoded = await self.hass.async_add_executor_job(base64.b64encode, pcm_data)
                 voice_sample_models.append(
                     {
@@ -356,12 +384,23 @@ class SpeakerRecognition:
         trained_user_set = set(trained_users)
         if not expected_users.issubset(trained_user_set):
             raise ValueError("Speaker Recognition app did not train all requested users")
+        for field in ("rejected_samples", "outlier_samples", "failed_samples"):
+            if not isinstance(response.get(field, {}), dict):
+                raise ValueError("Invalid training diagnostics")
         for user_id in expected_users:
             accepted = accepted_samples.get(user_id)
-            if not isinstance(accepted, int) or accepted < MIN_PROFILE_SAMPLES:
-                raise ValueError(
-                    "Speaker Recognition app accepted too few samples"
-                )
+            rejected = response.get("rejected_samples", {}).get(user_id, 0)
+            if type(accepted) is not int or accepted < MIN_PROFILE_SAMPLES:
+                raise ValueError("Speaker Recognition app accepted too few samples")
+            if (type(rejected) is not int or rejected < 0
+                    or accepted + rejected > MAX_TRAINING_SAMPLES):
+                raise ValueError("Invalid sample counts")
+            for field in ("outlier_samples", "failed_samples"):
+                positions = response.get(field, {}).get(user_id, [])
+                if not isinstance(positions, list) or not all(
+                    type(pos) is int and 1 <= pos <= accepted + rejected for pos in positions
+                ):
+                    raise ValueError("Invalid training sample position")
         return trained_users
 
     def _schedule_shadow_training(self, user_ids: set[str]) -> None:
@@ -434,7 +473,9 @@ class SpeakerRecognition:
                 self._uncertain.discard(user)
             if prior and prior.get("details"):
                 self.training_details[user] = prior["details"]
-            if self._confirmed_replacement(user) and not pending:
+            if self._confirmed_replacement(user) and state.requested_user == user:
+                # A new administrator confirmation supersedes an interrupted
+                # attempt against an older remote revision, even for the same WAVs.
                 # The config edit may have survived a restart before the POST.
                 self._enrolled_users.discard(user)
                 continue
@@ -462,8 +503,15 @@ class SpeakerRecognition:
                 pending and pending.get("expected_revision") != revision
             ):
                 self.conflicts.add(user)
+                # A different committed revision makes this operation's
+                # precondition obsolete. Restore the last confirmed references
+                # so the saved replacement can still identify its original.
+                state.pending.pop(user, None)
+                if prior:
+                    self._restore_confirmed_row(user, prior)
                 continue
-            if pending or user in self._uncertain or (prior and prior["row"] != row):
+            if (pending or state.requested_user == user or user in self._uncertain
+                    or (prior and prior["row"] != row)):
                 self._enrolled_users.discard(user)
         state.initialized = True
         await state.save()
@@ -478,7 +526,10 @@ class SpeakerRecognition:
             response = await self._async_get("/health")
             if response.get("profiles_busy"):
                 raise ValueError("Profile update is in progress")
-            self.versioned = response.get("profile_protocol") == 1
+            protocol = response.get("profile_protocol")
+            if "profile_protocol" in response and (type(protocol) is not int or protocol != 1):
+                raise ValueError("Unsupported profile transaction protocol")
+            self.versioned = protocol == 1
             self.engine_id = response.get("engine_id", DEFAULT_ENGINE_ID)
             defaults = response.get("acceptance_thresholds", self.backend_policy)
             if (not isinstance(self.engine_id, str) or not self.engine_id
@@ -538,6 +589,7 @@ class SpeakerRecognition:
                 remote = self._shadow_revisions.get(user)
                 target = shadow_revision(self._revisions[user])
                 item = self.profiles.confirmed[user]
+                item["shadow_enabled"] = True
                 if user in self._shadow_enrolled_users and (
                     not remote or (remote != target and remote not in item.get("shadow_owned", []))
                 ):
@@ -577,7 +629,7 @@ class SpeakerRecognition:
             self.training_error = "This backend already has a different profile. Confirm it before replacing it."
             return False
         current = state.confirmed.get(user, {})
-        if (current.get("id") and (not state.change or current["id"] == state.change.get("id"))
+        if (current.get("id") and state.requested_user != user
                 and current["row"] == row and user not in self._uncertain
                 and user in self._enrolled_users):
             return True
@@ -638,6 +690,10 @@ class SpeakerRecognition:
                     self.conflicts.add(user)
                 if not sent or status in (400, 422):
                     self.training_error = "Check that every WAV is readable and at least three recordings contain clear, consistent speech."
+                if isinstance(error, ProfileTooLarge):
+                    self.training_error = str(error)
+                elif isinstance(error, ProfileWriteError):
+                    self.training_error = "Could not save the profile update. Check Home Assistant storage and retry."
                 if operation.get("required_sample") and status == 400:
                     self.training_error = "The replacement was rejected. Record it again. The original is unchanged."
                 state.pending.pop(user, None)
@@ -649,32 +705,44 @@ class SpeakerRecognition:
         if revision:
             self._revisions[user] = revision
         state.finish(user, revision, self.training_details.get(user))
+        if self._shadow_engine_id:
+            state.confirmed[user]["shadow_enabled"] = True
         self.conflicts.discard(user)
         try:
             await state.save()
         except OSError as error:
             raise TrainingPending("The profile receipt needs to be recovered") from error
         self._uncertain.discard(user)
+        self.restore_failures.discard(user)
+        self.restore_errors.pop(user, None)
         self._enrolled_users.add(user)
         self._trained = True
         self._schedule_shadow_training({user})
         return True
 
+    def _restore_confirmed_row(self, user: str, prior: dict) -> None:
+        self.update_voice_samples([
+            prior["row"] if row["user"] == user else row for row in self.voice_samples
+        ])
+        if prior.get("details"):
+            self.training_details[user] = prior["details"]
+
     def recover_rejected_profile(self, user: str) -> bool:
         """A definite rejection must leave the panel usable for a retake."""
         if not self.training_error or user in self._uncertain:
             return False
-        self.restore_failures.add(user)
+        self.restore_errors[user] = self.training_error
         prior = self.profiles.confirmed.get(user)
+        if prior:
+            self._restore_confirmed_row(user, prior)
         if (prior and user not in self.conflicts
                 and self._revisions.get(user) == prior["revision"]
                 and (self.versioned or user in self._enrolled_users)):
-            self.update_voice_samples([
-                prior["row"] if row["user"] == user else row for row in self.voice_samples
-            ])
             self._enrolled_users.add(user)
             self._trained = True
+            self.restore_errors[user] += " The previous voice profile is still active."
         else:
+            self.restore_failures.add(user)
             self._uncertain.add(user)
         return True
 
@@ -749,6 +817,8 @@ class SpeakerRecognition:
             state.unpaired.discard(removed_user)
             state.pending.pop(removed_user, None)
         for user in set(state.confirmed) - desired:
+            if self._shadow_engine_id:
+                state.confirmed[user]["shadow_enabled"] = True
             state.removal(user, self._shadow_revisions.get(user))
         await state.save()
         # Explicit tombstones survive lost sync responses and process restarts.
@@ -904,6 +974,12 @@ class SpeakerRecognition:
                 raise ValueError("Invalid recognition response from Speaker Recognition app")
 
             acknowledged = response.get("acceptance_thresholds")
+            if self.versioned and (
+                response.get("engine_id") != self.engine_id
+                or acknowledged != (policy or self.backend_policy)
+                or not {"candidate_user_id", "accepted", "similarity", "margin"} <= response.keys()
+            ):
+                raise ValueError("Unexpected recognition engine or policy")
             if acknowledged is not None:
                 if (not isinstance(acknowledged, dict)
                         or not _number(acknowledged.get("min_similarity"), 0, 1)
@@ -956,6 +1032,13 @@ class SpeakerRecognition:
             )
             return None
         except (ClientError, OSError, ValueError, TypeError) as error:
+            if (self.versioned and getattr(error, "status", None) == 409
+                    and self.on_revision_conflict is not None):
+                # Stop using this snapshot immediately. Coalesce concurrent
+                # stale turns and leave reconciliation off the Assist path.
+                refresh, self.on_revision_conflict = self.on_revision_conflict, None
+                self._uncertain.update(self.configured_users)
+                refresh()
             _LOGGER.warning("Recognition unavailable (%s)", type(error).__name__)
             return None
         return result

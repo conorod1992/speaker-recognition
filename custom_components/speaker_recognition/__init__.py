@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import Platform
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryNotReady
@@ -261,29 +261,48 @@ async def async_setup_main_entry(
         ) from error
 
     voice_samples = recognition.voice_samples
-    if recognition.restore_failures:
+    if recognition.restore_errors:
+        failed_user = recognition.profiles.change.get("user")
+        if failed_user not in recognition.restore_errors:
+            failed_user = next(iter(recognition.restore_errors))
+        intent = recognition.profiles.change
         domain["training_status"] = _training_status(
-            recognition.profiles.change, "failed",
-            recognition.training_error or "Check the incomplete profile recordings.",
+            intent if intent.get("user") == failed_user else {"user": failed_user},
+            "failed", recognition.restore_errors[failed_user],
         )
     updated_options = dict(entry.options)
-    if pending_succeeded:
+    # A rejected or superseded edit is no longer an in-flight operation.
+    # Its independent draft remains available for an explicit new attempt.
+    if (pending_succeeded or pending_user not in recognition.configured_users
+            or (pending_user in recognition.profiles.confirmed and (
+                pending_user in recognition.conflicts or pending_user in recognition.restore_errors
+            ))):
         updated_options.pop(CONF_PENDING_ENROLLMENT, None)
         updated_options.pop("profile_change", None)
     if voice_samples != entry.options.get(CONF_VOICE_SAMPLES, []):
         updated_options[CONF_VOICE_SAMPLES] = voice_samples
     if updated_options != entry.options:
         hass.config_entries.async_update_entry(entry, options=updated_options)
-    if domain.get("training_status", {}).get("state") == "retrying":
-        domain["training_status"] = _training_status(
-            recognition.profiles.change, "ready", "Profile reconciliation finished."
-        )
-
+    progress = domain.get("training_status", {})
+    if progress.get("state") == "retrying":
+        user = progress.get("user_id")
+        if user in recognition.conflicts:
+            domain["training_status"] = _training_status(
+                {"user": user, "id": progress.get("operation_id")}, "failed",
+                "The backend profile changed. Review it before retrying.",
+            )
+        else:
+            domain["training_status"] = _training_status(
+                recognition.profiles.change, "ready", "Profile reconciliation finished."
+            )
+    # A configured reference may represent an unconfirmed update. Protect
+    # both the current draft and the last confirmed WAVs through recovery.
+    committed = _confirmed_rows(recognition, voice_samples)
+    retained = [*voice_samples, *committed]
     try:
-        await async_reconcile_promotions(hass, voice_samples)
-        if pending_user is None or pending_succeeded:
-            await async_consume_committed_drafts(hass, voice_samples)
-        await _async_cleanup_replaced_media(hass, recognition, voice_samples)
+        await async_reconcile_promotions(hass, committed)
+        await async_consume_committed_drafts(hass, committed)
+        await _async_cleanup_replaced_media(hass, recognition, retained)
         for user in recognition.profiles.removing.keys() - recognition.configured_users:
             item = recognition.profiles.removing[user]
             if not item.get("cleaned"):
@@ -293,10 +312,30 @@ async def async_setup_main_entry(
     except OSError:
         _LOGGER.warning("Unable to reconcile promoted sample metadata; will retry on reload")
     try:
-        await async_cleanup_orphaned_samples(hass, voice_samples)
+        await async_cleanup_orphaned_samples(hass, retained)
     except OSError:
         _LOGGER.warning("Abandoned enrollment recordings could not be cleaned")
     entry.runtime_data = recognition
+
+    async def reconcile_changed_roster() -> None:
+        lock = domain.setdefault("main_update_lock", asyncio.Lock())
+        async with lock:
+            if (getattr(entry, "runtime_data", None) is not recognition
+                    or entry.state is not ConfigEntryState.LOADED):
+                return
+            domain["training_status"] = _training_status(
+                {}, "retrying", "The backend profile list changed. Checking saved recordings."
+            )
+            # ConfigEntryNotReady on a busy/offline backend uses HA's retry backoff.
+            await hass.config_entries.async_reload(entry.entry_id)
+
+    @callback
+    def schedule_reconciliation() -> None:
+        hass.async_create_task(
+            reconcile_changed_roster(), "Reconcile changed speaker profiles"
+        )
+
+    recognition.on_revision_conflict = schedule_reconciliation
     if recognition.shadow_cleanup_pending:
         _schedule_shadow_cleanup(hass, entry, recognition)
     entry.async_on_unload(entry.add_update_listener(async_update_main_listener))
@@ -426,20 +465,22 @@ async def _async_update_main_entry(
             updated_options.pop("profile_change", None)
         hass.config_entries.async_update_entry(entry, options=updated_options)
         _resolve_enrollment_commits(hass, error.changed_users, False)
+        _resolve_enrollment_commits(hass, error.committed_users, True)
         return
 
     if changed_users:
         try:
             # The journal also covers a crash before this listener can run.
+            committed = _confirmed_rows(recognition, voice_samples)
             if isinstance(recognition, SpeakerRecognition):
-                await _async_cleanup_replaced_media(hass, recognition, voice_samples)
+                await _async_cleanup_replaced_media(hass, recognition, [*voice_samples, *committed])
                 await recognition.profiles.save()
             else:
                 await async_cleanup_managed_samples(
                     hass, previous_samples, changed_users, retained_samples=voice_samples
                 )
-            await async_reconcile_promotions(hass, voice_samples)
-            await async_consume_committed_drafts(hass, voice_samples)
+            await async_reconcile_promotions(hass, committed)
+            await async_consume_committed_drafts(hass, committed)
         except OSError:
             _LOGGER.warning("Enrollment draft metadata cleanup deferred until reload")
 
@@ -454,6 +495,18 @@ async def _async_update_main_entry(
         # Training has committed, even if availability delays the new runtime.
         # Keep sidebar transactions excluded until the reload has finished.
         _resolve_enrollment_commits(hass, changed_users, True if reloaded else None)
+
+
+def _confirmed_rows(recognition, configured):
+    """Only a confirmed training receipt can consume a draft or pending clip."""
+    if not isinstance(recognition, SpeakerRecognition):
+        return configured
+    return [
+        recognition.profiles.confirmed.get(row["user"], {}).get(
+            "row", {"user": row["user"], "samples": []}
+        )
+        for row in configured
+    ]
 
 
 async def _async_cleanup_replaced_media(hass, recognition, retained):

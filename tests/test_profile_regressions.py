@@ -300,7 +300,7 @@ async def test_malformed_decisions_never_enrich_context(ha, backend, invalid):
                 **invalid}
 
     runtime._async_post = inconsistent
-    assert await runtime.async_recognize(b"\\x01\\x00") is None
+    assert await runtime.async_recognize(b"\x01\x00") is None
 
 
 def test_profile_health_preserves_sample_numbers_after_reload(backend):
@@ -456,3 +456,105 @@ async def test_incomplete_config_is_not_consent_to_remove_a_confirmed_profile(ha
     restored = bridge(ha, backend, []).profiles
     assert await restored.open(state.store, [], None) == media("A")
     assert not restored.removing
+
+
+@pytest.mark.parametrize("user", [" ", " A", "A ", "\t"])
+def test_training_rejects_ids_that_cannot_be_reconciled(user):
+    with pytest.raises(ValidationError):
+        training([user])
+
+
+def test_misspelled_scope_cannot_downgrade_to_unconditional_write_or_lookup():
+    with pytest.raises(ValidationError):
+        TrainingRequest(voice_samples=training("A").voice_samples, transacton={})
+    with pytest.raises(ValidationError):
+        RecognitionRequest(audio={"audio_data": "AAA="}, profile_revision={"A": "1"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", [True, "1", 2, None])
+async def test_unrecognized_profile_protocol_never_falls_back_to_unscoped_sync(ha, backend, protocol):
+    runtime = bridge(ha, backend, media("A"))
+    module = importlib.import_module(runtime.__class__.__module__)
+
+    async def get(_):
+        return {"trained": False, "enrolled_users": [], "profile_protocol": protocol}
+
+    runtime._async_get = get
+    with pytest.raises(module.RecognitionBackendUnavailable):
+        await ha[1].async_initialize_recognition(runtime)
+    assert not backend.enrolled_users
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [48, 49])
+async def test_profile_count_limit_is_checked_per_user_before_reading_media(ha, backend, count):
+    runtime = bridge(ha, backend, media("A", count))
+    reads = []
+
+    async def read(key):
+        reads.append(key)
+        return await wav(key)
+
+    runtime._async_read_media = read
+    assert await runtime.async_train({"A"}) == (count == 48)
+    assert len(reads) == (48 if count == 48 else 0)
+    if count > 48:
+        assert "48 recordings" in runtime.training_error
+        assert not runtime.profiles.pending
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delta", [0, -1])
+async def test_combined_training_budget_matches_exact_padded_base64_size(ha, backend, monkeypatch, delta):
+    runtime = bridge(ha, backend, media("A", 3))
+    module = importlib.import_module(runtime.__class__.__module__)
+    # Three 32,000 byte clips, including one padding byte each. A request
+    # right at this boundary must pass. One byte less must fail before POST.
+    monkeypatch.setattr(module, "MAX_TRAINING_AUDIO_BYTES", 3 * 32001 + delta)
+    assert await runtime.async_train({"A"}) == (delta == 0)
+    if delta < 0:
+        assert "64 MiB" in runtime.training_error
+        assert not backend.enrolled_users
+
+
+def test_empty_backend_signals_stale_versioned_roster_without_running_inference(backend):
+    audio = {"audio_data": "AQA="}
+    with pytest.raises(RevisionConflict):
+        backend.recognize(RecognitionRequest(audio=audio, profile_revisions={"A": "a" * 32}))
+    with pytest.raises(RuntimeError, match="Model not trained"):
+        backend.recognize(RecognitionRequest(audio=audio))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("override", [
+    {"engine_id": "unpaired"}, {"acceptance_thresholds": None},
+    {"acceptance_thresholds": {"min_similarity": 0.1, "min_margin": 0.0}},
+    {"processing_seconds": 10 ** 400},
+])
+async def test_versioned_recognition_binds_the_configured_engine_and_policy(ha, backend, override):
+    backend.train(training("A"))
+    runtime = bridge(ha, backend, media("A"))
+    await runtime.async_refresh_status()
+    runtime.versioned = True
+    runtime._revisions = backend.profile_revisions
+    post = runtime._async_post
+    baseline = await runtime.async_recognize(b"\x01\x00")
+    assert baseline and baseline.accepted and baseline.user_id == "A"
+
+    async def altered(*args, **kwargs):
+        return {**await post(*args, **kwargs), **override}
+
+    runtime._async_post = altered
+    assert await runtime.async_recognize(b"\x01\x00") is None
+
+
+@pytest.mark.parametrize("failure", [
+    {"failed_samples": None}, {"outlier_samples": {"A": "2"}},
+    {"rejected_samples": {"A": -1}}, {"rejected_samples": {"A": True}},
+    {"failed_samples": {"A": [0]}}, {"accepted_samples": {"A": 51}},
+])
+def test_training_diagnostics_reject_malformed_positions_or_counts(ha, failure):
+    response = {"trained_users": ["A"], "accepted_samples": {"A": 3}, **failure}
+    with pytest.raises(ValueError):
+        ha[0]._validate_training_response(response, {"A"})

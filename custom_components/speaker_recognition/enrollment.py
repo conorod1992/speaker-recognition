@@ -5,6 +5,7 @@ from __future__ import annotations
 from array import array
 import asyncio
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import secrets
 import sys
@@ -95,7 +96,7 @@ async def _load_drafts(hass: HomeAssistant) -> None:
     data = _domain_data(hass)
     if "enrollment_draft_store" in data:
         return
-    store = Store(hass, 1, f"{DOMAIN}.enrollment_drafts")
+    store = Store(hass, 1, f"{DOMAIN}.enrollment_drafts", private=True, atomic_writes=True)
     saved = await store.async_load()
     rows = saved.get("drafts", {}) if isinstance(saved, dict) else {}
     drafts = {}
@@ -134,7 +135,14 @@ async def async_setup_enrollment_drafts(hass: HomeAssistant) -> None:
 
 async def _save_drafts(hass: HomeAssistant, drafts: dict) -> None:
     data = _domain_data(hass)
-    await data["enrollment_draft_store"].async_save({"drafts": drafts})
+    store = data["enrollment_draft_store"]
+    payload = {"drafts": {
+        user: {str(index): sample for index, sample in rows.items()}
+        for user, rows in drafts.items()
+    }}
+    await store.async_save(payload)
+    if await store.async_load() != payload:
+        raise OSError("Could not save the recording draft. Check Home Assistant storage.")
     data["enrollment_staged"] = drafts
 
 
@@ -184,11 +192,15 @@ def _write_wav(path: Path, pcm_data: bytes, sample_rate: int) -> None:
     if path.parent.is_symlink() or path.parent.parent.is_symlink() or path.is_symlink():
         raise ValueError("Enrollment media must be stored in a local directory")
     path.parent.mkdir(parents=True, exist_ok=True)
-    with wave.open(str(path), "wb") as wav_file:
-        wav_file.setnchannels(1)
-        wav_file.setsampwidth(2)
-        wav_file.setframerate(sample_rate)
-        wav_file.writeframes(pcm_data)
+    # The draft store must never point to a not-yet-flushed recording.
+    with path.open("xb") as stream:
+        with wave.open(stream, "wb") as wav_file:
+            wav_file.setnchannels(1)
+            wav_file.setsampwidth(2)
+            wav_file.setframerate(sample_rate)
+            wav_file.writeframes(pcm_data)
+        stream.flush()
+        os.fsync(stream.fileno())
 
 
 def _managed_media_path(hass: HomeAssistant, media_id: str) -> Path | None:
@@ -380,7 +392,17 @@ async def async_stage_pcm_sample(
         staged[sample_index] = {"media_content_id": media_id}
         if replacement is not None:
             staged[sample_index]["replacement"] = replacement
-        await _save_drafts(hass, {**_domain_data(hass)["enrollment_staged"], user_id: staged})
+        original = _domain_data(hass)["enrollment_staged"]
+        await _save_drafts(hass, {**original, user_id: staged})
+        if session is not None:
+            # Cancellation, timeout or a new prompt can arrive during the
+            # storage await. Never sacrifice the previous take in that case.
+            if not _current_session(hass, session):
+                await _save_drafts(hass, original)
+                await hass.async_add_executor_job(_delete_paths, [absolute_path])
+                raise ValueError("This capture was cancelled or replaced")
+            _satellite_sessions(hass).pop(session.satellite_id)
+            _completed_satellite_captures(hass)[session.session_id] = time.monotonic()
 
         if previous_path is not None and previous_path != absolute_path:
             await hass.async_add_executor_job(_delete_paths, [previous_path])
@@ -572,14 +594,13 @@ async def async_capture_claimed_satellite_sample(
         )
         return False
     try:
+        user = await hass.auth.async_get_user(session.user_id)
+        if not user or not user.is_active or user.system_generated or not _current_session(hass, session):
+            return False
         await async_stage_pcm_sample(
             hass, session.user_id, session.sample_index, pcm_data, sample_rate,
             replacement=session.replacement, session=session,
         )
-        sessions = _satellite_sessions(hass)
-        if sessions.get(session.satellite_id) is session:
-            sessions.pop(session.satellite_id)
-        _completed_satellite_captures(hass)[session.session_id] = time.monotonic()
     finally:
         retire_satellite_turn(hass, session)
     if not from_conversation:

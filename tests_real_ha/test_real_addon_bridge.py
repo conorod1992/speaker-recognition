@@ -142,6 +142,23 @@ async def test_real_ha_main_entry_trains_recognizes_and_reconciles_real_addon(
     assert profile["internal_consistency"] is not None
     assert profile["sample_count"] >= 3
 
+    # Simulate a backend restoring an empty volume while HA stays online.
+    # The affected turn is anonymous. Its 409 triggers one background reload.
+    revision = entry.runtime_data.profiles.confirmed[user.id]["revision"]
+    await entry.runtime_data._async_post("/profiles/sync", {
+        "desired_users": [], "remove_revisions": {user.id: revision},
+    })
+    with patch(
+        "custom_components.speaker_recognition.recognition.media_source.async_resolve_media",
+        side_effect=_resolve_media,
+    ):
+        assert await entry.runtime_data.async_recognize(pcm, sample_rate=sample_rate) is None
+        await hass.async_block_till_done(wait_background_tasks=True)
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.runtime_data.profiles.confirmed[user.id]["revision"] != revision
+    recovered = await entry.runtime_data.async_recognize(pcm, sample_rate=sample_rate)
+    assert recovered and recovered.user_id == user.id
+
     # A persisted HA policy is applied and acknowledged by the actual backend,
     # including after the HA runtime is replaced. No extra inference is needed.
     policy = {"min_similarity": 1.0, "min_margin": 0.0}

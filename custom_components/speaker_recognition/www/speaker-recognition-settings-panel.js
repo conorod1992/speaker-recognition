@@ -456,7 +456,8 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     if (samples) {
       const progress = document.createElement("div");
       progress.className = "sampleProgress";
-      progress.innerHTML = `<strong>Training phrases</strong><span>${staged.length} recorded · ${minimum} required</span>`;
+      const count = remaining ? `${staged.length} of ${minimum} recordings ready` : `${staged.length} recordings ready`;
+      progress.innerHTML = `<strong>Training phrases</strong><span>${count}</span>`;
       samples.insertAdjacentElement("beforebegin", progress);
       for (const button of samples.querySelectorAll("[data-sample]")) {
         const index = Number(button.dataset.sample);
