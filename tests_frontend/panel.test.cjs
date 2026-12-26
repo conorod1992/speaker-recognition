@@ -513,3 +513,22 @@ test("panel profile tests cannot submit while a recording or training is active"
   await p._testProfile();
   assert.equal(count, 1);
 });
+
+
+test("performance displays coverage, confidence intervals and safe device names", t => {
+  const { p } = setup(t);
+  const event = { events: 0, total: 3, lower: 0, upper: .5615 };
+  const reviewed = { guest_accepts: event, wrong_residents: event, resident_misses: event };
+  p._calibration = { observed: {
+    turns: 12, timeouts: event, insufficient_speech: event, unavailable: event,
+    shadow_coverage: { ...event, events: 3, total: 12 }, recognition: reviewed, application: reviewed,
+    latency: [{source: "<i>kitchen</i>", count: 12, p50_ms: 10, p95_ms: 88}],
+  } };
+  p._render();
+  const report = p.shadowRoot.querySelector("#observedAssist");
+  assert.ok(report);
+  assert.match(report.textContent, /3 of 12/);
+  assert.match(report.textContent, /88 ms/);
+  assert.match(report.textContent, /56\.1%|56\.2%/);
+  assert.equal(report.querySelector("i"), null);
+});

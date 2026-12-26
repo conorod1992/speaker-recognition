@@ -120,3 +120,49 @@ async def test_proxy_roster_and_engine_do_not_mix():
     for proxy in result["conversation_entries"]:
         assert proxy["analysis"]["labelled_count"] == 1
         assert proxy["analysis"]["excluded_count"] == 4
+
+
+async def test_observed_results_include_every_turn_and_separate_applied_identities():
+    from custom_components.speaker_recognition.assist_metrics import summarize_assist
+
+    first = dict(satellite_id="kitchen", candidate_user_id="alice", user_id="alice",
+                 accepted=True, identity_eligible=False, identity_applied=False,
+                 feedback="correct", recognition_status="evaluated", added_latency_seconds=.01,
+                 all_scores={"alice": .72}, shadow_all_scores={"alice": .80}, shadow_engine_id="test")
+    resident = dict(first, feedback="missed_speaker", actual_user_id="alice",
+                    added_latency_seconds=.03, shadow_all_scores=None)
+    other = dict(resident, actual_user_id="bob", feedback="wrong_speaker",
+                 identity_eligible=True, identity_applied=True, added_latency_seconds=.02)
+    authenticated = dict(other, identity_applied=None, added_latency_seconds=.04)
+    missing = [{"recognition_status": field, "added_latency_seconds": .2,
+                "stt_entity_id": "stt.office"}
+               for field in ("unavailable", "timeout", "insufficient_speech")]
+    report = summarize_assist([first, resident, other, authenticated, *missing])
+    assert report["turns"] == 7
+    assert report["timeouts"]["events"] == report["insufficient_speech"]["events"] == 1
+    assert report["unavailable"]["events"] == 1
+    assert report["shadow_coverage"]["events"] == 1
+    assert report["shadow_coverage"]["total"] == 7
+    backend, applied = report["recognition"], report["application"]
+    assert backend["guest_accepts"]["events"] == 1
+    assert applied["guest_accepts"]["events"] == 0
+    assert 0.79 < applied["guest_accepts"]["upper"] < .80
+    assert applied["resident_misses"]["events"] == 1
+    assert applied["wrong_residents"]["events"] == 1
+    assert backend["wrong_residents"]["events"] == 2
+    assert backend["wrong_residents"]["total"] == 3
+    assert applied["wrong_residents"]["total"] == 2
+    assert report["latency"] == [
+        {"source": "kitchen", "count": 4, "p50_ms": 25, "p95_ms": 40},
+        {"source": "stt.office", "count": 3, "p50_ms": 200, "p95_ms": 200},
+    ]
+    assert "alice" not in repr(report) and "bob" not in repr(report)
+
+
+async def test_calibration_displays_unlabelled_timeouts_without_treating_them_as_guests(hass):
+    await _setup_integration(hass)
+    history = get_decision_history(hass)
+    history.record_event({"recognition_status": "timeout", "added_latency_seconds": 0.3})
+    result = await runtime.async_calibration(hass)
+    assert result["observed"]["timeouts"]["events"] == 1
+    assert result["observed"]["recognition"]["guest_accepts"]["total"] == 0

@@ -19,7 +19,7 @@ from homeassistant.components.conversation.chat_log import (
     UserContent,
     current_chat_log,
 )
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import (
     Context,
@@ -333,10 +333,19 @@ class SpeakerRecognitionConversationEntity(
                     identity_eligible = False
                     _LOGGER.debug("Ignoring speaker recognition for inactive user")
 
-            audio_cache = self.hass.data.setdefault(DOMAIN, {}).setdefault(
-                "utterance_audio", {}
-            )
-            audio_cache.pop(speaker_data.utterance_sequence, None)
+            if identity_eligible and speaker_data.profile_signature:
+                runtime = getattr(self._main_entry, "runtime_data", None)
+                if (self._main_entry.state is not ConfigEntryState.LOADED
+                        or not isinstance(runtime, SpeakerRecognition)):
+                    identity_eligible = False
+                else:
+                    active = await runtime._eligible_users()
+                    identity_eligible = (
+                        runtime is getattr(self._main_entry, "runtime_data", None)
+                        and speaker_data.user_id in active
+                        and runtime.profile_signature(active & runtime.enrolled_users)
+                        == speaker_data.profile_signature
+                    )
 
             history = get_decision_history(self.hass)
             if history is not None:
@@ -346,7 +355,11 @@ class SpeakerRecognitionConversationEntity(
                     threshold=min_confidence,
                     identity_eligible=identity_eligible,
                     conversation_entry_id=self._config_entry.entry_id,
+                    identity_applied=identity_eligible if user_input.context.user_id is None else None,
                 )
+            self.hass.data.setdefault(DOMAIN, {}).get("utterance_audio", {}).pop(
+                speaker_data.utterance_sequence, None
+            )
 
             if identity_eligible:
                 if user_input.context.user_id is None:
@@ -357,16 +370,7 @@ class SpeakerRecognitionConversationEntity(
                         parent_id=user_input.context.parent_id,
                         id=user_input.context.id,
                     )
-                    user_input = ConversationInput(
-                        text=user_input.text,
-                        context=enriched_context,
-                        conversation_id=user_input.conversation_id,
-                        device_id=user_input.device_id,
-                        satellite_id=user_input.satellite_id,
-                        language=user_input.language,
-                        agent_id=user_input.agent_id,
-                        extra_system_prompt=user_input.extra_system_prompt,
-                    )
+                    user_input = replace(user_input, context=enriched_context)
                 elif user_input.context.user_id != speaker_data.user_id:
                     _LOGGER.debug("Keeping existing Home Assistant user context")
             else:

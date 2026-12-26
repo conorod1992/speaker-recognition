@@ -322,3 +322,70 @@ async def test_backend_threshold_settings_require_admin(hass, hass_ws_client, ha
     response = await client.receive_json()
     assert response["error"]["code"] == "unauthorized"
     assert "acceptance_thresholds" not in main.options
+
+
+@pytest.mark.asyncio
+async def test_settings_origin_change_never_carries_over_secret(hass, hass_ws_client):
+    from custom_components.speaker_recognition.const import effective_backend_token
+
+    main = _entry(
+        hass, entry_type=ENTRY_TYPE_MAIN, title="Speaker Recognition",
+        data={CONF_BACKEND_URL: "https://voice.invalid", CONF_BACKEND_TOKEN: "private-token"},
+        options={CONF_VOICE_SAMPLES: []}, unique_id=ENTRY_TYPE_MAIN,
+    )
+    await _setup_integration(hass)
+    client = await hass_ws_client(hass)
+
+    async def save(url):
+        await client.send_json_auto_id({
+            "type": f"{DOMAIN}/update_settings", "entry_id": main.entry_id, "backend_url": url,
+        })
+        return await client.receive_json()
+
+    assert (await save("https://VOICE.invalid:443/engine"))["success"]
+    assert effective_backend_token(main.data, main.options) == "private-token"
+    for address in ("ftp://voice.invalid", "https://alice@voice.invalid", "https://voice.invalid:0",
+                    "https://voice.invalid?token=wrong", "https://voice.invalid/#fragment"):
+        response = await save(address)
+        assert response["error"]["code"] == "invalid_backend_url"
+    assert (await save("https://voice.invalid:8099"))["success"]
+    assert main.options["backend_token"] == ""
+    assert (await save("https://voice.invalid"))["success"]
+    assert not effective_backend_token(main.data, main.options)
+
+
+@pytest.mark.asyncio
+async def test_sidebar_native_stt_round_trip_retains_wait_and_dsp(hass, hass_ws_client):
+    _entry(
+        hass, entry_type=ENTRY_TYPE_MAIN, title="Speaker Recognition",
+        data={CONF_BACKEND_URL: "http://127.0.0.1:8099"}, unique_id=ENTRY_TYPE_MAIN,
+    )
+    source = "stt.source"
+    entry = _entry(hass, entry_type=ENTRY_TYPE_STT, title="Speech proxy",
+                   data={CONF_STT_ENTITY: source}, unique_id=f"{ENTRY_TYPE_STT}_{source}")
+    await _setup_integration(hass)
+    client = await hass_ws_client(hass)
+
+    async def update(wait):
+        await client.send_json_auto_id({
+            "type": f"{DOMAIN}/update_settings", "entry_id": entry.entry_id,
+            "stt_entity": source, "speaker_wait_ms": wait,
+        })
+        assert (await client.receive_json())["success"]
+        await hass.async_block_till_done()
+
+    await update(125)
+    flow = await hass.config_entries.options.async_init(entry.entry_id)
+    assert flow["step_id"] == "stt_options"
+    await hass.config_entries.options.async_configure(
+        flow["flow_id"], {CONF_STT_ENTITY: source, CONF_USE_BASIC_DSP: True}
+    )
+    assert entry.options["speaker_wait_ms"] == 125
+    await update(250)
+    assert entry.options["speaker_wait_ms"] == 250
+    assert entry.options[CONF_USE_BASIC_DSP] is True
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    await client.send_json_auto_id({"type": f"{DOMAIN}/settings"})
+    stt = (await client.receive_json())["result"]["stt_entries"][0]
+    assert stt["speaker_wait_ms"] == 250 and stt["use_basic_dsp"] is True

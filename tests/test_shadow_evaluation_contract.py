@@ -69,3 +69,26 @@ def test_shadow_integration_stays_off_assist_critical_path() -> None:
     assert "async_shadow_recognize" in evaluation_source
     assert '"/shadow/recognize"' in recognition_source
     assert "SHADOW_RECOGNITION_TIMEOUT_SECONDS" in recognition_source
+
+
+def test_coverage_counts_timeout_unavailable_and_different_rosters():
+    calibration = _load_calibration_module()
+    rows = [_paired_record(i) for i in range(5)]
+    rows[1]["recognition_status"] = "timeout"
+    rows[2]["shadow_all_scores"] = {}
+    rows[3]["shadow_all_scores"] = {"alice": .88}
+    rows[4]["recognition_status"] = "insufficient_speech"
+    result = calibration.analyze_engine_comparison(rows)
+    assert result["paired_count"] == 1
+    assert result["unpaired_count"] == 4
+    assert result["coverage"] == .2
+    assert result["authoritative"]["trials"] == 1
+
+
+def test_comparison_does_not_mix_revisions():
+    calibration = _load_calibration_module()
+    rows = [_paired_record(i) for i in range(18)]
+    rows[1]["profile_signature"] = "another profile"
+    result = calibration.analyze_engine_comparison(rows)
+    assert not result["ready"]
+    assert result["authoritative"] is None

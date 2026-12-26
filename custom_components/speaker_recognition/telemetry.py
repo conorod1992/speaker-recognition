@@ -56,6 +56,7 @@ class DecisionRecord:
     engine_id: str = "resemblyzer"
     profile_signature: str | None = None
     conversation_entry_id: str | None = None
+    identity_applied: bool | None = None
     backend_processing_seconds: float = 0.0
     feedback: str | None = None
     actual_user_id: str | None = None
@@ -470,6 +471,7 @@ class DecisionHistory:
         threshold: float,
         identity_eligible: bool,
         conversation_entry_id: str | None = None,
+        identity_applied: bool | None = None,
     ) -> str:
         """Record or enrich a recognition decision without inlining audio."""
         existing = self._find_turn(
@@ -481,6 +483,7 @@ class DecisionHistory:
                     "satellite_id": satellite_id,
                     "profile_signature": recognition.profile_signature,
                     "conversation_entry_id": conversation_entry_id,
+                    "identity_applied": identity_applied,
                     "user_id": recognition.user_id,
                     "candidate_user_id": recognition.candidate_user_id,
                     "confidence": recognition.confidence,
@@ -519,6 +522,7 @@ class DecisionHistory:
             satellite_id=satellite_id,
             profile_signature=recognition.profile_signature,
             conversation_entry_id=conversation_entry_id,
+            identity_applied=identity_applied,
             user_id=recognition.user_id,
             candidate_user_id=recognition.candidate_user_id,
             confidence=recognition.confidence,
@@ -634,6 +638,13 @@ class DecisionHistory:
                     "expires_at": self._expires_at(clip).isoformat() if self._retention.max_days else None,
                 }
         return None
+
+    def calibration_snapshot(self) -> list[dict[str, Any]]:
+        """Detach mutable metadata from the worker. No review audio goes with it."""
+        return [dict(row, **{
+            key: dict(row[key]) for key in ("all_scores", "shadow_all_scores")
+            if isinstance(row.get(key), dict)
+        }) for row in self._records]
 
     def labelled(self) -> list[dict[str, Any]]:
         """Return all explicitly labelled decisions in chronological order."""

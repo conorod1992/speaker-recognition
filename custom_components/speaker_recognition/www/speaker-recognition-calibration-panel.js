@@ -348,7 +348,7 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     return `<div class="result" id="selectedEnrollmentStatus">
       <strong>${enrolled ? "✓ Voice profile active" : "No voice profile yet"}</strong>
       <p>${staged.length} of ${minimum} recordings ready</p>
-      <p class="muted">${guidance}${enrolled && staged.length ? " Your existing profile keeps working until the update is ready." : ""}</p>
+      <p class="muted">${guidance}${enrolled && staged.length ? " Keep these recordings until training is confirmed. Voice matching may pause during the update." : ""}</p>
     </div>`;
   }
 
@@ -421,6 +421,41 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     }
   }
 
+  _renderObservedResults() {
+    const data = this._calibration?.observed;
+    if (!data?.turns) return "";
+    const rate = value => {
+      if (!value?.total) return "No examples";
+      const percent = n => (100 * Number(n)).toFixed(1) + "%";
+      return `${Number(value.events)} of ${Number(value.total)} <span class="muted">(${percent(value.lower)}–${percent(value.upper)})</span>`;
+    };
+    const rows = [
+      ["Unenrolled speakers accepted", "guest_accepts"],
+      ["Wrong resident", "wrong_residents"],
+      ["Resident missed", "resident_misses"],
+    ].map(([label, key]) => `<tr><th scope="row">${label}</th><td>${rate(data.recognition[key])}</td><td>${rate(data.application[key])}</td></tr>`).join("");
+    const delays = data.latency.map(item => {
+      const name = this._hass?.states?.[item.source]?.attributes?.friendly_name || item.source;
+      return `<tr><th scope="row">${this._escape(name)}</th><td>${Number(item.count)}</td><td>${Number(item.p50_ms)} ms</td><td>${Number(item.p95_ms)} ms</td></tr>`;
+    }).join("");
+    return `<details id="observedAssist">
+      <summary>Observed performance over ${Number(data.turns)} Assist turns</summary>
+      <p>Timeouts ${rate(data.timeouts)} · Insufficient speech ${rate(data.insufficient_speech)} · Other unavailable results ${rate(data.unavailable)}</p>
+      <p>Paired shadow results ${rate(data.shadow_coverage)}. The total includes skipped turns and periods when the experimental engine was off.</p>
+      <div style="overflow-x:auto">
+        <table><caption>Reviewed, evaluated turns</caption>
+          <thead><tr><th scope="col">Outcome</th><th scope="col">Backend recognition</th><th scope="col">Voice identity applied in Assist</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+      <p class="muted">Assist counts anonymous conversations with a recorded outcome. These are past results across settings and profiles. The 95% Wilson intervals describe this sample. Selected reviews may not represent everyday use.</p>
+      ${delays ? `<div style="overflow-x:auto"><table><caption>Added Assist delay</caption>
+        <thead><tr><th scope="col">Satellite or STT source</th><th scope="col">Turns</th><th scope="col">Median</th><th scope="col">95th percentile</th></tr></thead>
+        <tbody>${delays}</tbody>
+      </table></div>` : ""}
+    </details>`;
+  }
+
   _renderCalibrationCard() {
     const entries = this._calibration && this._calibration.conversation_entries
       ? this._calibration.conversation_entries
@@ -431,10 +466,11 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
       return `<div class="card" id="calibrationGuidanceCard">
         <h2>Improve accuracy</h2>
         <p class="muted">Review real recognition results and Speaker Recognition can suggest settings based on how it performs in your home.</p>
+        ${this._renderObservedResults()}
         ${this._renderBackendCalibration()}
         ${this._calibrationMessage ? `<div class="message">${this._escape(this._calibrationMessage)}</div>` : ""}
         <p><strong>${labelled} recent result${labelled === 1 ? "" : "s"} reviewed</strong></p>
-        <p class="muted">The latest 10 recordings can be played back. Your earlier answers can still help future recommendations.</p>
+        <p class="muted">Playback follows your review audio settings. Earlier answers can still inform recommendations.</p>
       </div>`;
     }
 
@@ -473,6 +509,7 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     return `<div class="card" id="calibrationGuidanceCard">
       <h2>Improve accuracy</h2>
       <p class="muted">Review real recognition results and apply recommendations only when you want to.</p>
+      ${this._renderObservedResults()}
       ${this._renderBackendCalibration()}
       ${entries.length > 1 ? `<label for="calibrationEntrySelect">Conversation setup</label><select id="calibrationEntrySelect">${options}</select>` : ""}
       ${this._calibrationMessage ? `<div class="message">${this._escape(this._calibrationMessage)}</div>` : ""}
@@ -507,6 +544,11 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     const style = document.createElement("style");
     style.id = "calibration-review-style";
     style.textContent = `
+      #observedAssist { margin-block:14px; }
+      #observedAssist summary { cursor:pointer; }
+      #observedAssist table { width:100%; text-align:start; border-collapse:collapse; }
+      #observedAssist th, #observedAssist td { padding:8px; text-align:start; border-bottom:1px solid var(--divider-color); }
+      #observedAssist caption { font-weight:600; text-align:start; padding-block:8px; }
       .reviewDecision { padding:14px 0; }
       .reviewDecisionTop { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; }
       .decisionTime { margin-left:9px; color:var(--secondary-text-color); font-size:.88rem; font-weight:400; }

@@ -470,7 +470,7 @@ class SpeakerRecognition:
 
     async def _eligible_users(self) -> set[str]:
         """Resolve active users on the current turn, including account changes."""
-        return self.configured_users - self.conflicts - self._uncertain
+        return self.configured_users - self.conflicts - self._uncertain - self.profiles.pending.keys()
 
     async def async_refresh_status(self) -> bool:
         """Refresh authoritative and optional shadow profile status."""

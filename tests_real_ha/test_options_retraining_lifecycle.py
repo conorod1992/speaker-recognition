@@ -527,3 +527,30 @@ async def test_retraining_never_deletes_unrelated_media(
         assert unrelated_path.exists()
     finally:
         await backend.stop()
+
+
+@pytest.mark.asyncio
+async def test_native_password_selector_and_origin_binding(hass):
+    from custom_components.speaker_recognition.const import effective_backend_token
+
+    entry = _main_entry("https://voice.invalid", [], token="private-token")
+    entry.add_to_hass(hass)
+    for address, password, clear, expected in (
+        ("https://voice.invalid:443", "", False, "private-token"),
+        ("http://voice.invalid", "", False, ""),
+        ("http://new.invalid", "replacement", False, "replacement"),
+        ("http://new.invalid", "", True, ""),
+    ):
+        result = await _start_options_flow(hass, entry)
+        form = await hass.config_entries.options.async_configure(
+            result["flow_id"], {"next_step_id": "main_options"}
+        )
+        key, field = next((key, selector) for key, selector in form["data_schema"].schema.items()
+                          if key.schema == CONF_BACKEND_TOKEN)
+        assert key.default() == ""
+        assert field.config["type"] == "password"
+        saved = await hass.config_entries.options.async_configure(form["flow_id"], {
+            CONF_BACKEND_URL: address, CONF_BACKEND_TOKEN: password, "clear_backend_token": clear,
+        })
+        assert saved["type"] is FlowResultType.CREATE_ENTRY
+        assert effective_backend_token(entry.data, entry.options) == expected

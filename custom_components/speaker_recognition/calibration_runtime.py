@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 import asyncio
-from copy import deepcopy
 from dataclasses import dataclass
 from uuid import uuid4
 
+from .assist_metrics import summarize_assist
 from .calibration import analyze_backend_thresholds, analyze_thresholds
 from .const import (
     CONF_CONVERSATION_ENTITY, CONF_ENTRY_TYPE, CONF_MIN_CONFIDENCE, CONF_VOICE_SAMPLES,
@@ -66,6 +66,8 @@ async def _inputs(hass, history) -> CalibrationInputs:
 
 def _calculate(inputs: CalibrationInputs, records: list[dict]) -> dict:
     """Pure worker with no Home Assistant object or live history references."""
+    observed = summarize_assist(records)
+    records = [row for row in records if row.get('feedback')]
     comparable = [
         row for row in records
         if row.get("engine_id", "resemblyzer") == inputs.engine
@@ -88,7 +90,10 @@ def _calculate(inputs: CalibrationInputs, records: list[dict]) -> dict:
         analysis = analyze_backend_thresholds(comparable, policy, engine_id=inputs.engine)
         analysis["excluded_count"] = len(records) - analysis["labelled_count"]
         backend = {"entry_id": inputs.main, "analysis": analysis}
-    return {"conversation_entries": entries, "backend": backend, "analysis_id": uuid4().hex}
+    return {
+        "conversation_entries": entries, "backend": backend,
+        "observed": observed, "analysis_id": uuid4().hex,
+    }
 
 
 async def async_calibration(hass, *, applying=False, analysis_id=None) -> dict:
@@ -102,7 +107,7 @@ async def async_calibration(hass, *, applying=False, analysis_id=None) -> dict:
             if cache is not None and cache[0] == inputs:
                 result = cache[1]
             else:
-                records = deepcopy(history.labelled()) if history else []
+                records = history.calibration_snapshot() if history else []
                 result = await hass.async_add_executor_job(_calculate, inputs, records)
                 if inputs != await _inputs(hass, get_decision_history(hass)):
                     if applying:

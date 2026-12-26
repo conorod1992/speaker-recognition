@@ -429,14 +429,18 @@ def analyze_engine_comparison(records: Iterable[dict[str, Any]]) -> dict[str, An
         dict(record)
         for record in records
         if record.get("feedback") in ("correct", "wrong_speaker", "missed_speaker")
-        and not contradictory_feedback(record)
-        # A failed/unavailable recognition is not a valid unknown-speaker trial.
-        and isinstance(record.get("candidate_user_id"), str)
-        and bool(record["candidate_user_id"])
-        and record.get("recognition_status", "evaluated") == "evaluated"
+        and not contradictory_feedback(record) and _has_ground_truth(record)
     ]
     paired: list[tuple[_EngineTrial, _EngineTrial, dict[str, Any]]] = []
     for record in labelled:
+        # Keep unavailable and unpaired turns in coverage, never score
+        # them as correct unknown-speaker decisions.
+        scores, shadow_scores = record.get("all_scores"), record.get("shadow_all_scores")
+        if (record.get("recognition_status", "evaluated") != "evaluated"
+                or not record.get("candidate_user_id") or not record.get("shadow_engine_id")
+                or not isinstance(scores, dict) or not isinstance(shadow_scores, dict)
+                or scores.keys() != shadow_scores.keys()):
+            continue
         authoritative = _trial_from_scores(
             record,
             scores_key="all_scores",
@@ -463,6 +467,7 @@ def analyze_engine_comparison(records: Iterable[dict[str, Any]]) -> dict[str, An
     result: dict[str, Any] = {
         "labelled_count": len(labelled),
         "paired_count": len(paired),
+        "unpaired_count": len(labelled) - len(paired),
         "minimum_labelled": MIN_LABELLED_DECISIONS,
         "ready": len(paired) >= MIN_LABELLED_DECISIONS,
         "coverage": (len(paired) / len(labelled) if labelled else 0.0),
@@ -471,7 +476,9 @@ def analyze_engine_comparison(records: Iterable[dict[str, Any]]) -> dict[str, An
         "authoritative": None,
         "shadow": None,
     }
-    if not paired or len(shadow_ids) != 1 or len(authoritative_ids) != 1:
+    signatures = {record.get("profile_signature") for _, _, record in paired}
+    if not paired or len(shadow_ids) != 1 or len(authoritative_ids) != 1 or len(signatures) != 1:
+        result["ready"] = False
         return result
 
     authoritative_id = next(iter(authoritative_ids))

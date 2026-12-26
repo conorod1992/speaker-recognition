@@ -268,7 +268,8 @@ def websocket_update_settings(
         if stt_entity is None:
             return
         options[CONF_STT_ENTITY] = stt_entity
-        options[CONF_USE_BASIC_DSP] = bool(msg.get("use_basic_dsp", False))
+        if CONF_USE_BASIC_DSP in msg:
+            options[CONF_USE_BASIC_DSP] = msg[CONF_USE_BASIC_DSP]
         if CONF_SPEAKER_WAIT_MS in msg:
             options[CONF_SPEAKER_WAIT_MS] = msg[CONF_SPEAKER_WAIT_MS]
 

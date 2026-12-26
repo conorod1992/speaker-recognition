@@ -37,7 +37,8 @@ def test_selected_user_enrollment_status_is_explicit() -> None:
     assert "✓ Voice profile active" in panel
     assert "of ${minimum} recordings ready" in panel
     assert "Record at least ${minimum} of the ${total} phrases below" in panel
-    assert "existing profile keeps working until the update is ready" in panel
+    assert "Voice matching may pause during the update" in panel
+    assert "keeps working until the update" not in panel
     assert "Retraining existing profile" not in panel
 
 

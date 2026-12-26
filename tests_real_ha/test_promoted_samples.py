@@ -466,3 +466,36 @@ async def test_panel_test_does_not_consume_a_live_trial(hass, promotion_environm
     assert result["result"]["available"] is False
     recognize.assert_awaited_once()
     evaluation.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("turn", ["current", "changed", "authenticated", "pending"])
+async def test_conversation_checks_current_revision_before_applying_identity(
+    hass, promotion_environment, turn
+):
+    from dataclasses import replace
+    from custom_components.speaker_recognition.correlation import set_correlated_recognition
+    from tests_real_ha.test_conversation_proxy_identity import (
+        _proxy_entity, _input, _recognition, FakeSourceAgent,
+    )
+
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    source = FakeSourceAgent()
+    proxy = _proxy_entity(hass, entry)
+    runtime = entry.runtime_data
+    signature = runtime.profile_signature({alice.id, bob.id})
+    set_correlated_recognition(replace(_recognition(alice.id), profile_signature=signature))
+    if turn == "changed":
+        runtime._revisions[alice.id] = "b" * 32
+    if turn == "pending":
+        runtime.profiles.begin(entry.options["voice_samples"][0], backend.revisions[alice.id])
+    incoming = bob.id if turn == "authenticated" else None
+    with patch(
+        "custom_components.speaker_recognition.conversation.conversation.async_get_agent",
+        return_value=source,
+    ):
+        await proxy.async_process(_input(user_id=incoming))
+    assert source.received.context.user_id == (alice.id if turn == "current" else incoming)
+    assert history.recent()[0]["identity_applied"] is (
+        None if turn == "authenticated" else turn == "current"
+    )
