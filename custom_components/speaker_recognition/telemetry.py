@@ -658,6 +658,14 @@ class DecisionHistory:
             if isinstance(clip.get("decision_id"), str)
         ]
 
+    def review_audio_for_turn(
+        self, sequence: int, entity_id: str | None,
+    ) -> dict[str, Any] | None:
+        """Resolve a live test through the same retention gate as normal replay."""
+        record = self._find_turn(sequence, entity_id)
+        decision = record.get("decision_id") if record else None
+        return self.review_audio_for_decision(decision) if isinstance(decision, str) else None
+
     def review_audio_for_decision(self, decision_id: str) -> dict[str, Any] | None:
         """Return one retained PCM clip without exposing it through normal history."""
         self._check_expiry()

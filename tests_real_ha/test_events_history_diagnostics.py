@@ -260,7 +260,16 @@ async def test_config_entry_diagnostics_are_available_and_redact_tokens(
 ) -> None:
     """HA config-entry diagnostics exist and never expose backend credentials."""
     secret = "backend-token-that-must-not-leak"
-    entry = _main_entry(hass, token=secret, options={CONF_BACKEND_TOKEN: secret})
+    entry = _main_entry(hass, token=secret, options={
+        CONF_BACKEND_TOKEN: secret,
+        CONF_VOICE_SAMPLES: [{
+            "user": "private-user", "samples": [{"media_content_id": "private-media"}],
+        }],
+        "pending_enrollment": "private-pending-user",
+        "backend_token_url": "http://private-backend.local",
+        "profile_change": {"user_id": "private-changed-user"},
+        "speaker_note_template": "private-household-name",
+    })
     await _setup_integration(hass)
 
     hass.bus.async_fire(EVENT_TYPE, _event_data(50))
@@ -272,6 +281,9 @@ async def test_config_entry_diagnostics_are_available_and_redact_tokens(
     assert diagnostics["entry"]["data"][CONF_BACKEND_TOKEN] != secret
     assert diagnostics["entry"]["options"][CONF_BACKEND_TOKEN] != secret
     assert secret not in str(diagnostics)
+    assert "private-" not in str(diagnostics)
+    assert "127.0.0.1" not in str(diagnostics)
+    assert diagnostics["entry"]["data"][CONF_ENTRY_TYPE] == ENTRY_TYPE_MAIN
 
 
 @pytest.mark.asyncio

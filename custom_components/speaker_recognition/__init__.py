@@ -26,7 +26,6 @@ from .const import (
     effective_backend_token,
     effective_backend_url,
 )
-from .enhancement_websocket import async_register_enhancement_websocket
 from .enrollment import (
     async_cleanup_managed_samples,
     async_cleanup_orphaned_samples,
@@ -135,9 +134,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     await async_setup_live_model_evaluation(hass)
     domain_data = hass.data.setdefault(DOMAIN, {})
 
-    # Register the shadow observer before the ordinary history listener. It can
-    # enrich the same authoritative turn with backend engine/latency metadata,
-    # then launch experimental scoring as a separate Home Assistant task.
+    # The observer takes its reference before history releases transient PCM.
     async_setup_shadow_evaluation(hass, history)
 
     if "decision_history_event_unsub" not in domain_data:
@@ -147,21 +144,21 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             """Persist STT recognition even when no Conversation proxy is used."""
             sequence = event.data.get("utterance_sequence")
             excluded = domain_data.setdefault("calibration_excluded_utterances", set())
-            if isinstance(sequence, int) and sequence in excluded:
-                excluded.discard(sequence)
-                return
-            history.record_event(dict(event.data))
-            # The shadow observer has already taken its own immutable reference.
-            # Only dedicated diagnostic previews need a replay cache.
-            live = domain_data.get("live_test_result")
-            if not isinstance(live, dict) or live.get("utterance_sequence") != sequence:
-                domain_data.get("utterance_audio", {}).pop(sequence, None)
+            try:
+                if isinstance(sequence, int) and sequence in excluded:
+                    excluded.discard(sequence)
+                    return
+                history.record_event(dict(event.data))
+            finally:
+                # The shadow observer already took its reference. All replays
+                # must use the single review copy subject to the user's limits.
+                if isinstance(sequence, int):
+                    domain_data.get("utterance_audio", {}).pop(sequence, None)
 
         domain_data["decision_history_event_unsub"] = hass.bus.async_listen(
             "speaker_recognition_detected", _record_stt_decision
         )
     async_register_websocket_commands(hass)
-    async_register_enhancement_websocket(hass)
     async_register_shadow_websocket(hass)
     return True
 

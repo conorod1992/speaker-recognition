@@ -329,8 +329,12 @@ again at startup. Turning retention off clears review audio and prevents new
 review clips. **Clear all review audio** clears pending and reviewed recordings
 without changing future retention. Neither action removes metadata, labels,
 training copies or recordings in backups. HA still processes live speech for
-recognition and any enabled diagnostics.
+recognition and any enabled diagnostics. Live audio comparisons use the same
+retained review clip and become unavailable when it is cleared or expires.
+Failed or empty transcriptions do not save a review clip.
 
+Config entry diagnostics redact backend addresses, credentials, proxy sources,
+voice sample references, enrollment details and the speaker note template.
 Normal recognition logs omit user IDs and score maps. HA events and the
 administrator panel still carry identity information for their intended uses.
 Protect access to events, diagnostics, media, storage and backups.

@@ -157,7 +157,6 @@ class SpeakerRecognition:
         self._shadow_enrolled_users: set[str] = set()
         self._shadow_pending_users: set[str] = set()
         self._shadow_training_task: asyncio.Task[None] | None = None
-        self._authoritative_diagnostics: dict[str, tuple[str, float]] = {}
         self._base_url = base_url.rstrip("/")
         self._api_token = api_token.strip()
         self.profiles = ProfileState(self._base_url)
@@ -215,17 +214,6 @@ class SpeakerRecognition:
             and self.configured_users & self._shadow_enrolled_users
             and (self._shadow_training_task is None or self._shadow_training_task.done())
         )
-
-    @staticmethod
-    def _audio_key(audio_data: bytes) -> str:
-        """Return a privacy-preserving in-memory key for one PCM utterance."""
-        return hashlib.sha256(audio_data).hexdigest()
-
-    def pop_authoritative_diagnostics(
-        self, audio_data: bytes
-    ) -> tuple[str, float] | None:
-        """Consume backend engine/latency metadata for a just-finished STT turn."""
-        return self._authoritative_diagnostics.pop(self._audio_key(audio_data), None)
 
     async def _async_post(
         self,
@@ -1020,13 +1008,6 @@ class SpeakerRecognition:
                 processing_seconds=float(processing_seconds),
                 profile_signature=self.profile_signature(set(all_scores)),
             )
-            key = self._audio_key(audio_data)
-            self._authoritative_diagnostics[key] = (
-                result.engine_id,
-                result.processing_seconds,
-            )
-            while len(self._authoritative_diagnostics) > 16:
-                self._authoritative_diagnostics.pop(next(iter(self._authoritative_diagnostics)))
         except asyncio.TimeoutError:
             _LOGGER.warning(
                 "Speaker recognition exceeded %.1fs; continuing Assist without identity",

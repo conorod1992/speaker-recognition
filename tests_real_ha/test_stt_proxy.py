@@ -388,3 +388,50 @@ async def test_underlying_stt_failure_propagates_without_stale_identity(
             await entity.async_process_audio_stream(_metadata(), _audio_stream())
 
     assert take_correlated_recognition() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["failure", "cancelled", "error", "empty"])
+async def test_no_pcm_or_identity_survives_an_unsuccessful_transcription(hass, outcome):
+    """Recognition can finish before the source rejects the same utterance."""
+    clear_correlated_recognition()
+    recognized = asyncio.Event()
+
+    class CompletedRecognition(FakeRecognition):
+        async def async_recognize(self, audio_data, sample_rate=16000):
+            recognized.set()
+            return self.result
+
+    class LateSource(FakeSourceSTT):
+        async def async_process_audio_stream(self, metadata, stream):
+            await super().async_process_audio_stream(metadata, stream)
+            await asyncio.wait_for(recognized.wait(), 2)
+            if outcome == "failure":
+                raise RuntimeError("source STT failed")
+            if outcome == "cancelled":
+                raise asyncio.CancelledError
+            if outcome == "empty":
+                return stt.SpeechResult("   ", stt.SpeechResultState.SUCCESS)
+            return stt.SpeechResult(None, stt.SpeechResultState.ERROR)
+
+    main = _main_entry(hass)
+    main.runtime_data = CompletedRecognition(RecognitionResult(
+        engine_id="resemblyzer", user_id="someone", candidate_user_id="someone",
+        confidence=0.9, similarity=0.8, margin=None, accepted=True, all_scores={"someone": 0.8},
+    ))
+    proxy = _proxy_entity(hass, main)
+    with patch(
+        "custom_components.speaker_recognition.stt.async_get_speech_to_text_entity",
+        return_value=LateSource(),
+    ):
+        result = proxy.async_process_audio_stream(_metadata(), _audio_stream())
+        if outcome in ("failure", "cancelled"):
+            with pytest.raises(RuntimeError if outcome == "failure" else asyncio.CancelledError):
+                await result
+        else:
+            await result
+    assert recognized.is_set()
+    assert not hass.data[DOMAIN].get("utterance_audio")
+    assert not hass.data[DOMAIN].get("whisper_task")
+    identity = take_correlated_recognition()
+    assert identity is None or not identity.accepted and not identity.user_id

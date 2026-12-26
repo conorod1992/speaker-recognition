@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from time import perf_counter
 from typing import Any
 
@@ -13,6 +14,21 @@ from homeassistant.core import HomeAssistant
 from .const import DOMAIN
 from .enhancement import build_comparison_preview, enhance_speech_pcm
 from .enhancement_metrics import audio_quality_metrics
+from .telemetry import get_decision_history
+
+
+def _preview(clip: dict[str, Any]) -> dict[str, Any]:
+    """Decode, enhance, encode and measure the same retained clip off the loop."""
+    pcm = base64.b64decode(clip["pcm_base64"], validate=True)
+    rate = clip["sample_rate"]
+    started = perf_counter()
+    basic = enhance_speech_pcm(pcm, rate)
+    result = build_comparison_preview(pcm, basic, rate, perf_counter() - started)
+    result["comparison_metrics"] = {
+        "original": audio_quality_metrics(pcm, rate),
+        "basic": audio_quality_metrics(basic, rate),
+    }
+    return result
 
 
 @websocket_api.websocket_command(
@@ -43,41 +59,26 @@ async def websocket_enhancement_preview(
         )
         return
 
-    audio_cache = domain_data.get("utterance_audio")
-    cached = audio_cache.get(sequence) if isinstance(audio_cache, dict) else None
-    if (
-        not isinstance(cached, tuple)
-        or len(cached) != 2
-        or not isinstance(cached[0], bytes)
-        or not isinstance(cached[1], int)
-    ):
+    history = get_decision_history(hass)
+    entity = live_result.get("stt_entity_id")
+    clip = history.review_audio_for_turn(sequence, entity) if history else None
+    if history is None or clip is None:
         connection.send_error(
-            msg["id"], "audio_unavailable", "The live-test audio is no longer cached"
+            msg["id"], "audio_unavailable", "No review audio was retained for this test"
         )
         return
 
-    pcm_data, sample_rate = cached
-    basic_started = perf_counter()
-    basic_pcm = await hass.async_add_executor_job(
-        enhance_speech_pcm, pcm_data, sample_rate
-    )
-    basic_seconds = perf_counter() - basic_started
-
-    result = await hass.async_add_executor_job(
-        build_comparison_preview,
-        pcm_data,
-        basic_pcm,
-        sample_rate,
-        basic_seconds,
-    )
-    result["comparison_metrics"] = {
-        "original": await hass.async_add_executor_job(
-            audio_quality_metrics, pcm_data, sample_rate
-        ),
-        "basic": await hass.async_add_executor_job(
-            audio_quality_metrics, basic_pcm, sample_rate
-        ),
-    }
+    try:
+        result = await hass.async_add_executor_job(_preview, clip)
+    except ValueError:
+        connection.send_error(msg["id"], "audio_unavailable", "Invalid review audio")
+        return
+    if (domain_data.get("live_test_result") is not live_result
+            or history.review_audio_for_turn(sequence, entity) != clip):
+        connection.send_error(
+            msg["id"], "audio_unavailable", "The live-test audio is no longer available"
+        )
+        return
     connection.send_result(msg["id"], result)
 
 

@@ -1,4 +1,5 @@
 """Retention affects review copies only, including across restart and late events."""
+import asyncio
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -135,3 +136,67 @@ async def test_silent_store_failure_does_not_acknowledge_privacy_change(hass, ha
     reloaded = DecisionHistory(hass)
     await reloaded.async_load()
     assert not reloaded.review_audio_ids()
+
+
+async def test_live_preview_shares_review_retention_and_discards_transient_pcm(
+    hass, hass_ws_client,
+):
+    await _setup_integration(hass)
+    domain = hass.data[DOMAIN]
+    client = await hass_ws_client(hass)
+
+    async def record_live(seq):
+        domain["utterance_audio"] = {seq: (b"\x01\x00" * 16000, 16000)}
+        domain["live_test_result"] = {
+            "utterance_sequence": seq, "stt_entity_id": "stt.speaker_recognition",
+        }
+        hass.bus.async_fire("speaker_recognition_detected", _event_data(seq))
+        await hass.async_block_till_done()
+        assert not domain["utterance_audio"]
+
+    await record_live(7)
+    preview = await _call(client, "enhancement_preview", utterance_sequence=7)
+    assert preview["result"]["original_wav_base64"]
+    clear = await _call(client, "clear_review_audio", confirm=True)
+    assert clear["result"]["removed"] == 1
+    denied = await _call(client, "enhancement_preview", utterance_sequence=7)
+    assert denied["error"]["code"] == "audio_unavailable"
+    assert (await _call(client, "configure_review_audio", enabled=False,
+                        max_clips=10, max_days=0))["success"]
+    await record_live(8)
+    denied = await _call(client, "enhancement_preview", utterance_sequence=8)
+    assert denied["error"]["code"] == "audio_unavailable"
+
+
+async def test_clearing_during_a_live_preview_prevents_late_playback(
+    hass, hass_ws_client, monkeypatch,
+):
+    from custom_components.speaker_recognition import enhancement_websocket
+
+    await _setup_integration(hass)
+    domain = hass.data[DOMAIN]
+    history = get_decision_history(hass)
+    _decision(hass, history, 3)
+    domain["live_test_result"] = {
+        "utterance_sequence": 3, "stt_entity_id": "stt.speaker_recognition",
+    }
+    previewer, admin = await hass_ws_client(hass), await hass_ws_client(hass)
+    processing, release = asyncio.Event(), asyncio.Event()
+    add_job = hass.async_add_executor_job
+
+    async def delayed_job(target, *args):
+        if target is enhancement_websocket._preview:
+            processing.set()
+            await release.wait()
+            return {"original_wav_base64": "should-not-be-sent"}
+        return await add_job(target, *args)
+
+    monkeypatch.setattr(hass, "async_add_executor_job", delayed_job)
+    task = asyncio.create_task(_call(previewer, "enhancement_preview", utterance_sequence=3))
+    try:
+        async with asyncio.timeout(5):
+            await processing.wait()
+            assert (await _call(admin, "clear_review_audio", confirm=True))["success"]
+    finally:
+        release.set()
+    assert (await task)["error"]["code"] == "audio_unavailable"

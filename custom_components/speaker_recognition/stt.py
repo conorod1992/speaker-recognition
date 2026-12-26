@@ -279,7 +279,7 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
             if enrollment_turn_claimed:
                 retire_satellite_turn(self.hass, enrollment_turn_claimed)
             return SpeechResult(None, SpeechResultState.ERROR)
-        enrollment_audio: tuple[bytes, int] | None = None
+        prepared_audio: tuple[bytes, int] | None = None
         live_test_claimed = False
         if not enrollment_turn_claimed:
             live_test_claimed = claim_live_test_turn(self.hass, utterance_sequence)
@@ -329,7 +329,7 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
                 )
 
         async def recognize_speaker(audio_data: bytes):
-            nonlocal recognition_seconds, preparation_seconds, insufficient_speech, enrollment_audio
+            nonlocal recognition_seconds, preparation_seconds, insufficient_speech, prepared_audio
             nonlocal audio_seconds, recognition_completed_at, recognition_started_at
             recognition_started_at = perf_counter()
             try:
@@ -363,17 +363,10 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
                     preparation_seconds,
                     utterance_sequence,
                 )
-                if enrollment_turn_claimed:
-                    # Recognition can finish before STT returns an error. Hold
-                    # this turn locally until the final STT result is known.
-                    enrollment_audio = (pcm_audio, sample_rate)
-                    return None
-                audio_cache = domain_data.setdefault("utterance_audio", {})
-                audio_cache[utterance_sequence] = (pcm_audio, sample_rate)
-                for old_sequence in sorted(audio_cache)[:-8]:
-                    audio_cache.pop(old_sequence, None)
-
-                if recognition is None:
+                # Neither prompt nor review audio should outlive a failed
+                # transcription, even when recognition completes first.
+                prepared_audio = (pcm_audio, sample_rate)
+                if enrollment_turn_claimed or recognition is None:
                     return None
 
                 try:
@@ -412,13 +405,16 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
                 # recognition or enrollment on a successful early return.
                 accept_early_return=lambda stt_result: (
                     stt_result.result == SpeechResultState.SUCCESS
+                    and bool((stt_result.text or "").strip())
                 ),
             )
-            if (enrollment_turn_claimed and result.result == SpeechResultState.SUCCESS
-                    and enrollment_audio is not None):
+            if result.result != SpeechResultState.SUCCESS or not (result.text or "").strip():
+                prepared_audio = None
+                recognition_result = None
+            elif enrollment_turn_claimed and prepared_audio is not None:
                 try:
                     await async_capture_claimed_satellite_sample(
-                        self.hass, enrollment_turn_claimed, utterance_sequence, *enrollment_audio
+                        self.hass, enrollment_turn_claimed, utterance_sequence, *prepared_audio
                     )
                 except (ValueError, OSError) as exc:
                     _LOGGER.warning("Unable to stage satellite sample (%s)", type(exc).__name__)
@@ -430,7 +426,12 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
         if stt_completed_at is not None and recognition_completed_at is not None:
             added_latency_seconds = max(0.0, recognition_completed_at - stt_completed_at)
 
-        prepared_audio = domain_data.get("utterance_audio", {}).get(utterance_sequence)
+        if prepared_audio is not None and not enrollment_turn_claimed:
+            # Hand off only to the same turn's event listeners.
+            audio_cache = domain_data.setdefault("utterance_audio", {})
+            audio_cache[utterance_sequence] = prepared_audio
+            for old_sequence in sorted(audio_cache)[:-8]:
+                audio_cache.pop(old_sequence, None)
         whisper_pending = bool(
             recognition is not None and not enrollment_turn_claimed
             and not insufficient_speech and prepared_audio

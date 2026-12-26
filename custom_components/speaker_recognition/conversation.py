@@ -426,7 +426,7 @@ class SpeakerRecognitionConversationEntity(
             )
         except TemplateError as err:
             # The turn matters more than the note.
-            _LOGGER.warning("Could not render the speaker note: %s", err)
+            _LOGGER.warning("Could not render the speaker note (%s)", type(err).__name__)
             return user_input
 
         if not (note := note.strip()):
