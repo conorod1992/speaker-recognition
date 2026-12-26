@@ -15,7 +15,7 @@ pytestmark = pytest.mark.asyncio
 def _decision(hass, history, seq):
     domain = hass.data[DOMAIN]
     domain["utterance_sequence"] = seq
-    domain.setdefault("utterance_audio", {})[seq] = (b"\\x01\\x00" * 16000, 16000)
+    domain.setdefault("utterance_audio", {})[seq] = (b"\x01\x00" * 16000, 16000)
     return history.record_event(_event_data(seq))
 
 
@@ -108,3 +108,30 @@ async def test_privacy_commands_admin_only_and_strictly_bounded(
     for count, days in [(0, 0), (11, 0), (1, -1), (1, 3651), (True, 1)]:
         result = await _call(client, "configure_review_audio", enabled=True, max_clips=count, max_days=days)
         assert not result["success"]
+
+
+@pytest.mark.parametrize("event", ["clear", "disable", "enable"])
+async def test_silent_store_failure_does_not_acknowledge_privacy_change(hass, hass_ws_client, event):
+    """A read-only disk must not produce a successful privacy confirmation."""
+    await _setup_integration(hass)
+    history = get_decision_history(hass)
+    client = await hass_ws_client(hass)
+    ident = _decision(hass, history, 9)
+    initial = await _call(client, "configure_review_audio", enabled=event != "enable",
+                          max_clips=10, max_days=0)
+    assert initial["success"]
+    store = history._audio_store
+    with patch.object(type(store), "async_save", return_value=None):
+        if event == "clear":
+            result = await _call(client, "clear_review_audio", confirm=True)
+        else:
+            result = await _call(client, "configure_review_audio", enabled=event == "enable",
+                                 max_clips=10, max_days=0)
+    assert result["error"]["code"] == "save_failed"
+    assert not history.review_audio_for_decision(ident)
+    if event != "clear":
+        assert not history.retention_settings()["enabled"]
+    assert (await _call(client, "clear_review_audio", confirm=True))["success"]
+    reloaded = DecisionHistory(hass)
+    await reloaded.async_load()
+    assert not reloaded.review_audio_ids()

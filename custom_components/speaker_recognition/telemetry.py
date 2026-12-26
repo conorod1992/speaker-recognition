@@ -101,7 +101,8 @@ class DecisionHistory:
         self._cancel_expiry = None
         self._cleared_through = -1
         self._audio_store = Store[dict[str, Any]](
-            hass, _AUDIO_STORAGE_VERSION, _AUDIO_STORAGE_KEY, private=True, atomic_writes=True
+            hass, _AUDIO_STORAGE_VERSION, _AUDIO_STORAGE_KEY, private=True, atomic_writes=True,
+            serialize_in_event_loop=False,
         )
         self._records: list[dict[str, Any]] = []
         self._review_audio: list[dict[str, Any]] = []
@@ -173,11 +174,26 @@ class DecisionHistory:
 
     def _schedule_audio_save(self) -> None:
         """Persist only the small rolling playable-audio queue."""
-        self._audio_store.async_delay_save(self._audio_payload, _SAVE_DELAY)
+        snapshot = self._audio_payload()
+        self._audio_store.async_delay_save(lambda: snapshot, _SAVE_DELAY)
         self._schedule_expiry()
 
     def _audio_payload(self) -> dict:
         return {"clips": list(self._review_audio), "retention": asdict(self._retention)}
+
+    async def _save_retention(self) -> None:
+        """Verify the requested removal. HA Store logs some write failures."""
+        payload = self._audio_payload()
+        await self._audio_store.async_save(payload)
+        stored = await self._audio_store.async_load()
+        # A new turn may have arrived while saving. Only previously removed
+        # recordings and a different policy would violate this operation.
+        allowed = {clip["decision_id"] for clip in payload["clips"] + self._review_audio}
+        if (not isinstance(stored, dict) or stored.get("retention") != payload["retention"]
+                or not isinstance(stored.get("clips"), list)
+                or any(not isinstance(clip, dict) or clip.get("decision_id") not in allowed
+                       for clip in stored["clips"])):
+            raise OSError("Unverified review audio settings")
 
     def _expires_at(self, clip: dict) -> datetime:
         try:
@@ -217,7 +233,10 @@ class DecisionHistory:
         async with self._privacy_lock:
             self._cancel_expiry = None
             if self._prune_audio():
-                await self._audio_store.async_save(self._audio_payload())
+                try:
+                    await self._save_retention()
+                except OSError:
+                    self._schedule_audio_save()
             self._schedule_expiry()
 
     def _check_expiry(self) -> None:
@@ -249,7 +268,19 @@ class DecisionHistory:
             self._prune_audio()
             removed = before - len(self._review_audio)
             self._schedule_expiry()
-            await self._audio_store.async_save(self._audio_payload())
+            try:
+                await self._save_retention()
+            except OSError:
+                # A failed enable must not restart collection. A failed
+                # clear/disable still takes effect in memory immediately.
+                if was_disabled and self._retention.enabled:
+                    self._retention = ReviewRetention(
+                        enabled=False, max_days=self._retention.max_days,
+                        max_clips=self._retention.max_clips,
+                    )
+                    self._review_audio.clear()
+                self._schedule_audio_save()
+                raise
             return {**self.retention_settings(), "removed": removed}
 
     @staticmethod
