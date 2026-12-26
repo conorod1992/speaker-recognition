@@ -9,7 +9,6 @@ from dotenv import load_dotenv
 
 warnings.filterwarnings("ignore", category=UserWarning, module="webrtcvad")
 
-from speaker_recognition.api import app  # noqa: E402
 from speaker_recognition.const import (  # noqa: E402
     DEFAULT_ACCESS_LOG,
     DEFAULT_ALLOW_INSECURE_REMOTE,
@@ -32,8 +31,6 @@ from speaker_recognition.const import (  # noqa: E402
 )
 from speaker_recognition.logging_config import configure_logging  # noqa: E402
 from speaker_recognition.models import config  # noqa: E402
-from speaker_recognition.recognizer import recognizer  # noqa: E402
-from speaker_recognition.shadow import shadow_service  # noqa: E402
 
 load_dotenv()
 cli = typer.Typer(name="speaker-recognition", help="Speaker Recognition Service")
@@ -115,10 +112,15 @@ def serve(
     config.api_token = api_token
     config.allow_insecure_remote = allow_insecure_remote
 
-    recognizer.embeddings_directory = config.embeddings_directory
-    shadow_service.configure(config)
-
     configure_logging(config.log_level)
+
+    # Importing the service initializes the engine and recovers its journal.
+    # Resolve CLI/environment options first so ./embeddings is never opened
+    # when the user chose another directory (or only requested --help).
+    from speaker_recognition.api import app
+    from speaker_recognition.shadow import shadow_service
+
+    shadow_service.configure(config)
 
     _LOGGER.info("Starting Speaker Recognition Service...")
     _LOGGER.info("Host: %s", config.host)

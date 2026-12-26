@@ -272,7 +272,7 @@ def enrollment_quality(request: TrainingRequest) -> EnrollmentQualityResult:
 @app.post(
     "/train",
     response_model=TrainingResult,
-    responses={400: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
+    responses={400: {"model": ErrorResponse}, 409: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
     tags=["Training"],
 )
 def train(request: TrainingRequest) -> TrainingResult:
@@ -389,6 +389,7 @@ def sync_shadow_profiles(request: ProfileSyncRequest) -> ProfileSyncResult:
     response_model=RecognitionResult,
     responses={
         400: {"model": ErrorResponse},
+        409: {"model": ErrorResponse},
         503: {"model": ErrorResponse},
         500: {"model": ErrorResponse},
     },

@@ -184,3 +184,17 @@ def test_readme_profile_api_examples_follow_the_request_schema() -> None:
     compile(client, "README.md", "exec")
     assert 'result.user_id if result.accepted else "Unknown"' in client
     assert "result.confidence:.2%" not in client
+
+
+def test_wheel_discovers_only_the_public_package():
+    """The separate Supervisor copy is an image build input."""
+    import json
+    from setuptools import find_namespace_packages
+
+    config = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    find = config.split("[tool.setuptools.packages.find]", 1)[1]
+    include = json.loads(next(line.split("=", 1)[1] for line in find.splitlines()
+                              if line.startswith("include = ")))
+    packages = find_namespace_packages(where=str(ROOT), include=include)
+    assert "speaker_recognition" in packages
+    assert all(package.split(".")[0] == "speaker_recognition" for package in packages)

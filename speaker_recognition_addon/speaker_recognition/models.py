@@ -2,7 +2,7 @@
 
 from typing import Optional
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from speaker_recognition.const import (
     DEFAULT_ACCESS_LOG,
@@ -71,6 +71,14 @@ class VoiceSample(BaseModel):
     user: str = Field(..., min_length=1, max_length=256, description="User identifier")
     audio: AudioInput = Field(..., description="Audio input for voice sample")
 
+    @field_validator("user")
+    @classmethod
+    def validate_profile_id(cls, user: str) -> str:
+        """A trainable identity must also be addressable by profile sync."""
+        if not user.strip() or user != user.strip():
+            raise ValueError("Invalid profile ID")
+        return user
+
 
 class ProfileTransaction(BaseModel):
     """Compare-and-set for a single profile. Null means create only."""
@@ -84,6 +92,8 @@ class ProfileTransaction(BaseModel):
 class TrainingRequest(BaseModel):
     """Training request data model."""
 
+    # A misspelled precondition must never become an unconditional write.
+    model_config = ConfigDict(extra="forbid")
     transaction: Optional[ProfileTransaction] = None
     voice_samples: list[VoiceSample] = Field(
         ...,
@@ -219,6 +229,7 @@ class ProfileSyncResult(BaseModel):
 class RecognitionRequest(BaseModel):
     """Recognition request data model."""
 
+    model_config = ConfigDict(extra="forbid")
     acceptance_thresholds: Optional[AcceptanceThresholds] = None
     profile_revisions: Optional[dict[str, str]] = Field(None, max_length=256)
 

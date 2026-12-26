@@ -644,13 +644,15 @@ class SpeakerRecognizer:
 
     def score(self, request: RecognitionRequest) -> RecognitionScores:
         """Return raw speaker scores before applying acceptance thresholds."""
-        if not self._is_trained or not self._reference_embeddings:
-            raise RuntimeError("Model not trained")
+        # A scoped caller needs a specific signal even when a service
+        # restart lost every profile. HA can then reconcile in the background.
         scope = request.profile_revisions
         if scope is not None and (
             not scope or any(self._revisions.get(user) != revision for user, revision in scope.items())
         ):
             raise RevisionConflict("Recognition roster has changed")
+        if not self._is_trained or not self._reference_embeddings:
+            raise RuntimeError("Model not trained")
         chunk_embedding = self._normalize_embedding(self._embed_audio(request.audio))
         expected_dimension = next(iter(self._reference_embeddings.values())).size
         if chunk_embedding.size != expected_dimension:
