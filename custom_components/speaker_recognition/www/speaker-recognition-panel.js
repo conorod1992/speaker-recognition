@@ -154,7 +154,9 @@ class SpeakerRecognitionPanel extends HTMLElement {
 
   _readyIndexes() {
     const unavailable = this._unavailableIndexes();
-    return this._stagedIndexes().filter(index => !unavailable.includes(index));
+    const quality = this._status?.enrollment_quality?.[this._userId]?.samples || {};
+    return this._stagedIndexes().filter(index => !unavailable.includes(index))
+      .filter(index => quality[index]?.assessment !== "insufficient_speech");
   }
 
   _nextIncompleteSample(afterIndex = -1) {
@@ -835,13 +837,12 @@ class SpeakerRecognitionPanel extends HTMLElement {
     // Replacements share draft slot zero. Their original phrase can be different.
     const prompt = replacing ? clips.find(item => item.index === this._replacementIndex)?.prompt_index ?? 0 : this._sampleIndex;
     const phrase = s?.phrases?.[prompt] || "";
-    const quality = s?.enrollment_quality?.[this._userId]?.samples || {};
+    const ready = this._readyIndexes();
     const unavailable = this._unavailableIndexes();
     const missingPromotions = !replacing && s?.unavailable_promotions?.includes(this._userId);
     const missingMessage = replacing ? "The replacement recording is unavailable." :
       `Missing audio for ${unavailable.length === 1 ? "phrase" : "phrases"} ${unavailable.map(i => Number(i) + 1).join(", ")}.`;
-    const invalidDraft = unavailable.length || missingPromotions ||
-      staged.some(index => quality[index]?.assessment === "insufficient_speech");
+    const invalidDraft = missingPromotions || ready.length !== staged.length;
     const micAvailable = this._canUseMicrophone();
     const restoreError = s?.training_errors?.[this._userId];
     const progress = s?.training_status;
@@ -878,7 +879,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
         .message { padding:12px; margin-top:12px; background:var(--secondary-background-color); border-radius:8px; }
         .samples { display:flex; gap:6px; flex-wrap:wrap; margin:12px 0; }
         .sample { padding:6px 9px; border-radius:999px; background:var(--secondary-background-color); }
-        .sample.done { outline:2px solid var(--primary-color); }
+        .sample.done { color:var(--primary-text-color); background:var(--card-background-color); outline:2px solid var(--primary-color); }
         .warning { color:var(--warning-color, #e67e22); }
         .result { margin-top:16px; padding:16px; border-radius:8px; background:var(--secondary-background-color); }
         .result.success { border-left:4px solid var(--success-color, #43a047); }
@@ -921,7 +922,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
             ${clips.length && s.versioned_profiles !== false && !staged.length && !replacing ? `<label>Replace one profile recording <select id="replaceSampleSelect" ${this._busy ? "disabled" : ""}><option value="">Choose a recording</option>${clips.map(clip => `<option value="${Number(clip.index)}">${Number(clip.index) + 1}. ${this._escape(clip.promoted ? "Confirmed Assist recording" : clip.phrase || "Recording")}</option>`).join("")}</select></label>` : ""}
             ${replacing
               ? `<p><strong>Replacing recording ${this._replacementIndex + 1}</strong> ${staged.length ? "" : '<button class="secondary" id="cancelReplaceBtn">Cancel replacement</button>'}</p>`
-              : `<div class="samples">${s.phrases.map((_, i) => `<button class="sample ${staged.includes(i) && !unavailable.includes(i) ? "done" : "secondary"}" data-sample="${i}">${i + 1}${unavailable.includes(i) ? " !" : staged.includes(i) ? " ✓" : ""}</button>`).join("")}</div>`}
+              : `<div class="samples">${s.phrases.map((_, i) => `<button class="sample ${ready.includes(i) ? "done" : "secondary"}" data-sample="${i}">${i + 1}${staged.includes(i) && !ready.includes(i) ? " !" : ready.includes(i) ? " ✓" : ""}</button>`).join("")}</div>`}
             <div class="phrase"><strong>${replacing ? "Replacement phrase" : `Phrase ${this._sampleIndex + 1}`}</strong><br>${this._escape(phrase)}</div>
             <label>Import WAV <input type="file" id="importEnrollmentWav" accept=".wav,audio/wav" ${this._busy || this._recordingPending || this._recording ? "disabled" : ""}></label>
             <h3>Record with this device</h3>

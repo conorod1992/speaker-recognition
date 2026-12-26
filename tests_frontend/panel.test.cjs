@@ -795,6 +795,7 @@ test("offline media is visible, excluded from ready counts and recoverable", t =
   assert.match(button.title, /unavailable/i);
   assert.doesNotMatch(button.textContent, /\u2713/);
   assert.match(p.shadowRoot.querySelector(".sampleProgress").textContent, /4 of 5/);
+  assert.doesNotMatch(p.shadowRoot.querySelector("#selectedEnrollmentStatus").textContent, /ready to update/i);
   assert.equal(p._nextIncompleteSample(-1), 1);
   assert.ok(p.shadowRoot.querySelector("#commitBtn").disabled);
   assert.ok(!p.shadowRoot.querySelector("#discardStagedBtn").disabled);
@@ -808,4 +809,34 @@ test("offline media is visible, excluded from ready counts and recoverable", t =
   assert.ok(p.shadowRoot.querySelector("#trainPromotedBtn").disabled);
   assert.ok(!p.shadowRoot.querySelector("#discardPromotedBtn").disabled);
   assert.match(p.shadowRoot.textContent, /restore media access/i);
+});
+
+test("training guidance never reports an unusable or missing take as ready", t => {
+  const { p } = setup(t);
+  p._status.staged = { alice: [0, 1, 2, 3, 4, 5] };
+  p._status.enrollment_quality = { alice: { state: "ready", samples: {
+    1: { assessment: "insufficient_speech" }
+  } } };
+  p._render();
+  const status = () => p.shadowRoot.querySelector("#selectedEnrollmentStatus").textContent;
+  assert.ok(p.shadowRoot.querySelector("#commitBtn").disabled);
+  assert.doesNotMatch(status(), /ready to update/i);
+  assert.match(status(), /record again|retake/i);
+  assert.equal(p._nextIncompleteSample(0), 1);
+  assert.match(p.shadowRoot.querySelector('[data-sample="1"]').title, /retake/i);
+  assert.match(p.shadowRoot.querySelector(".sampleProgress").textContent, /5 recordings ready/);
+  p._status.staged = { alice: [0] };
+  p._status.unavailable_drafts = { alice: [0] };
+  p._replacementIndex = 3;
+  p._render();
+  assert.doesNotMatch(status(), /train to apply/i);
+  assert.match(status(), /unavailable/i);
+  p._status.unavailable_drafts = {};
+  p._status.enrollment_quality.alice.samples = { 0: { assessment: "insufficient_speech" } };
+  p._render();
+  assert.doesNotMatch(status(), /train to apply/i);
+  assert.match(status(), /retake/i);
+  p._status.enrollment_quality.alice.samples = {};
+  p._render();
+  assert.match(status(), /train to apply/i);
 });

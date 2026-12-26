@@ -380,9 +380,8 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
       .sampleProgress { display:flex; justify-content:space-between; gap:12px; margin:18px 0 5px; align-items:baseline; }
       .sampleProgress span { color:var(--secondary-text-color); }
       .samples { margin-top:8px !important; }
-      .sample { min-width:34px; transition:background .12s ease, outline-color .12s ease; }
+      .sample { min-width:34px; transition:outline-color .12s ease; }
       .sample.active { outline:2px solid var(--primary-color); outline-offset:2px; }
-      .sample.done { background:var(--card-background-color); }
       .sample.done:not(.active) { outline:1px solid var(--primary-color); }
       .phrase { margin-top:14px; }
       .phrase strong { display:block; margin-bottom:4px; font-size:.82rem; text-transform:uppercase; letter-spacing:.04em; color:var(--secondary-text-color); }
@@ -443,6 +442,7 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
 
     const staged = this._readyIndexes();
     const unavailable = this._unavailableIndexes();
+    const saved = this._stagedIndexes();
     const minimum = Number(this._status.minimum_samples || 5);
     const total = (this._status.phrases || []).length;
     const configured = (this._status.enrolled_users || []).includes(this._userId);
@@ -457,7 +457,7 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     if (samples) {
       const progress = document.createElement("div");
       progress.className = "sampleProgress";
-      const count = configured && !staged.length && !unavailable.length ? "Optional full retraining" :
+      const count = configured && !saved.length ? "Optional full retraining" :
         remaining ? `${staged.length} of ${minimum} recordings ready` : `${staged.length} recordings ready`;
       progress.innerHTML = `<strong>Training phrases</strong><span>${count}</span>`;
       samples.insertAdjacentElement("beforebegin", progress);
@@ -469,7 +469,10 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
           ? `Phrase ${index + 1}: recording unavailable`
           : staged.includes(index)
           ? `Phrase ${index + 1}: recording ready`
+          : saved.includes(index)
+          ? `Phrase ${index + 1}: retake needed`
           : `Phrase ${index + 1}: not recorded`;
+        button.setAttribute("aria-label", button.title);
       }
     }
 
@@ -486,7 +489,9 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
       commit.textContent = replacing ? "Train with replacement" : configured ? "Update voice profile" : "Create voice profile";
       const guidance = commit.nextElementSibling;
       if (guidance && !replacing) {
-        guidance.textContent = configured && !staged.length && !unavailable.length
+        guidance.textContent = saved.length !== staged.length
+          ? "Resolve the marked recordings before training."
+          : configured && !saved.length
           ? `For a full update, record at least ${minimum} phrases.`
           : remaining
           ? `${remaining} more recording${remaining === 1 ? "" : "s"} needed.`

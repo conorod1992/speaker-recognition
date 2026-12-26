@@ -352,13 +352,17 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     const label = updating ? "Checking voice profile status" : enrolled ? "✓ Voice profile active" :
       configured ? "Voice profile paused" : "No voice profile yet";
     const title = `<strong class="profileChip${enrolled && !updating ? " ready" : ""}">${label}</strong>`;
-    const staged = this._stagedIndexes();
+    const staged = this._readyIndexes();
+    const unavailable = this._unavailableIndexes().length > 0;
+    const needsRetake = this._stagedIndexes().length > staged.length;
     if (this._replacementIndex != null) {
+      const replacement = unavailable ? "The replacement recording is unavailable." :
+        needsRetake ? "Retake the replacement with clearer speech." :
+        staged.includes(0) ? "Replacement saved as a draft. Train to apply this one change." :
+        "Record or import one replacement.";
       return `<div class="result" id="selectedEnrollmentStatus">
         ${title}
-        <p>Recording ${Number(this._replacementIndex) + 1} · ${staged.includes(0)
-          ? "Replacement saved as a draft. Train to apply this one change."
-          : "Record or import one replacement."}</p>
+        <p>Recording ${Number(this._replacementIndex) + 1} · ${replacement}</p>
       </div>`;
     }
     const minimum = Number(this._status.minimum_samples || 5);
@@ -368,6 +372,12 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     let guidance;
     if (updating) {
       guidance = "Your draft can be resumed once the backend confirms the result.";
+    } else if (unavailable || this._status.unavailable_promotions?.includes(this._userId)) {
+      guidance = "Some saved recordings are unavailable. Check the message below.";
+    } else if (needsRetake) {
+      guidance = "Retake the marked phrases with clearer speech before training.";
+    } else if (this._trainingBlocked()) {
+      guidance = "Wait for the other profile update to finish.";
     } else if (ready) {
       guidance = `Ready to ${configured ? "update" : "create"} this voice profile.`;
     } else if (staged.length) {
