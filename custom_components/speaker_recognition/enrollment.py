@@ -389,6 +389,11 @@ async def async_stage_pcm_sample(
     from .enrollment_quality import schedule_quality_analysis
 
     schedule_quality_analysis(hass, user_id)
+    return await hass.async_add_executor_job(_sample_levels, pcm_data, sample_rate, media_id)
+
+
+def _sample_levels(pcm_data: bytes, sample_rate: int, media_id: str) -> dict:
+    """Scan potentially long enrollment audio outside HA's event loop."""
     samples = array("h")
     samples.frombytes(pcm_data[: len(pcm_data) - (len(pcm_data) % 2)])
     if sys.byteorder != "little":

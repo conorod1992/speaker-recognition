@@ -165,3 +165,22 @@ def test_harness_compatibility_constraint_is_scoped_to_affected_version() -> Non
         assert text.index(setting) < text.index("python -m pip install")
     probe = (workflows / "real-ha.yml").read_text(encoding="utf-8")
     assert """inputs.release_gate && '["stable"]'""" in probe
+
+
+def test_readme_profile_api_examples_follow_the_request_schema() -> None:
+    import json
+    from speaker_recognition.models import ProfileSyncRequest, TrainingRequest
+
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    def example(section: str, language: str) -> str:
+        return readme.split(section, 1)[1].split(f"```{language}\n", 1)[1].split("```", 1)[0]
+
+    training = TrainingRequest.model_validate_json(example("## `POST /train`", "json"))
+    assert training.transaction and training.transaction.expected_revision is None
+    assert len({row.audio.audio_data for row in training.voice_samples}) >= 3
+    sync = ProfileSyncRequest.model_validate(json.loads(example("## `POST /profiles/sync`", "json")))
+    assert sync.desired_users == ["Alice"] and "Bob" in (sync.remove_revisions or {})
+    client = example("# Python client", "python")
+    compile(client, "README.md", "exec")
+    assert 'result.user_id if result.accepted else "Unknown"' in client
+    assert "result.confidence:.2%" not in client

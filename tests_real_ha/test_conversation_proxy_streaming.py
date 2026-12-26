@@ -201,7 +201,7 @@ async def _setup_proxy(
     await hass.data[tts.DATA_COMPONENT].async_add_entities([StreamingTts()])
 
     main_entry = MockConfigEntry(
-        domain=DOMAIN, data={CONF_ENTRY_TYPE: ENTRY_TYPE_MAIN}, version=2
+        domain=DOMAIN, data={CONF_ENTRY_TYPE: ENTRY_TYPE_MAIN}, version=2, minor_version=0
     )
     main_entry.add_to_hass(hass)
     proxy_entry = MockConfigEntry(
@@ -214,6 +214,7 @@ async def _setup_proxy(
         },
         options=options or {},
         version=2,
+        minor_version=0,
     )
     proxy_entry.add_to_hass(hass)
 
@@ -712,6 +713,7 @@ async def test_speaker_note_options_are_offered_and_saved(hass: HomeAssistant) -
     entry.mock_state(hass, ConfigEntryState.LOADED)
 
     result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert result["type"] is FlowResultType.FORM, result
     assert result["step_id"] == "conversation_options"
     fields = {str(key) for key in result["data_schema"].schema}
     assert {CONF_SPEAKER_NOTE_ENABLED, CONF_SPEAKER_NOTE_TEMPLATE} <= fields

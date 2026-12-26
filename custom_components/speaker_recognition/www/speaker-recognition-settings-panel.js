@@ -307,7 +307,8 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
   }
 
   _cardByHeading(wrap, heading) {
-    return [...wrap.querySelectorAll(":scope > .card")].find(card => {
+    return Array.from(wrap.children).find(card => {
+      if (!card.classList.contains("card")) return false;
       const title = card.querySelector("h2");
       return title && title.textContent.trim() === heading;
     }) || null;
@@ -363,7 +364,6 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
         border-radius:10px;
         background:var(--secondary-background-color);
       }
-      .profileSummaryChips { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
       .profileChip {
         display:inline-flex;
         align-items:center;
@@ -421,8 +421,9 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
         :host { padding:12px !important; }
         .wrap { max-width:none !important; }
         .card { padding:16px !important; }
-        .panelTabs { margin-left:-2px; margin-right:-2px; }
-        .panelTab { min-width:105px; }
+        .panelTabs { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); }
+        .panelTab { min-width:0; min-height:44px; padding:8px; white-space:normal; overflow-wrap:anywhere; }
+        .panelTab:last-child:nth-child(odd) { grid-column:1 / -1; }
         select { width:100%; min-width:0 !important; max-width:100% !important; }
         .row { align-items:stretch !important; }
         .row > button { flex:0 0 auto; }
@@ -444,31 +445,18 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     const minimum = Number(this._status.minimum_samples || 5);
     const total = (this._status.phrases || []).length;
     const configured = (this._status.enrolled_users || []).includes(this._userId);
-    const enrolled = !this._trainingBlocked() && (this._status.backend_profiles || []).includes(this._userId);
     const replacing = this._replacementIndex != null;
-    const remaining = Math.max(0, (replacing ? 1 : minimum) - staged.length);
+    const remaining = Math.max(0, minimum - staged.length);
 
+    // Keep the shared status, including pending receipts and paused profiles.
     const existingStatus = card.querySelector("#selectedEnrollmentStatus");
-    if (existingStatus) {
-      existingStatus.className = "profileSummary";
-      existingStatus.innerHTML = `
-        <div class="profileSummaryChips">
-          <span class="profileChip ${enrolled ? "ready" : ""}">${enrolled ? "✓ Voice profile active" : configured ? "Voice profile pending or unavailable" : "No voice profile yet"}</span>
-          ${staged.length ? `<span class="profileChip">Updating profile</span>` : ""}
-          <span class="profileChip ${remaining === 0 ? "ready" : ""}">${replacing ? (remaining ? "Replacement needed" : "Replacement staged") : `${staged.length} of ${minimum} needed`}</span>
-        </div>
-        <p class="muted">${enrolled
-          ? (staged.length
-            ? "Your recordings are saved as a draft. Choose Update when ready."
-            : `To replace this profile, record at least ${minimum} of the ${total} phrases below.`)
-          : (staged.length >= minimum ? "Enough recordings are ready to create this voice profile." : `Record at least ${minimum} of the ${total} phrases below.`)}</p>`;
-    }
+    if (existingStatus) existingStatus.className = "profileSummary";
 
     const samples = card.querySelector(".samples");
     if (samples) {
       const progress = document.createElement("div");
       progress.className = "sampleProgress";
-      progress.innerHTML = `<strong>Training phrases</strong><span>${staged.length} of ${minimum} needed</span>`;
+      progress.innerHTML = `<strong>Training phrases</strong><span>${staged.length} recorded · ${minimum} required</span>`;
       samples.insertAdjacentElement("beforebegin", progress);
       for (const button of samples.querySelectorAll("[data-sample]")) {
         const index = Number(button.dataset.sample);
@@ -490,7 +478,7 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     if (commit) {
       const actionRow = commit.closest(".row");
       if (actionRow) actionRow.classList.add("trainingAction");
-      commit.textContent = replacing ? "Train with replacement" : enrolled ? "Update voice profile" : "Create voice profile";
+      commit.textContent = replacing ? "Train with replacement" : configured ? "Update voice profile" : "Create voice profile";
       const guidance = commit.nextElementSibling;
       if (guidance && !replacing) {
         guidance.textContent = remaining

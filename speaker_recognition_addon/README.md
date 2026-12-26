@@ -93,6 +93,17 @@ The `/health` response includes `status`, `trained`, `enrolled_users`, and encod
 warm-up information. The profile fields let the integration restore recognition
 availability without retraining on each Home Assistant restart.
 
+Update the app before the integration and verify `profile_protocol` is 1.
+The `profile_revisions` map identifies committed profile versions. A busy
+snapshot cannot confirm whether training finished. HA retries from its saved
+media references after an interrupted request. Keep the embeddings and
+enrollment media together when backing up.
+
+To remove a paired voice use **Voices → Remove selected voice** in HA. Direct
+API clients should always pass `remove_revisions` with `desired_users` to
+`/profiles/sync`. An empty map preserves everything. Omitting the map requests
+legacy full-roster synchronization and can erase other profiles.
+
 ## Data persistence
 
 Speaker embeddings are stored in `/share/speaker_recognition/embeddings`.

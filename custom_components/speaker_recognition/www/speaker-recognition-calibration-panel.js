@@ -329,25 +329,44 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
 
   _renderEnrollmentStatus() {
     if (!this._status || !this._userId) return "";
-    const enrolled = (this._status.enrolled_users || []).includes(this._userId);
+    const configured = (this._status.enrolled_users || []).includes(this._userId);
+    const enrolled = configured && this._status.backend_loaded !== false &&
+      (this._status.backend_profiles || this._status.enrolled_users || []).includes(this._userId) &&
+      !this._status.profile_conflicts?.[this._userId];
+    const updating = this._trainingBlocked() &&
+      (!this._status.training_status?.user_id || this._status.training_status.user_id === this._userId);
+    const label = updating ? "Checking voice profile status" : enrolled ? "✓ Voice profile active" :
+      configured ? "Voice profile paused" : "No voice profile yet";
+    const title = `<strong class="profileChip${enrolled && !updating ? " ready" : ""}">${label}</strong>`;
     const staged = this._stagedIndexes();
+    if (this._replacementIndex != null) {
+      return `<div class="result" id="selectedEnrollmentStatus">
+        ${title}
+        <p>Recording ${Number(this._replacementIndex) + 1} · ${staged.includes(0)
+          ? "Replacement saved as a draft. Train to apply this one change."
+          : "Record or import one replacement."}</p>
+      </div>`;
+    }
     const minimum = Number(this._status.minimum_samples || 5);
     const total = (this._status.phrases || []).length;
     const remaining = Math.max(0, minimum - staged.length);
     const ready = staged.length >= minimum;
     let guidance;
-    if (ready) {
-      guidance = `Ready to ${enrolled ? "update" : "create"} this voice profile.`;
+    if (updating) {
+      guidance = "Your draft can be resumed once the backend confirms the result.";
+    } else if (ready) {
+      guidance = `Ready to ${configured ? "update" : "create"} this voice profile.`;
     } else if (staged.length) {
       guidance = `${remaining} more recording${remaining === 1 ? "" : "s"} needed.`;
+    } else if (configured && !enrolled) {
+      guidance = "Check the profile and backend status below before retraining.";
     } else {
       guidance = enrolled
-        ? `Your voice profile is active. Record at least ${minimum} of the ${total} phrases below if you want to replace it.`
+        ? `${this._status.versioned_profiles && this._status.profile_clips?.[this._userId]?.length ? "Replace one recording or record" : "Record"} at least ${minimum} of the ${total} phrases to retrain.`
         : `Record at least ${minimum} of the ${total} phrases below to create a voice profile.`;
     }
     return `<div class="result" id="selectedEnrollmentStatus">
-      <strong>${enrolled ? "✓ Voice profile active" : "No voice profile yet"}</strong>
-      <p>${staged.length} of ${minimum} recordings ready</p>
+      ${title}
       <p class="muted">${guidance}${enrolled && staged.length ? " Keep these recordings until training is confirmed. Voice matching may pause during the update." : ""}</p>
     </div>`;
   }
@@ -433,10 +452,10 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
       ["Unenrolled speakers accepted", "guest_accepts"],
       ["Wrong resident", "wrong_residents"],
       ["Resident missed", "resident_misses"],
-    ].map(([label, key]) => `<tr><th scope="row">${label}</th><td>${rate(data.recognition[key])}</td><td>${rate(data.application[key])}</td></tr>`).join("");
+    ].map(([label, key]) => `<tr><th scope="row">${label}</th><td data-label="Backend recognition">${rate(data.recognition[key])}</td><td data-label="Voice identity applied in Assist">${rate(data.application[key])}</td></tr>`).join("");
     const delays = data.latency.map(item => {
       const name = this._hass?.states?.[item.source]?.attributes?.friendly_name || item.source;
-      return `<tr><th scope="row">${this._escape(name)}</th><td>${Number(item.count)}</td><td>${Number(item.p50_ms)} ms</td><td>${Number(item.p95_ms)} ms</td></tr>`;
+      return `<tr><th scope="row">${this._escape(name)}</th><td data-label="Turns">${Number(item.count)}</td><td data-label="Median">${Number(item.p50_ms)} ms</td><td data-label="95th percentile">${Number(item.p95_ms)} ms</td></tr>`;
     }).join("");
     return `<details id="observedAssist">
       <summary>Observed performance over ${Number(data.turns)} Assist turns</summary>
@@ -549,6 +568,15 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
       #observedAssist table { width:100%; text-align:start; border-collapse:collapse; }
       #observedAssist th, #observedAssist td { padding:8px; text-align:start; border-bottom:1px solid var(--divider-color); }
       #observedAssist caption { font-weight:600; text-align:start; padding-block:8px; }
+      #observedAssist th { overflow-wrap:anywhere; }
+      @media (max-width: 580px) {
+        #observedAssist :is(table, caption, tbody, tr, th, td) { display:block; }
+        #observedAssist thead { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+        #observedAssist tr { margin-bottom:12px; }
+        #observedAssist th { background:var(--secondary-background-color); }
+        #observedAssist td { padding-block:6px; }
+        #observedAssist td::before { content:attr(data-label); display:block; font-size:.875rem; color:var(--secondary-text-color); }
+      }
       .reviewDecision { padding:14px 0; }
       .reviewDecisionTop { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; }
       .decisionTime { margin-left:9px; color:var(--secondary-text-color); font-size:.88rem; font-weight:400; }

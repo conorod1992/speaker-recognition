@@ -13,6 +13,8 @@ import urllib.request
 
 SAMPLE_RATE = 16000
 USER_ID = "acceptance-alice"
+OPERATION = "b" * 32
+SCOPE = {USER_ID: OPERATION}
 
 
 def _request(
@@ -71,6 +73,16 @@ def wait_healthy(base_url: str, token: str) -> dict:
     raise AssertionError(f"add-on never became healthy: {last_error}")
 
 
+def _training_payload(audio_dir: Path) -> dict:
+    return {
+        "transaction": {"operation_id": OPERATION, "expected_revision": None, "required_sample": 2},
+        "voice_samples": [
+            {"user": USER_ID, "audio": _audio_payload(audio_dir / f"train-{index}.pcm")}
+            for index in range(1, 4)
+        ],
+    }
+
+
 def initial_phase(base_url: str, token: str, audio_dir: Path) -> None:
     health = wait_healthy(base_url, token)
     assert health["trained"] is False
@@ -80,27 +92,10 @@ def initial_phase(base_url: str, token: str, audio_dir: Path) -> None:
     unauthorized = _request(base_url, "/health", expected_status=401)
     assert "authentication required" in unauthorized.get("detail", "").lower()
 
-    # Exercise the exact profile-sync shape used by the Home Assistant integration.
-    sync = _request(
-        base_url,
-        "/profiles/sync",
-        token=token,
-        payload={"desired_users": []},
-    )
-    assert sync == {"enrolled_users": [], "removed_users": []}
-
-    training_paths = [audio_dir / f"train-{index}.pcm" for index in range(1, 4)]
-    train = _request(
-        base_url,
-        "/train",
-        token=token,
-        payload={
-            "voice_samples": [
-                {"user": USER_ID, "audio": _audio_payload(path)}
-                for path in training_paths
-            ]
-        },
-    )
+    assert health["profile_protocol"] == 1
+    _request(base_url, "/profiles/sync", token=token, payload={}, expected_status=422)
+    train = _request(base_url, "/train", token=token, payload=_training_payload(audio_dir))
+    assert train["profile_revisions"] == SCOPE
     assert USER_ID in train["trained_users"]
     assert train["accepted_samples"][USER_ID] >= 3
 
@@ -108,7 +103,7 @@ def initial_phase(base_url: str, token: str, audio_dir: Path) -> None:
         base_url,
         "/recognize",
         token=token,
-        payload={"audio": _audio_payload(audio_dir / "recognize.pcm")},
+        payload={"audio": _audio_payload(audio_dir / "recognize.pcm"), "profile_revisions": SCOPE},
     )
     assert recognized["candidate_user_id"] == USER_ID
     assert recognized["accepted"] is True
@@ -123,12 +118,26 @@ def restart_phase(base_url: str, token: str, audio_dir: Path) -> None:
     health = wait_healthy(base_url, token)
     assert health["trained"] is True
     assert USER_ID in health["enrolled_users"]
+    assert health["profile_revisions"] == SCOPE
+
+    # A retry after restarting the service must return the original receipt.
+    payload = _training_payload(audio_dir)
+    replay = _request(base_url, "/train", token=token, payload=payload)
+    assert replay["profile_revisions"] == SCOPE
+    payload["transaction"]["operation_id"] = "c" * 32
+    _request(base_url, "/train", token=token, payload=payload, expected_status=409)
+    _request(base_url, "/profiles/sync", token=token, payload={
+        "desired_users": [], "remove_revisions": {USER_ID: "a" * 32},
+    }, expected_status=409)
+    unchanged = _request(base_url, "/profiles/sync", token=token,
+                         payload={"desired_users": [], "remove_revisions": {}})
+    assert unchanged == {"enrolled_users": [USER_ID], "removed_users": []}
 
     recognized = _request(
         base_url,
         "/recognize",
         token=token,
-        payload={"audio": _audio_payload(audio_dir / "recognize.pcm")},
+        payload={"audio": _audio_payload(audio_dir / "recognize.pcm"), "profile_revisions": SCOPE},
     )
     assert recognized["accepted"] is True
     assert recognized["user_id"] == USER_ID
@@ -137,10 +146,11 @@ def restart_phase(base_url: str, token: str, audio_dir: Path) -> None:
         base_url,
         "/profiles/sync",
         token=token,
-        payload={"desired_users": []},
+        payload={"desired_users": [], "remove_revisions": SCOPE},
     )
     assert USER_ID in removed["removed_users"]
     assert USER_ID not in removed["enrolled_users"]
+    assert not _request(base_url, "/health", token=token)["profile_revisions"]
 
 
 def main() -> None:

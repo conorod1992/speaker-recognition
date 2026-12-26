@@ -531,4 +531,49 @@ test("performance displays coverage, confidence intervals and safe device names"
   assert.match(report.textContent, /88 ms/);
   assert.match(report.textContent, /56\.1%|56\.2%/);
   assert.equal(report.querySelector("i"), null);
+  for (const table of report.querySelectorAll("table")) {
+    const headers = Array.from(table.querySelectorAll("thead th")).slice(1);
+    for (const row of table.querySelectorAll("tbody tr")) {
+      assert.deepEqual(Array.from(row.cells).slice(1).map(cell => cell.dataset.label), headers.map(th => th.textContent));
+    }
+  }
+});
+
+
+test("one-recording drafts and unpaired profiles get accurate guidance", t => {
+  const { p } = setup(t);
+  p._status.backend_profiles = ["bob"];
+  p._status.profile_conflicts = { alice: "confirm" };
+  p._status.staged.alice = [0];
+  p._replacementIndex = 3;
+  p._render();
+  const status = p.shadowRoot.getElementById("selectedEnrollmentStatus");
+  assert.match(status.textContent, /profile paused/);
+  assert.match(status.textContent, /Recording 4.*Replacement saved/);
+  assert.doesNotMatch(status.textContent, /more recordings|profile active/);
+});
+
+test("the visible profile summary respects backend conflicts, busy state and availability", t => {
+  const { p } = setup(t);
+  p._status.backend_profiles = ["alice", "bob"];
+  p._status.staged = {};
+  const summary = () => {
+    p._render();
+    const badges = p.shadowRoot.querySelectorAll("#selectedEnrollmentStatus .profileChip");
+    assert.equal(badges.length, 1);
+    return badges[0];
+  };
+  assert.match(summary().textContent, /profile active/);
+  p._status.profile_conflicts = { alice: "confirm" };
+  assert.match(summary().textContent, /profile paused/);
+  assert.equal(summary().classList.contains("ready"), false);
+  assert.equal(p.shadowRoot.getElementById("commitBtn").textContent, "Update voice profile");
+  p._status.profile_conflicts = {};
+  p._status.training_status = { state: "retrying", user_id: "alice" };
+  assert.match(summary().textContent, /Checking/);
+  assert.equal(summary().classList.contains("ready"), false);
+  p._status.training_status.user_id = "bob";
+  assert.match(summary().textContent, /profile active/);
+  p._status.backend_loaded = false;
+  assert.match(summary().textContent, /profile paused/);
 });

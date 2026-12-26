@@ -692,8 +692,8 @@ class SpeakerRecognitionPanel extends HTMLElement {
   _renderFeedbackActions(item, allowIgnore = false) {
     const decisionId = this._escape(item.decision_id);
     const applied = Boolean(item.identity_eligible && item.user_id);
-    const enrolled = this._status?.enrolled_users || [];
     const users = this._status?.users || [];
+    const enrolled = (this._status?.enrolled_users || []).filter(id => users.some(u => u.id === id));
     const choices = enrolled.filter(id => !applied || id !== item.user_id)
       .map(id => ({ id, name: users.find(user => user.id === id)?.name || id }));
     if (applied) choices.push({ id: "__unknown__", name: "Someone not enrolled" });
@@ -868,7 +868,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
           </div>
           <div class="card">
             <h2>Profile diagnostics</h2>
-            <p>Enrolled users: ${s.enrolled_users.length ? s.enrolled_users.map(x => this._escape(x)).join(", ") : "none"}</p>
+            <p>Enrolled users: ${s.enrolled_users.length ? s.enrolled_users.map(x => this._escape(this._userName(x))).join(", ") : "none"}</p>
             <p class="muted">Record any phrase above and choose <strong>Test profile</strong> to see the candidate, similarity, runner-up margin and accepted/unknown decision. The first recognition after the backend starts can take longer while the recognition engine gets ready; later recognitions are normally faster.</p>
           </div>
           <div class="card">
