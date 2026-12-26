@@ -155,9 +155,9 @@ async def test_cancel_during_satellite_retake_preserves_previous_draft(
     original = enrollment._save_drafts
     writes = 0
 
-    async def interrupt(hass, drafts):
+    async def interrupt(hass, drafts, **kwargs):
         nonlocal writes
-        await original(hass, drafts)
+        await original(hass, drafts, **kwargs)
         writes += 1
         if writes == 1:
             if event == "rearm":

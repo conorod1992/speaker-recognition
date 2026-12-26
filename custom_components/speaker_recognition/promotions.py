@@ -10,7 +10,10 @@ from homeassistant.helpers.storage import Store
 
 from .calibration import _actual_user_for_engine_trial, contradictory_feedback
 from .const import DOMAIN
-from .enrollment import _delete_managed, _delete_paths, _managed_media_path, _sample_location, _write_wav
+from .enrollment import (
+    _delete_paths, _managed_media_path, _sample_location, _write_wav,
+    async_retry_deletions, pending_deletions,
+)
 from .telemetry import get_decision_history
 
 MAX_PROMOTED_PER_USER = 6
@@ -86,6 +89,7 @@ async def async_setup_promotions(hass) -> None:
     rows = rows if isinstance(rows, list) else []
     data["promoted_samples"] = await hass.async_add_executor_job(_valid_promotions, hass, rows)
     data["promotion_store"] = store
+    data["promotion_store_cleanup"] = pending_deletions(saved)
 
 
 def _valid_promotions(hass, rows):
@@ -102,14 +106,17 @@ def _valid_promotions(hass, rows):
     ][:MAX_PENDING_PROMOTIONS]
 
 
-async def _save(hass, rows) -> None:
+async def _save(hass, rows, *, discard=()) -> None:
     data = hass.data[DOMAIN]
     store = data["promotion_store"]
-    payload = {"samples": rows}
+    retained = {row["media_content_id"] for row in rows}
+    pending = (data.get("promotion_store_cleanup", set()) | set(discard)) - retained
+    payload = {"samples": rows, "pending_delete": sorted(pending)}
     await store.async_save(payload)
     if await store.async_load() != payload:
         raise OSError("Could not save the training queue. Check Home Assistant storage.")
     data["promoted_samples"] = rows
+    data["promotion_store_cleanup"] = pending
 
 
 def _items(row):
@@ -139,13 +146,13 @@ async def async_reconcile_promotions(hass, samples) -> None:
             for row in rows
             if row["user"] in users and row["decision_id"] not in committed
         ]
-        if retained != rows:
-            await _save(hass, retained)
         removed = {
             row["media_content_id"] for row in rows
             if row["user"] not in users and row["decision_id"] not in committed
         }
-        await hass.async_add_executor_job(_delete_managed, hass, removed)
+        if retained != rows:
+            await _save(hass, retained, discard=removed)
+        await async_retry_deletions(hass, "promotion_store")
 
 
 async def async_promote_decision(hass, entry, decision_id: str) -> dict:
@@ -270,10 +277,11 @@ async def async_discard_promotions(hass, user_id: str) -> None:
             raise ValueError("Training is in progress")
         rows = pending_promotions(hass)
         discarded = [row for row in rows if row["user"] == user_id]
-        await _save(hass, [row for row in rows if row["user"] != user_id])
-        await hass.async_add_executor_job(
-            _delete_managed, hass, {row["media_content_id"] for row in discarded}
+        await _save(
+            hass, [row for row in rows if row["user"] != user_id],
+            discard=[row["media_content_id"] for row in discarded],
         )
+        await async_retry_deletions(hass, "promotion_store")
         from .enrollment_quality import schedule_quality_analysis
 
         schedule_quality_analysis(hass, user_id)

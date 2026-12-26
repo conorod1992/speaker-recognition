@@ -243,7 +243,11 @@ async def websocket_status(
             "invalid_profile_count": getattr(runtime, "invalid_profile_count", 0),
             "shadow_cleanup_pending": getattr(runtime, "shadow_cleanup_pending", False),
             "shadow_conflict_count": len(getattr(runtime, "shadow_conflicts", set())),
-            "media_cleanup_pending": bool(getattr(getattr(runtime, "profiles", None), "cleanup", [])),
+            "media_cleanup_pending": bool(
+                getattr(getattr(runtime, "profiles", None), "cleanup", [])
+                or domain_data.get("enrollment_draft_store_cleanup")
+                or domain_data.get("promotion_store_cleanup")
+            ),
             "changed_remote_count": sum(
                 bool(item.get("changed_remote"))
                 for item in getattr(getattr(runtime, "profiles", None), "removing", {}).values()

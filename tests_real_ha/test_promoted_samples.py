@@ -1022,3 +1022,59 @@ async def test_multiple_profile_edits_before_delayed_config_save(
     hass.config_entries.async_update_entry(entry, options=change)
     await hass.async_block_till_done()
     assert backend.revisions[bob.id] == change["profile_change"]["id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["discard", "remove", "retake", "offline"])
+async def test_failed_audio_deletion_is_reported_and_retried_after_restart(
+    hass, promotion_environment, operation
+):
+    """Locked draft and promoted WAVs must never become untracked files."""
+    from pathlib import Path
+
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    before = await async_stage_pcm_sample(hass, alice.id, 0, bytes(32000), 16000)
+    blocked = {_managed_media_path(hass, before["media_content_id"])}
+    if operation != "retake":
+        assert (await send("promote_decision", decision_id=decision(actual=alice.id)))["success"]
+        blocked.add(_managed_media_path(hass, pending_promotions(hass)[0]["media_content_id"]))
+    original_unlink = Path.unlink
+
+    def busy(path, *args, **kwargs):
+        if path in blocked and operation != "offline":
+            raise PermissionError("test file in use")
+        return original_unlink(path, *args, **kwargs)
+
+    with patch.object(Path, "unlink", busy):
+        if operation in ("discard", "offline"):
+            roots = hass.config.media_dirs
+            if operation == "offline":
+                hass.config.media_dirs = {}
+            for command in ("discard_staged_samples", "discard_promoted_samples"):
+                assert (await send(command, user_id=alice.id))["success"]
+            hass.config.media_dirs = roots
+        elif operation == "retake":
+            fresh = await async_stage_pcm_sample(hass, alice.id, 0, bytes(16000), 16000)
+        else:
+            preview = (await send("status"))["result"]["removal_previews"][alice.id]
+            assert (await send("remove_profile", user_id=alice.id, confirmation=preview["confirmation"]))["success"]
+        status = (await send("status"))["result"]
+        assert status["media_cleanup_pending"]
+        assert not pending_promotions(hass, alice.id)
+        assert bool(staged_samples(hass, alice.id)) == (operation == "retake")
+        for path in blocked:
+            assert await hass.async_add_executor_job(path.is_file)
+    # Reload both private HA stores. The on-disk queue must be sufficient.
+    for key in ("enrollment_draft_store", "promotion_store"):
+        hass.data[DOMAIN].pop(key)
+        hass.data[DOMAIN].pop(key + "_cleanup", None)
+    await async_setup_enrollment_drafts(hass)
+    await async_setup_promotions(hass)
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    for path in blocked:
+        assert not await hass.async_add_executor_job(path.exists)
+    if operation == "retake":
+        current = _managed_media_path(hass, fresh["media_content_id"])
+        assert await hass.async_add_executor_job(current.is_file)
+    assert not (await send("status"))["result"]["media_cleanup_pending"]
+    assert bob.id in entry.runtime_data.enrolled_users

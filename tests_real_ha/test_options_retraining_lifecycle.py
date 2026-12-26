@@ -58,6 +58,7 @@ class StatefulBackend:
         app.router.add_get("/health", self._health)
         app.router.add_post("/train", self._train)
         app.router.add_post("/profiles/sync", self._sync)
+        app.router.add_post("/enrollment/quality", self._unsupported_preview)
         self._runner = web.AppRunner(app)
         await self._runner.setup()
         site = web.TCPSite(self._runner, "127.0.0.1", 0)
@@ -70,6 +71,12 @@ class StatefulBackend:
         if self._runner is not None:
             await self._runner.cleanup()
             self._runner = None
+
+    async def _unsupported_preview(self, request: web.Request) -> web.Response:
+        # Model a server without previews. Drain its PCM request here so
+        # aiohttp never has to finish reading it after fixture teardown.
+        await request.release()
+        return web.json_response({}, status=404)
 
     async def _health(self, request: web.Request) -> web.Response:
         self.requests.append(("GET /health", None))

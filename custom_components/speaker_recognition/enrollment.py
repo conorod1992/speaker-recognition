@@ -129,6 +129,7 @@ async def _load_drafts(hass: HomeAssistant) -> None:
             drafts[user_id] = valid
     data["enrollment_staged"] = drafts
     data["enrollment_draft_store"] = store
+    data["enrollment_draft_store_cleanup"] = pending_deletions(saved)
 
 
 async def async_setup_enrollment_drafts(hass: HomeAssistant) -> None:
@@ -137,17 +138,52 @@ async def async_setup_enrollment_drafts(hass: HomeAssistant) -> None:
         await _load_drafts(hass)
 
 
-async def _save_drafts(hass: HomeAssistant, drafts: dict) -> None:
+def pending_deletions(saved) -> set[str]:
+    """Only queue IDs in the integration's own recording namespace."""
+    ids = saved.get("pending_delete") if isinstance(saved, dict) else None
+    return {item for item in ids if managed_reference(item)} if isinstance(ids, list) else set()
+
+
+async def async_retry_deletions(hass: HomeAssistant, key: str) -> None:
+    """Drain a durable draft or promotion queue under its existing store lock."""
+    data = _domain_data(hass)
+    pending = data.get(key + "_cleanup")
+    if not pending:
+        return
+    # A user can also pick a panel recording as a native enrollment WAV.
+    # Active profile references always take precedence over a stale deletion.
+    disposable = pending - _active_media_ids(hass)
+    if disposable and not await hass.async_add_executor_job(_delete_managed, hass, disposable):
+        return
+    store = data[key]
+    try:
+        payload = await store.async_load()
+        if pending_deletions(payload) != pending:
+            return
+        cleared = {**payload, "pending_delete": []}
+        await store.async_save(cleared)
+        if await store.async_load() == cleared:
+            data[key + "_cleanup"] = set()
+    except OSError:
+        # A repeat unlink after restart is safe even if it already succeeded.
+        return
+
+
+async def _save_drafts(hass: HomeAssistant, drafts: dict, *, discard=()) -> None:
     data = _domain_data(hass)
     store = data["enrollment_draft_store"]
+    retained = {item["media_content_id"] for row in drafts.values() for item in row.values()}
+    pending = (data.get("enrollment_draft_store_cleanup", set())
+               | {item for item in discard if managed_reference(item)}) - retained
     payload = {"drafts": {
         user: {str(index): sample for index, sample in rows.items()}
         for user, rows in drafts.items()
-    }}
+    }, "pending_delete": sorted(pending)}
     await store.async_save(payload)
     if await store.async_load() != payload:
         raise OSError("Could not save the recording draft. Check Home Assistant storage.")
     data["enrollment_staged"] = drafts
+    data["enrollment_draft_store_cleanup"] = pending
 
 
 async def async_consume_committed_drafts(hass: HomeAssistant, profiles: list[dict]) -> None:
@@ -166,6 +202,7 @@ async def async_consume_committed_drafts(hass: HomeAssistant, profiles: list[dic
                 remaining[user_id] = unused
         if remaining != current:
             await _save_drafts(hass, remaining)
+        await async_retry_deletions(hass, "enrollment_draft_store")
 
 
 def _check_draft_writable(hass: HomeAssistant, user_id: str) -> None:
@@ -243,19 +280,10 @@ async def async_discard_staged_samples(hass: HomeAssistant, user_id: str, *, rem
         staging = dict(_domain_data(hass)["enrollment_staged"])
         samples = staging.pop(user_id, {})
         if samples:
-            await _save_drafts(hass, staging)
-        committed = _active_media_ids(hass)
-        paths = []
-        for sample in samples.values():
-            if not isinstance(sample, dict):
-                continue
-            media_id = sample.get("media_content_id")
-            if isinstance(media_id, str) and media_id not in committed:
-                path = await hass.async_add_executor_job(_managed_media_path, hass, media_id)
-                if path is not None:
-                    paths.append(path)
-        if paths:
-            await hass.async_add_executor_job(_delete_paths, paths)
+            await _save_drafts(
+                hass, staging, discard=[item["media_content_id"] for item in samples.values()]
+            )
+        await async_retry_deletions(hass, "enrollment_draft_store")
         _domain_data(hass).setdefault("enrollment_quality", {}).pop(user_id, None)
         return len(samples)
 
@@ -331,6 +359,7 @@ def _delete_paths(paths: list[Path]) -> bool:
     for path in paths:
         try:
             if path.parent.is_symlink() or path.parent.parent.is_symlink() or path.is_symlink():
+                complete = False
                 continue
             path.unlink(missing_ok=True)
         except OSError:
@@ -349,8 +378,21 @@ async def async_cleanup_managed_samples(
 
 
 def _delete_managed(hass, media_ids):
-    paths = [_managed_media_path(hass, media_id) for media_id in media_ids]
-    return _delete_paths([path for path in paths if path is not None])
+    paths = []
+    complete = True
+    for media_id in media_ids:
+        if not managed_reference(media_id):
+            continue
+        try:
+            path = _managed_media_path(hass, media_id)
+            # An offline media root or a symlink is not proof of deletion.
+            if path is None or not path.parents[2].is_dir():
+                complete = False
+                continue
+            paths.append(path)
+        except (OSError, RuntimeError):
+            complete = False
+    return _delete_paths(paths) and complete
 
 
 async def async_stage_pcm_sample(
@@ -378,13 +420,6 @@ async def async_stage_pcm_sample(
         if staged and any(sample.get("replacement") != replacement for sample in staged.values()):
             raise ValueError("Finish or discard this voice's current draft before starting another")
         previous = staged.get(sample_index)
-        previous_path: Path | None = None
-        if isinstance(previous, dict):
-            previous_media_id = previous.get("media_content_id")
-            if isinstance(previous_media_id, str) and previous_media_id not in _active_media_ids(hass):
-                previous_path = await hass.async_add_executor_job(
-                    _managed_media_path, hass, previous_media_id
-                )
 
         absolute_path, media_id = _sample_location(hass, user_id, sample_index)
         await hass.async_add_executor_job(_write_wav, absolute_path, pcm_data, sample_rate)
@@ -395,19 +430,21 @@ async def async_stage_pcm_sample(
         if replacement is not None:
             staged[sample_index]["replacement"] = replacement
         original = _domain_data(hass)["enrollment_staged"]
-        await _save_drafts(hass, {**original, user_id: staged})
+        await _save_drafts(
+            hass, {**original, user_id: staged},
+            discard=[previous["media_content_id"]] if previous else [],
+        )
         if session is not None:
             # Cancellation, timeout or a new prompt can arrive during the
             # storage await. Never sacrifice the previous take in that case.
             if not _current_session(hass, session):
-                await _save_drafts(hass, original)
-                await hass.async_add_executor_job(_delete_paths, [absolute_path])
+                await _save_drafts(hass, original, discard=[media_id])
+                await async_retry_deletions(hass, "enrollment_draft_store")
                 raise ValueError("This capture was cancelled or replaced")
             _satellite_sessions(hass).pop(session.satellite_id)
             _completed_satellite_captures(hass)[session.session_id] = time.monotonic()
 
-        if previous_path is not None and previous_path != absolute_path:
-            await hass.async_add_executor_job(_delete_paths, [previous_path])
+        await async_retry_deletions(hass, "enrollment_draft_store")
 
     # Imported lazily so capture/media primitives remain independently reusable.
     from .enrollment_quality import schedule_quality_analysis

@@ -89,9 +89,9 @@ def test_retake_cleans_the_superseded_staged_media_file() -> None:
     enrollment_source = (ROOT / "enrollment.py").read_text(encoding="utf-8")
 
     assert "previous = staged.get(sample_index)" in enrollment_source
-    assert "_managed_media_path, hass, previous_media_id" in enrollment_source
-    assert "previous_path != absolute_path" in enrollment_source
-    assert "_delete_paths, [previous_path]" in enrollment_source
+    assert 'discard=[previous["media_content_id"]]' in enrollment_source
+    assert 'await async_retry_deletions(hass, "enrollment_draft_store")' in enrollment_source
+    assert "pending - _active_media_ids(hass)" in enrollment_source
 
 
 def test_enrollment_sample_bounds_follow_the_phrase_catalogue() -> None:

@@ -242,6 +242,11 @@ engine must be enabled again to reconcile its stored copies. An independently
 changed copy is preserved. Use **Clear all review audio** separately to
 remove retained review clips.
 
+If a managed WAV is locked or storage is unavailable, the panel reports
+pending cleanup. Restore media access and reload the integration to retry.
+Pending deletion survives a restart and does not include recordings still
+referenced by an active profile.
+
 ---
 
 # Testing a profile
