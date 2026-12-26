@@ -5,8 +5,30 @@ from __future__ import annotations
 from copy import deepcopy
 import hashlib
 import json
+import re
 from typing import Any
 from uuid import uuid4
+
+
+ENROLLMENT_DIRECTORY = "speaker_recognition_enrollment"
+# Legacy panel recordings had no generation suffix. Current captures use
+# secrets.token_urlsafe(8). A WAV extension alone never establishes ownership.
+_MANAGED_NAME = re.compile(r"sample_[1-9][0-9]*(?:_[A-Za-z0-9_-]{11})?\.wav")
+
+
+def managed_recording_name(name: str) -> bool:
+    return _MANAGED_NAME.fullmatch(name) is not None
+
+
+def managed_reference(media_id: object) -> bool:
+    """Check the exact generated media ID structure, without filesystem I/O."""
+    prefix = "media-source://media_source/"
+    if not isinstance(media_id, str) or not media_id.startswith(prefix):
+        return False
+    parts = media_id[len(prefix):].split("/")
+    return (len(parts) == 4 and parts[1] == ENROLLMENT_DIRECTORY
+            and all(part not in ("", ".", "..") and "\\" not in part for part in parts)
+            and managed_recording_name(parts[3]))
 
 
 class ProfileWriteError(OSError):
@@ -162,8 +184,7 @@ class ProfileState:
         samples = row.get("samples", [])
         items = samples if isinstance(samples, list) else [samples]
         media = [{"media_content_id": item["media_content_id"]} for item in items
-                 if isinstance(item, dict) and isinstance(item.get("media_content_id"), str)
-                 and "/speaker_recognition_enrollment/" in item["media_content_id"]]
+                 if isinstance(item, dict) and managed_reference(item.get("media_content_id"))]
         if media:
             self.cleanup.append({"user": row["user"], "samples": media})
 

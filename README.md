@@ -224,6 +224,9 @@ local profile, its managed WAVs, unfinished recordings and pending training
 copies. The integration requests removal of the paired embedding and its
 matching experimental copy. It leaves external WAVs, other installations'
 profiles, existing backups, decision history and the HA account alone.
+Reserve the media folder `speaker_recognition_enrollment` for panel recordings.
+Only the generated sample filenames in that folder, including those from
+older releases, are eligible for automatic deletion.
 
 Inactive accounts are excluded from matching. If someone left before finishing
 enrollment, use **Discard recordings** under **Inactive or deleted accounts** to

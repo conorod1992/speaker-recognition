@@ -159,16 +159,16 @@ def test_managed_media_resolver_rejects_traversal_and_unowned_media(
 
     valid_id = (
         "media-source://media_source/local/"
-        "speaker_recognition_enrollment/alice/sample.wav"
+        "speaker_recognition_enrollment/alice/sample_1.wav"
     )
     traversal_id = (
         "media-source://media_source/local/"
-        "speaker_recognition_enrollment/../outside.wav"
+        "speaker_recognition_enrollment/../sample_1.wav"
     )
     unrelated_id = "media-source://media_source/local/family/photo.wav"
 
     assert _managed_media_path(hass, valid_id) == (
-        tmp_path / "speaker_recognition_enrollment/alice/sample.wav"
+        tmp_path / "speaker_recognition_enrollment/alice/sample_1.wav"
     ).resolve()
     assert _managed_media_path(hass, traversal_id) is None
     assert _managed_media_path(hass, unrelated_id) is None
@@ -213,7 +213,7 @@ async def test_cleanup_ignores_missing_and_unmanaged_media_files(
                 {
                     "media_content_id": (
                         "media-source://media_source/local/"
-                        "speaker_recognition_enrollment/alice/missing.wav"
+                        "speaker_recognition_enrollment/alice/sample_2.wav"
                     )
                 },
                 {"media_content_id": "media-source://media_source/local/family.wav"},
@@ -235,14 +235,38 @@ def test_managed_root_symlink_is_never_used_for_recording_or_cleanup(hass, tmp_p
     media.mkdir()
     external = tmp_path / "external"
     (external / "alice").mkdir(parents=True)
-    file = external / "alice/sample.wav"
+    file = external / "alice/sample_1.wav"
     file.write_bytes(b"keep")
     root = media / "speaker_recognition_enrollment"
     root.symlink_to(external, target_is_directory=True)
     _set_media_root(hass, media)
-    ident = "media-source://media_source/local/speaker_recognition_enrollment/alice/sample.wav"
+    ident = "media-source://media_source/local/speaker_recognition_enrollment/alice/sample_1.wav"
     assert _managed_media_path(hass, ident) is None
     assert not _old_unreferenced_recordings([root], set(), float("inf"))
     with pytest.raises(ValueError):
-        _write_wav(root / "alice/sample.wav", b"new", 16000)
+        _write_wav(root / "alice/sample_1.wav", b"new", 16000)
+    assert file.read_bytes() == b"keep"
+
+
+@pytest.mark.asyncio
+async def test_manual_wav_inside_enrollment_folder_is_not_owned(hass, tmp_path):
+    """The reserved directory can contain unrelated recordings too."""
+    from custom_components.speaker_recognition.profile_state import ProfileState, managed_reference
+
+    _set_media_root(hass, tmp_path)
+    root = tmp_path / "speaker_recognition_enrollment" / "alice"
+    root.mkdir(parents=True)
+    file = root / "family.wav"
+    file.write_bytes(b"keep")
+    prefix = "media-source://media_source/local/speaker_recognition_enrollment/alice/"
+    media_id = prefix + file.name
+    row = {"user": "alice", "samples": [{"media_content_id": media_id}]}
+    state = ProfileState("http://example.test")
+    state.defer_cleanup(row)
+    assert not state.cleanup
+    assert not managed_reference(media_id)
+    assert not managed_reference(prefix + "sample_3_my_notes.wav")
+    assert managed_reference(prefix + "sample_3.wav")
+    assert managed_reference(prefix + "sample_12_-6ADGwTF07o.wav")
+    await async_cleanup_managed_samples(hass, [row], {"alice"})
     assert file.read_bytes() == b"keep"

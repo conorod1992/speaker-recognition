@@ -441,7 +441,7 @@ async def test_successful_retraining_deletes_superseded_managed_media(
     user = await hass.auth.async_create_user("Alice")
     media_root = tmp_path / "media"
     hass.config.media_dirs = {"local": str(media_root)}
-    old_path = media_root / "speaker_recognition_enrollment" / user.id / "old.wav"
+    old_path = media_root / "speaker_recognition_enrollment" / user.id / "sample_1.wav"
     _write_wav(old_path)
     old = {
         CONF_USER: user.id,
@@ -449,7 +449,7 @@ async def test_successful_retraining_deletes_superseded_managed_media(
             {
                 "media_content_id": (
                     f"media-source://media_source/local/"
-                    f"speaker_recognition_enrollment/{user.id}/old.wav"
+                    f"speaker_recognition_enrollment/{user.id}/sample_1.wav"
                 )
             }
         ],

@@ -17,6 +17,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 
 from .const import CONF_SAMPLES, CONF_VOICE_SAMPLES, DOMAIN
+from .profile_state import ENROLLMENT_DIRECTORY, managed_recording_name, managed_reference
 
 ENROLLMENT_PHRASES = (
     "The morning light is warm across the kitchen table.",
@@ -29,7 +30,6 @@ ENROLLMENT_PHRASES = (
 MIN_ENROLLMENT_SAMPLES = 5
 _SESSION_TIMEOUT = 90.0
 _COMPLETION_TTL = 120.0
-_MEDIA_SUBDIR = "speaker_recognition_enrollment"
 
 
 @dataclass
@@ -180,7 +180,7 @@ def _sample_location(
     safe_user = "".join(ch for ch in user_id if ch.isalnum() or ch in "-_")
     generation = secrets.token_urlsafe(8)
     relative = (
-        f"{_MEDIA_SUBDIR}/{safe_user}/"
+        f"{ENROLLMENT_DIRECTORY}/{safe_user}/"
         f"sample_{sample_index + 1}_{generation}.wav"
     )
     path = Path(media_root) / relative
@@ -205,18 +205,14 @@ def _write_wav(path: Path, pcm_data: bytes, sample_rate: int) -> None:
 
 def _managed_media_path(hass: HomeAssistant, media_id: str) -> Path | None:
     """Resolve only enrollment media created and owned by this integration."""
+    if not managed_reference(media_id):
+        return None
     for media_key, media_root in hass.config.media_dirs.items():
         prefix = f"media-source://media_source/{media_key}/"
         if not media_id.startswith(prefix):
             continue
         relative = media_id[len(prefix) :]
-        if not relative.startswith(f"{_MEDIA_SUBDIR}/"):
-            return None
-        parts = relative.split("/")
-        if (len(parts) != 3 or not parts[2].endswith(".wav")
-                or any(not part or part in {".", ".."} or "\\" in part for part in parts)):
-            return None
-        folder = Path(media_root) / _MEDIA_SUBDIR
+        folder = Path(media_root) / ENROLLMENT_DIRECTORY
         file = Path(media_root) / relative
         if folder.is_symlink() or file.parent.is_symlink() or file.is_symlink():
             return None
@@ -272,6 +268,8 @@ def _old_unreferenced_recordings(
         if not root.is_dir() or root.is_symlink():
             continue
         for path in root.glob("*/*.wav"):
+            if not managed_recording_name(path.name):
+                continue
             try:
                 # A speaker directory itself may be a symlink. Checking only
                 # the WAV would allow cleanup to delete files outside this root.
@@ -319,7 +317,7 @@ def _find_stale_media(hass, media_ids):
         path = _managed_media_path(hass, media_id)
         if path is not None:
             referenced.add(path.resolve())
-    roots = [Path(folder).resolve() / _MEDIA_SUBDIR for folder in hass.config.media_dirs.values()]
+    roots = [Path(folder).resolve() / ENROLLMENT_DIRECTORY for folder in hass.config.media_dirs.values()]
     return _old_unreferenced_recordings(roots, referenced, time.time() - _ORPHAN_GRACE_SECONDS)
 
 

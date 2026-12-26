@@ -42,7 +42,7 @@ from .enrollment import (
 )
 from .review_audio_websocket import async_save_decision_feedback
 from .telemetry import get_decision_history
-from .profile_state import fingerprint, mark_change
+from .profile_state import fingerprint, managed_reference, mark_change
 from .promotions import (
     async_discard_promotions, async_promote_decision, pending_promotions,
     promotion_lock, validate_promoted_labels,
@@ -809,7 +809,7 @@ def _removal_preview(hass, runtime, row):
     user = row[CONF_USER]
     recordings = profile_recordings(row)
     managed = sum(
-        isinstance(item, dict) and "/speaker_recognition_enrollment/" in str(item.get("media_content_id"))
+        isinstance(item, dict) and managed_reference(item.get("media_content_id"))
         for item in recordings
     )
     staged = staged_samples(hass, user)
