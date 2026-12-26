@@ -18,6 +18,13 @@ def fingerprint(row: dict | None) -> str:
     return hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
 
 
+def shadow_revision(revision: str) -> str:
+    """Map a 64-digit pre-protocol archive hash to a transaction ID too."""
+    if len(revision) == 32 and all(ch in "0123456789abcdef" for ch in revision):
+        return revision
+    return hashlib.sha256(revision.encode()).hexdigest()[:32]
+
+
 def index_profiles(samples: list[dict]) -> dict[str, dict]:
     return {row["user"]: row for row in samples if isinstance(row.get("user"), str)}
 
@@ -36,6 +43,7 @@ class ProfileState:
         self.confirmed: dict[str, dict] = {}
         self.pending: dict[str, dict] = {}
         self.removing: dict[str, dict] = {}
+        self.cleanup: list[dict] = []
         self.change: dict[str, Any] = {}
         self.initialized = False
         self.switched = False
@@ -58,11 +66,20 @@ class ProfileState:
         self.confirmed = deepcopy(saved["confirmed"])
         self.pending = deepcopy(saved["pending"])
         self.removing = deepcopy(saved["removing"])
+        self.cleanup = deepcopy(saved.get("cleanup", []))
         recovered = index_profiles(rows)
         # A newer explicit edit always wins over an older receipt. Recover
         # only if the config still matches that exact operation's predecessor.
         for user, item in {**self.confirmed, **self.pending, **self.removing}.items():
             if self.change.get("user") == user and self.change.get("id") != item.get("id"):
+                if not item.get("supersedes") or item["supersedes"] != self.change.get("id"):
+                    continue
+                self.change = {}  # Only the preceding edit reached HA's config file.
+            if user not in recovered and item.get("row") and not (
+                self.change.get("user") == user and self.change.get("remove")
+            ):
+                # Missing options alone are not authorization to erase a profile.
+                recovered[user] = item["row"]
                 continue
             if fingerprint(recovered.get(user)) != item.get("previous"):
                 continue
@@ -79,6 +96,7 @@ class ProfileState:
             "confirmed": self.confirmed,
             "pending": self.pending,
             "removing": self.removing,
+            "cleanup": self.cleanup,
         })
         if self.store is not None and snapshot != self._saved:
             await self.store.async_save(snapshot)
@@ -95,6 +113,7 @@ class ProfileState:
             "id": change.get("id") or uuid4().hex,
             "row": row,
             "previous": fingerprint(prior.get("row")),
+            "supersedes": prior.get("id"),
             "expected_revision": revision,
             "required_sample": change.get("required_sample"),
         }
@@ -104,22 +123,45 @@ class ProfileState:
 
     def finish(self, user: str, revision: str | None, details: dict | None = None) -> None:
         item = self.pending.pop(user)
+        previous = self.confirmed.get(user, {})
+        if previous.get("row") and previous["row"] != item["row"]:
+            self.defer_cleanup(previous["row"])
+        owned = set(previous.get("shadow_owned", []))
+        if previous.get("revision"):
+            owned.add(shadow_revision(previous["revision"]))
         self.confirmed[user] = {
+            "shadow_owned": sorted(owned), "supersedes": item.get("supersedes"),
             "id": item["id"], "row": item["row"], "revision": revision,
             "previous": item["previous"], "details": details,
         }
         self.removing.pop(user, None)
         self.unpaired.discard(user)
 
-    def removal(self, user: str, shadow_revision: str | None) -> None:
+    def defer_cleanup(self, row: dict) -> None:
+        """Keep superseded media references only until safe local cleanup."""
+        samples = row.get("samples", [])
+        items = samples if isinstance(samples, list) else [samples]
+        media = [{"media_content_id": item["media_content_id"]} for item in items
+                 if isinstance(item, dict) and isinstance(item.get("media_content_id"), str)
+                 and "/speaker_recognition_enrollment/" in item["media_content_id"]]
+        if media:
+            self.cleanup.append({"user": row["user"], "samples": media})
+
+    def removal(self, user: str, remote_shadow: str | None) -> None:
         if user in self.removing or user not in self.confirmed:
             return
         previous = self.confirmed.pop(user)
+        self.defer_cleanup(previous["row"])
+        owned = set(previous.get("shadow_owned", []))
+        if previous.get("revision"):
+            owned.add(shadow_revision(previous["revision"]))
         self.removing[user] = {
-            "id": self.change.get("id") or uuid4().hex,
+            "id": (self.change.get("id") if self.change.get("user") == user else None) or uuid4().hex,
+            "supersedes": previous.get("id"),
             "previous": fingerprint(previous["row"]),
             "revision": previous.get("revision"),
-            "shadow_revision": shadow_revision,
+            "shadow_owned": sorted(owned),
+            "shadow_revision": remote_shadow if remote_shadow in owned else None,
         }
 
     def transaction(self, user: str) -> dict:

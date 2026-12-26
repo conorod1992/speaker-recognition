@@ -22,6 +22,29 @@ def _flush(directory: Path) -> None:
             os.close(fd)
 
 
+def discard_staging(directory: Path) -> None:
+    """Remove only our own abandoned scratch files after journal recovery."""
+    pending = (directory / _JOURNAL).with_suffix(".tmp")
+    for path in [pending, *directory.glob("*_profile.txn")]:
+        if path != pending and not re.fullmatch(r"[a-f0-9]{64}_profile[.]txn", path.name):
+            continue
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            _LOGGER.warning("Deferred cleanup of incomplete profile data")
+
+
+def remove(target: Path, legacy: Path | None) -> None:
+    """Delete fallbacks durably before removing the primary archive."""
+    for suffix in (".txn", ".bak"):
+        target.with_suffix(suffix).unlink(missing_ok=True)
+    if legacy is not None:
+        legacy.unlink(missing_ok=True)
+    _flush(target.parent)
+    target.unlink(missing_ok=True)
+    _flush(target.parent)
+
+
 def recover(directory: Path) -> None:
     """A surviving journal means roll back the entire set, including new users."""
     journal = directory / _JOURNAL

@@ -310,3 +310,149 @@ def test_profile_health_preserves_sample_numbers_after_reload(backend):
     health = backend.profile_health(backend.profile_snapshot()).profiles[0]
     assert health.user_id == "A" and health.sample_count == 4
     assert [row.sample_index for row in health.sample_warnings] == [2, 3, 4, 5]
+
+
+def test_recovery_discards_only_known_uncommitted_scratch_files(backend, tmp_path):
+    backend.train(training("A"))
+    archive = backend._profile_path("A")
+    abandoned = archive.with_suffix(".txn")
+    journal = tmp_path / ".speaker-transaction.tmp"
+    unrelated = tmp_path / "misc_profile.txn"
+    for file in abandoned, journal, unrelated:
+        file.write_bytes(b"partial")
+    backend._load_embeddings()
+    assert backend.enrolled_users == ["A"]
+    assert unrelated.is_file()
+    assert not abandoned.exists() and not journal.exists()
+
+
+def test_interrupted_removal_never_revives_an_older_legacy_embedding(backend, tmp_path, monkeypatch):
+    backend.train(training("A"))
+    target = backend._profile_path("A")
+    legacy = tmp_path / "A_embedding.npy"
+    np.save(legacy, np.array([0, 1]))
+    old = backend.profile_revisions
+    unlink = Path.unlink
+
+    def stop(path, *args, **kwargs):
+        if path == target:
+            raise OSError("filesystem interrupted")
+        unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", stop)
+        with pytest.raises(OSError):
+            backend.sync_profiles(set(), old)
+    backend._load_embeddings()
+    assert backend.profile_revisions == old
+    assert not legacy.exists()
+    assert backend.sync_profiles(set(), old) == ["A"]
+    backend._load_embeddings()
+    assert not backend.is_trained
+
+
+@pytest.mark.asyncio
+async def test_shadow_media_read_cannot_cross_a_replacement_or_removal(ha, backend):
+    client = bridge(ha, backend, media("A"))
+    client.versioned = True
+    client._shadow_engine_id = "experiment"
+    client._revisions["A"] = "a" * 32
+    client._enrolled_users.add("A")
+    client.profiles.confirmed["A"] = {"row": client.voice_samples[0], "revision": "a" * 32}
+    calls = []
+
+    async def record(path, *args, **kwargs):
+        calls.append(path)
+        return {}
+
+    async def replace(media_id):
+        client.update_voice_samples([])
+        client._revisions.clear()
+        return await wav(media_id)
+
+    client._async_post = record
+    client._async_read_media = replace
+    assert not await client.async_train_shadow({"A"})
+    assert not calls
+
+
+@pytest.mark.asyncio
+async def test_shadow_legacy_revision_and_cas_must_match_source(ha, backend):
+    client = bridge(ha, backend, media("A"))
+    client.versioned = True
+    client._shadow_engine_id = "experiment"
+    client._revisions["A"] = "a" * 64
+    client._enrolled_users.add("A")
+    client.profiles.confirmed["A"] = {"row": client.voice_samples[0], "revision": "a" * 64}
+    requests = []
+
+    async def post(path, payload, **kwargs):
+        requests.append(path)
+        if path == "/shadow/train":
+            assert payload["source_revision"] == "a" * 64
+            tx = ProfileTransaction.model_validate(payload["transaction"])
+            assert tx.expected_revision is None
+            return {"trained_users": ["A"], "accepted_samples": {"A": 6},
+                    "profile_revisions": {"A": tx.operation_id}}
+        assert payload["profile_revisions"] == client._shadow_revisions
+        return {"engine_id": "experiment", "candidate_user_id": "A", "similarity": .8,
+                "all_scores": {"A": .8}, "processing_seconds": .015}
+
+    client._async_post = post
+    assert await client.async_train_shadow({"A"})
+    assert await client.async_shadow_recognize(b"abc") is not None
+    client._shadow_revisions["A"] = "b" * 32  # unrelated copy
+    assert not await client.async_train_shadow({"A"})
+    assert await client.async_shadow_recognize(b"abc") is None
+    assert requests == ["/shadow/train", "/shadow/recognize"]
+
+
+@pytest.mark.asyncio
+async def test_shadow_delete_retries_busy_writer_without_repeating_main_sync(ha, backend):
+    client = bridge(ha, backend, [])
+    client.versioned = True
+    client._shadow_engine_id = "experiment"
+    source = "a" * 32
+    client._revisions["A"] = source
+    client.profiles.confirmed["A"] = {"row": media("A")[0], "revision": source}
+    client._enrolled_users.add("A")
+    requests = []
+
+    async def post(path, payload, **kwargs):
+        requests.append(path)
+        assert payload["remove_revisions"] == {"A": source}
+        if len(requests) == 2:
+            raise OSError("shadow busy")
+        return {"enrolled_users": [], "removed_users": ["A"]}
+
+    async def get(path):
+        return {"shadow_profile_revisions": {"A": source} if len(requests) >= 2 else {}}
+
+    client._async_post, client._async_get = post, get
+    assert await client.async_sync_profiles()
+    assert client.shadow_cleanup_pending
+    assert await client.async_sync_profiles()
+    assert not client.shadow_cleanup_pending
+    assert await client.async_sync_profiles()
+    assert requests == ["/profiles/sync", "/shadow/profiles/sync", "/shadow/profiles/sync"]
+
+
+@pytest.mark.asyncio
+async def test_incomplete_config_is_not_consent_to_remove_a_confirmed_profile(ha, backend):
+    client = bridge(ha, backend, media("A"))
+    state = client.profiles
+    state.begin(client.voice_samples[0], None)
+    state.finish("A", "a" * 32)
+
+    class Store:
+        async def async_load(self):
+            return self.saved
+
+        async def async_save(self, value):
+            self.saved = value
+
+    state.store = Store()
+    await state.save()
+    restored = bridge(ha, backend, []).profiles
+    assert await restored.open(state.store, [], None) == media("A")
+    assert not restored.removing

@@ -28,6 +28,7 @@ from speaker_recognition.models import (
     RecognitionRequest,
     RecognitionResult,
     ShadowRecognitionScores,
+    ShadowTrainingRequest,
     TrainingRequest,
     TrainingResult,
     config,
@@ -298,13 +299,20 @@ def train(request: TrainingRequest) -> TrainingResult:
     responses={409: {"model": ErrorResponse}, 503: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
     tags=["Experimental"],
 )
-def train_shadow(request: TrainingRequest) -> TrainingResult:
+def train_shadow(request: ShadowTrainingRequest) -> TrainingResult:
     """Train the optional shadow engine without touching authoritative profiles."""
     if not shadow_service.enabled:
         raise HTTPException(status_code=409, detail="No shadow engine is configured")
     if not _SHADOW_LOCK.acquire(blocking=False):
         raise HTTPException(status_code=503, detail="Shadow engine is temporarily busy")
     try:
+        # Recheck under the shadow lock. A removal that races this request
+        # either comes first (the source no longer exists) or retries sync
+        # after this lock is released. Never block Assist waiting for shadow.
+        if request.source_revision is not None:
+            user = request.voice_samples[0].user
+            if recognizer.profile_revisions.get(user) != request.source_revision:
+                raise RevisionConflict("The authoritative recording set has changed")
         result = shadow_service.recognizer.train(request)
         shadow_service.clear_error()
         return result

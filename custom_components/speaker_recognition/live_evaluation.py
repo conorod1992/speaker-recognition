@@ -436,6 +436,12 @@ class LiveEvaluationSpeakerRecognition(SpeakerRecognition):
                 )
         return result
 
+    async def async_test_recognize(
+        self, audio_data: bytes, sample_rate: int = 16000
+    ) -> RecognitionResult | None:
+        """A panel recording is not an Assist turn or a live evaluation."""
+        return await super().async_recognize(audio_data, sample_rate=sample_rate)
+
 
 async def async_setup_live_model_evaluation(hass: HomeAssistant) -> LiveModelEvaluation:
     data = _domain_data(hass)

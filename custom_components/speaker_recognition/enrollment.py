@@ -181,6 +181,8 @@ def _sample_location(
 
 
 def _write_wav(path: Path, pcm_data: bytes, sample_rate: int) -> None:
+    if path.parent.is_symlink() or path.parent.parent.is_symlink() or path.is_symlink():
+        raise ValueError("Enrollment media must be stored in a local directory")
     path.parent.mkdir(parents=True, exist_ok=True)
     with wave.open(str(path), "wb") as wav_file:
         wav_file.setnchannels(1)
@@ -198,8 +200,16 @@ def _managed_media_path(hass: HomeAssistant, media_id: str) -> Path | None:
         relative = media_id[len(prefix) :]
         if not relative.startswith(f"{_MEDIA_SUBDIR}/"):
             return None
-        root = (Path(media_root) / _MEDIA_SUBDIR).resolve()
-        candidate = (Path(media_root) / relative).resolve()
+        parts = relative.split("/")
+        if (len(parts) != 3 or not parts[2].endswith(".wav")
+                or any(not part or part in {".", ".."} or "\\" in part for part in parts)):
+            return None
+        folder = Path(media_root) / _MEDIA_SUBDIR
+        file = Path(media_root) / relative
+        if folder.is_symlink() or file.parent.is_symlink() or file.is_symlink():
+            return None
+        root = folder.resolve()
+        candidate = file.resolve()
         try:
             candidate.relative_to(root)
         except ValueError:
@@ -247,7 +257,7 @@ def _old_unreferenced_recordings(
     """Locate old orphaned WAVs only under integration-managed media roots."""
     found = []
     for root in roots:
-        if not root.is_dir():
+        if not root.is_dir() or root.is_symlink():
             continue
         for path in root.glob("*/*.wav"):
             try:
@@ -258,7 +268,7 @@ def _old_unreferenced_recordings(
                     continue
                 if (
                     path.is_file()
-                    and not path.is_symlink()
+                    and not path.parent.is_symlink() and not path.is_symlink()
                     and resolved not in referenced
                     and path.stat().st_mtime < cutoff
                 ):
@@ -286,54 +296,47 @@ async def async_cleanup_orphaned_samples(
                 media_ids.add(value["media_content_id"])
     for item in pending_promotions(hass):
         media_ids.add(item["media_content_id"])
+    stale = await hass.async_add_executor_job(_find_stale_media, hass, media_ids)
+    if stale:
+        await hass.async_add_executor_job(_delete_paths, stale)
+
+
+def _find_stale_media(hass, media_ids):
     referenced = set()
     for media_id in media_ids:
         path = _managed_media_path(hass, media_id)
         if path is not None:
             referenced.add(path.resolve())
     roots = [Path(folder).resolve() / _MEDIA_SUBDIR for folder in hass.config.media_dirs.values()]
-    stale = await hass.async_add_executor_job(
-        _old_unreferenced_recordings, roots, referenced,
-        time.time() - _ORPHAN_GRACE_SECONDS,
-    )
-    if stale:
-        await hass.async_add_executor_job(_delete_paths, stale)
+    return _old_unreferenced_recordings(roots, referenced, time.time() - _ORPHAN_GRACE_SECONDS)
 
 
-def _delete_paths(paths: list[Path]) -> None:
-    """Delete integration-owned enrollment files without failing lifecycle updates."""
+def _delete_paths(paths: list[Path]) -> bool:
+    """Delete integration-owned files and report whether cleanup is complete."""
+    complete = True
     for path in paths:
         try:
+            if path.parent.is_symlink() or path.parent.parent.is_symlink() or path.is_symlink():
+                continue
             path.unlink(missing_ok=True)
         except OSError:
-            continue
+            complete = False
+    return complete
 
 
 async def async_cleanup_managed_samples(
     hass: HomeAssistant, voice_samples: list[dict], user_ids: set[str],
     retained_samples: list[dict] | None = None,
-) -> None:
+) -> bool:
     """Remove superseded panel recordings after a successful profile update."""
-    retained_ids = {item.get("media_content_id") for row in retained_samples or []
-                    for item in (row.get("samples", []) if isinstance(row.get("samples", []), list) else [row.get("samples")])
-                    if isinstance(item, dict)}
-    paths: list[Path] = []
-    for user_sample in voice_samples:
-        if user_sample.get("user") not in user_ids:
-            continue
-        samples = user_sample.get("samples", [])
-        items = samples if isinstance(samples, list) else [samples]
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            media_id = item.get("media_content_id")
-            if not isinstance(media_id, str) or media_id in retained_ids:
-                continue
-            path = _managed_media_path(hass, media_id)
-            if path is not None:
-                paths.append(path)
-    if paths:
-        await hass.async_add_executor_job(_delete_paths, paths)
+    retained_ids = _configured_media_ids(retained_samples or []) | _active_media_ids(hass)
+    media_ids = _configured_media_ids([row for row in voice_samples if row.get("user") in user_ids])
+    return await hass.async_add_executor_job(_delete_managed, hass, media_ids - retained_ids)
+
+
+def _delete_managed(hass, media_ids):
+    paths = [_managed_media_path(hass, media_id) for media_id in media_ids]
+    return _delete_paths([path for path in paths if path is not None])
 
 
 async def async_stage_pcm_sample(

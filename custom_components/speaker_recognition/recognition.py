@@ -15,7 +15,7 @@ from aiohttp import ClientError, ClientResponseError, ClientTimeout
 from homeassistant.components import media_source
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .profile_state import ProfileState, TrainingPending, fingerprint, index_profiles
+from .profile_state import ProfileState, TrainingPending, fingerprint, index_profiles, shadow_revision
 from .audio import decode_persisted_training_wav, read_bounded_wav
 
 if TYPE_CHECKING:
@@ -154,6 +154,7 @@ class SpeakerRecognition:
         self.training_details: dict[str, dict] = {}
         self.restore_failures: set[str] = set()
         self.shadow_cleanup_pending = False
+        self.shadow_conflicts: set[str] = set()
 
     def _request_headers(self) -> dict[str, str]:
         """Return authorization headers for a secured remote backend."""
@@ -451,6 +452,9 @@ class SpeakerRecognition:
                     self.conflicts.add(user)
                     continue
                 prior = {"row": row, "revision": revision}
+                if user in self._shadow_revisions:
+                    # An in-place upgrade can have two independent legacy hashes.
+                    prior["shadow_owned"] = [self._shadow_revisions[user]]
                 state.confirmed[user] = prior
             if prior and self.versioned and prior.get("revision") is None:
                 prior["revision"] = revision
@@ -511,7 +515,7 @@ class SpeakerRecognition:
             self._enrolled_users = set()
             self._shadow_engine_id = None
             self._shadow_enrolled_users = set()
-            _LOGGER.warning("Unable to read speaker recognition status: %s", error)
+            _LOGGER.warning("Unable to read speaker recognition status (%s)", type(error).__name__)
             raise RecognitionBackendUnavailable(
                 "Speaker Recognition backend is unavailable"
             ) from error
@@ -528,16 +532,27 @@ class SpeakerRecognition:
 
         known = (self.configured_users & self._enrolled_users) - self.conflicts
         missing_shadow = known - self._shadow_enrolled_users
-        if self.versioned:
-            missing_shadow |= {u for u in known if self._revisions[u] != self._shadow_revisions.get(u)}
+        self.shadow_conflicts.clear()
+        if self.versioned and self._shadow_engine_id:
+            for user in known:
+                remote = self._shadow_revisions.get(user)
+                target = shadow_revision(self._revisions[user])
+                item = self.profiles.confirmed[user]
+                if user in self._shadow_enrolled_users and (
+                    not remote or (remote != target and remote not in item.get("shadow_owned", []))
+                ):
+                    self.shadow_conflicts.add(user)
+                    continue
+                if remote != target:
+                    missing_shadow.add(user)
+                # Retain only the last confirmed predecessor once caught up.
+                if remote == target:
+                    item["shadow_owned"] = [target]
+            await self.profiles.save()
         if self._shadow_engine_id and missing_shadow and not shadow_error:
-            self._schedule_shadow_training(missing_shadow)
+            self._schedule_shadow_training(missing_shadow - self.shadow_conflicts)
         elif self._shadow_engine_id and shadow_error:
-            _LOGGER.warning(
-                "Experimental shadow engine %s is unavailable: %s",
-                self._shadow_engine_id,
-                shadow_error,
-            )
+            _LOGGER.warning("Experimental shadow engine is unavailable")
         return self._trained
 
     async def async_train(self, user_ids: set[str] | None = None) -> bool:
@@ -665,36 +680,49 @@ class SpeakerRecognition:
 
     async def async_train_shadow(self, user_ids: set[str]) -> bool:
         """Best-effort training for the experimental engine only."""
-        if not self._shadow_engine_id or not user_ids:
+        if not self._shadow_engine_id or len(user_ids) != 1:
             return False
-        try:
-            voice_sample_models, expected_users = await self._async_training_payload(user_ids)
-            if not voice_sample_models:
+        user = next(iter(user_ids))
+        source = self._revisions.get(user)
+        expected = self._shadow_revisions.get(user)
+        row = index_profiles(self.voice_samples).get(user)
+        if self.versioned:
+            if not source or user in self.shadow_conflicts or user in self.conflicts:
                 return False
-            payload: dict[str, Any] = {"voice_samples": voice_sample_models}
+            target = shadow_revision(source)
+            prior = self.profiles.confirmed.get(user, {})
+            if prior.get("row") != row or prior.get("revision") != source:
+                return False
+            if expected == target:
+                return True
+            if expected and expected not in prior.get("shadow_owned", []):
+                self.shadow_conflicts.add(user)
+                return False
+        try:
+            samples, expected_users = await self._async_training_payload(user_ids)
+            if (not samples or expected_users != user_ids
+                    or row != index_profiles(self.voice_samples).get(user)
+                    or source != self._revisions.get(user)
+                    or user not in await self._eligible_users()):
+                return False
+            payload: dict[str, Any] = {"voice_samples": samples}
             if self.versioned:
-                user = next(iter(expected_users))
                 payload["transaction"] = {
-                    "operation_id": self._revisions[user],
-                    "expected_revision": self._shadow_revisions.get(user),
+                    "operation_id": target,
+                    "expected_revision": expected,
                 }
-            response = await self._async_post(
-                "/shadow/train",
-                payload,
-                timeout_seconds=300,
-            )
+                payload["source_revision"] = source
+            response = await self._async_post("/shadow/train", payload, timeout_seconds=300)
             trained_users = self._validate_training_response(response, expected_users)
+            if self.versioned:
+                if response.get("profile_revisions") != {user: target}:
+                    raise ValueError("Invalid shadow training receipt")
+                self._shadow_revisions[user] = target
         except (ClientError, OSError, ValueError, TypeError, asyncio.TimeoutError) as error:
-            _LOGGER.warning(
-                "Experimental shadow profile training failed without affecting "
-                "authoritative recognition: %s",
-                error,
-            )
+            _LOGGER.warning("Experimental shadow profile training failed (%s)", type(error).__name__)
             return False
 
         self._shadow_enrolled_users.update(trained_users)
-        if self.versioned:
-            self._shadow_revisions.update(response.get("profile_revisions", {}))
         _LOGGER.info(
             "Experimental %s shadow profiles are ready for %d configured users",
             self._shadow_engine_id,
@@ -710,6 +738,9 @@ class SpeakerRecognition:
         if state.change.get("remove") and removed_user not in desired:
             # Even an unpaired local-only removal needs durable draft cleanup.
             if removed_user not in state.confirmed or removed_user in self.conflicts:
+                if removed_user not in state.removing:
+                    state.defer_cleanup(state.change.get("cleanup") or
+                                        state.confirmed.get(removed_user, {}).get("row", {}))
                 state.removing.setdefault(removed_user, {
                     "id": state.change["id"], "previous": state.change["remove"],
                     "complete": True, "local_only": True,
@@ -725,16 +756,18 @@ class SpeakerRecognition:
         scoped = set(state.removing) - desired
         if not await self._sync_engine(desired, scoped, shadow=False):
             return False
+        for user in scoped:
+            state.removing[user]["primary_complete"] = True
         self.shadow_cleanup_pending = False
         if self._shadow_engine_id and scoped:
             if not await self._sync_engine(desired, scoped, shadow=True):
                 # Experimental outages must never block the primary runtime.
                 self.shadow_cleanup_pending = True
+                await state.save()
                 return True
         for user in scoped:
-            # Keep only a predecessor fingerprint until HA has flushed options.
             item = state.removing[user]
-            if self._shadow_engine_id or not item.get("shadow_revision"):
+            if self._shadow_engine_id or not item.get("shadow_owned"):
                 item["complete"] = True
         await state.save()
         return True
@@ -742,16 +775,36 @@ class SpeakerRecognition:
     async def _sync_engine(self, desired: set[str], scoped: set[str], *, shadow: bool) -> bool:
         remote = self._shadow_enrolled_users if shadow else self._enrolled_users
         enabled = "shadow_revision" if shadow else "revision"
-        removals = {u for u in scoped if not self.profiles.removing[u].get("complete")}
+        tombstones = self.profiles.removing
+        removals = {u for u in scoped if not tombstones[u].get("complete")
+                    and (shadow or not tombstones[u].get("primary_complete"))}
         if not removals:
             return True
         payload: dict[str, Any] = {"desired_users": sorted(desired | (remote - removals))}
         if self.versioned:
             # Replaced independently since the removal preview. Never remove
             # that newer copy, and never retry deleting it on every startup.
-            revisions = self._shadow_revisions if shadow else self._revisions
-            removals = {u for u in removals if u in revisions and
-                        revisions[u] == self.profiles.removing[u].get(enabled)}
+            revisions = self._revisions
+            if shadow:
+                # A shadow training request may have finished after the main
+                # removal. Check again on each retry and send a scoped sync
+                # even if absent, so a busy writer cannot escape cleanup.
+                try:
+                    health = await self._async_get("/health")
+                    revisions = self._revision_map(health, "shadow_profile_revisions")
+                except (ClientError, OSError, ValueError, TypeError, asyncio.TimeoutError):
+                    return False
+                for user in removals:
+                    item = tombstones[user]
+                    owned = item.get("shadow_owned", [])
+                    item[enabled] = revisions.get(user, owned[-1] if owned else None)
+                    if item[enabled] not in owned:
+                        item[enabled] = None
+            for user in removals:
+                if revisions.get(user) and revisions[user] != tombstones[user].get(enabled):
+                    tombstones[user]["changed_remote"] = True
+            removals = {u for u in removals if tombstones[u].get(enabled) and
+                        revisions.get(u, tombstones[u][enabled]) == tombstones[u][enabled]}
             if not removals:
                 return True
             payload["desired_users"] = sorted(desired)
@@ -903,7 +956,7 @@ class SpeakerRecognition:
             )
             return None
         except (ClientError, OSError, ValueError, TypeError) as error:
-            _LOGGER.error("Error during recognition: %s", error)
+            _LOGGER.warning("Recognition unavailable (%s)", type(error).__name__)
             return None
         return result
 
@@ -914,7 +967,8 @@ class SpeakerRecognition:
         if not self.shadow_ready:
             return None
         eligible = await self._eligible_users()
-        scope = {user: self._revisions[user] for user in eligible if user in self._revisions}
+        scope = {user: shadow_revision(self._revisions[user])
+                 for user in eligible & self._enrolled_users if user in self._revisions}
         if self.versioned and (not scope or any(
             self._shadow_revisions.get(user) != value for user, value in scope.items()
         )):
@@ -947,6 +1001,11 @@ class SpeakerRecognition:
             ):
                 raise ValueError("Invalid experimental shadow response")
             configured = await self._eligible_users()
+            if self.versioned and (set(scores) != scope.keys() or any(
+                user not in self._revisions or shadow_revision(self._revisions[user]) != revision
+                for user, revision in scope.items()
+            )):
+                raise ValueError("Shadow scores do not match active revisions")
             if candidate not in configured or any(user not in configured for user in scores):
                 raise ValueError("Shadow engine returned an unconfigured speaker")
             return ShadowRecognitionResult(
@@ -964,9 +1023,9 @@ class SpeakerRecognition:
             )
         except ClientResponseError as error:
             if error.status not in (400, 409):
-                _LOGGER.warning("Experimental shadow scoring HTTP failure: %s", error)
+                _LOGGER.warning("Experimental shadow scoring HTTP failure (%s)", error.status)
         except (ClientError, OSError, ValueError, TypeError) as error:
-            _LOGGER.warning("Experimental shadow scoring failed: %s", error)
+            _LOGGER.warning("Experimental shadow scoring failed (%s)", type(error).__name__)
         return None
 
     async def async_denoise(

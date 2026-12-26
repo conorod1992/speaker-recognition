@@ -1,6 +1,5 @@
 """Real HA promotion, persistence and transactional retraining acceptance."""
 
-from pathlib import Path
 import base64
 from unittest.mock import patch
 
@@ -23,8 +22,8 @@ from custom_components.speaker_recognition.telemetry import get_decision_history
 from tests_real_ha.test_options_retraining_lifecycle import StatefulBackend, _main_entry
 
 
-@pytest.fixture
-async def promotion_environment(hass, tmp_path, hass_ws_client):
+@pytest.fixture(name="promotion_environment")
+async def _promotion_environment(hass, tmp_path, hass_ws_client):
     hass.config.media_dirs = {"local": str(tmp_path)}
     alice = await hass.auth.async_create_user("Alice")
     bob = await hass.auth.async_create_user("Bob")
@@ -399,3 +398,71 @@ async def test_review_clear_never_removes_explicit_training_copy(hass, promotion
     assert pending_promotions(hass, alice.id) == pending
     assert _managed_media_path(hass, pending[0]["media_content_id"]).is_file()
     assert (await send("commit_enrollment", user_id=alice.id))["success"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["before_sync", "after_sync", "before_config_write"])
+async def test_removal_recovers_local_files_and_unchanged_remote(hass, promotion_environment, when):
+    from custom_components.speaker_recognition.profile_state import mark_change, fingerprint
+
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    old, retained = entry.options["voice_samples"]
+    wavs = [_managed_media_path(hass, i["media_content_id"]) for i in old["samples"]]
+    other = _managed_media_path(hass, retained["samples"][0]["media_content_id"])
+    options = mark_change({"voice_samples": [retained]}, alice.id)
+    change = options["profile_change"]
+    change["remove"] = fingerprint(old)
+    state = entry.runtime_data.profiles
+    state.change = change
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    if when != "before_config_write":
+        hass.config_entries.async_update_entry(entry, options=options)
+    if when != "before_sync":
+        state.removal(alice.id, None)
+        await state.save()
+        backend.enrolled_users.remove(alice.id)
+        backend.revisions.pop(alice.id)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    for path in wavs:
+        assert not await hass.async_add_executor_job(path.exists)
+    assert await hass.async_add_executor_job(other.exists)
+    assert backend.enrolled_users == {bob.id}
+    assert entry.options["voice_samples"] == [retained]
+    assert not entry.runtime_data.profiles.cleanup
+    status = (await send("status"))["result"]
+    assert status["training_receipts"][change["id"]] == "removed"
+    assert not any(name == "POST /train" for name, _ in backend.requests)
+
+
+@pytest.mark.asyncio
+async def test_removing_last_user_does_not_restore_it_on_reload(hass, promotion_environment):
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    for user in (alice, bob):
+        preview = (await send("status"))["result"]["removal_previews"][user.id]
+        response = await send("remove_profile", user_id=user.id, confirmation=preview["confirmation"])
+        assert response["result"]["removed"]
+    assert not backend.enrolled_users
+    assert not entry.options["voice_samples"]
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert not backend.enrolled_users and not entry.runtime_data.configured_users
+    assert sum(name == "POST /profiles/sync" for name, _ in backend.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_panel_test_does_not_consume_a_live_trial(hass, promotion_environment):
+    from custom_components.speaker_recognition import live_evaluation
+    from custom_components.speaker_recognition.recognition import SpeakerRecognition
+
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    item = entry.options["voice_samples"][0]["samples"][0]
+    wav = _managed_media_path(hass, item["media_content_id"])
+    data = base64.b64encode(await hass.async_add_executor_job(wav.read_bytes)).decode()
+    with patch.object(live_evaluation, "get_live_model_evaluation") as evaluation, patch.object(
+        SpeakerRecognition, "async_recognize", return_value=None
+    ) as recognize:
+        result = await send("test_sample", wav_base64=data)
+    assert result["result"]["available"] is False
+    recognize.assert_awaited_once()
+    evaluation.assert_not_called()

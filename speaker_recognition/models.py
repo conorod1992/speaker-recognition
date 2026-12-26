@@ -111,6 +111,18 @@ class TrainingRequest(BaseModel):
         return self
 
 
+class ShadowTrainingRequest(TrainingRequest):
+    """Optional link to the authoritative revision these recordings came from."""
+
+    source_revision: Optional[str] = Field(None, min_length=1, max_length=128)
+
+    @model_validator(mode="after")
+    def validate_source(self) -> "ShadowTrainingRequest":
+        if self.source_revision and not self.transaction:
+            raise ValueError("A source revision requires a single-profile transaction")
+        return self
+
+
 class TrainingResult(BaseModel):
     """Result of training operation."""
 

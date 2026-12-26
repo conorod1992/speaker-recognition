@@ -224,3 +224,25 @@ async def test_cleanup_ignores_missing_and_unmanaged_media_files(
     await async_cleanup_managed_samples(hass, samples, {"alice"})
 
     assert unrelated.read_bytes() == b"keep"
+
+
+def test_managed_root_symlink_is_never_used_for_recording_or_cleanup(hass, tmp_path):
+    from custom_components.speaker_recognition.enrollment import (
+        _write_wav, _old_unreferenced_recordings,
+    )
+
+    media = tmp_path / "media"
+    media.mkdir()
+    external = tmp_path / "external"
+    (external / "alice").mkdir(parents=True)
+    file = external / "alice/sample.wav"
+    file.write_bytes(b"keep")
+    root = media / "speaker_recognition_enrollment"
+    root.symlink_to(external, target_is_directory=True)
+    _set_media_root(hass, media)
+    ident = "media-source://media_source/local/speaker_recognition_enrollment/alice/sample.wav"
+    assert _managed_media_path(hass, ident) is None
+    assert not _old_unreferenced_recordings([root], set(), float("inf"))
+    with pytest.raises(ValueError):
+        _write_wav(root / "alice/sample.wav", b"new", 16000)
+    assert file.read_bytes() == b"keep"

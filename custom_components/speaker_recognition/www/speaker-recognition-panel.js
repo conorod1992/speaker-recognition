@@ -40,6 +40,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
   }
 
   connectedCallback() {
+    if (this._status && this._hass) this._refresh(true);
     this._render();
   }
 
@@ -66,8 +67,8 @@ class SpeakerRecognitionPanel extends HTMLElement {
 
   async _refresh(silent = false) {
     if (!this._hass) return;
+    const generation = ++this._statusGeneration;
     try {
-      const generation = ++this._statusGeneration;
       const status = await this._call({ type: "speaker_recognition/status" });
       if (generation !== this._statusGeneration) return;
       this._status = status;
@@ -109,7 +110,12 @@ class SpeakerRecognitionPanel extends HTMLElement {
         await this._refreshHistory(true);
       }
     } catch (err) {
+      if (generation !== this._statusGeneration) return;
       this._message = this._errorText(err);
+      if (this.isConnected && (this._pendingTraining || this._trainingBlocked())) {
+        clearTimeout(this._trainingPollTimer);
+        this._trainingPollTimer = setTimeout(() => this._refresh(true), 5000);
+      }
     }
     this._render();
   }
@@ -419,10 +425,16 @@ class SpeakerRecognitionPanel extends HTMLElement {
     clearTimeout(this._trainingPollTimer);
     const progress = this._status.training_status || {};
     const pending = this._pendingTraining;
-    if (pending && progress.operation_id === pending.id && ["ready", "failed"].includes(progress.state)) {
+    const receipt = pending?.id && this._status.training_receipts?.[pending.id];
+    const confirmed = pending && receipt === (pending.remove ? "removed" : "trained");
+    const finished = pending?.id && progress.operation_id === pending.id && ["ready", "failed"].includes(progress.state);
+    if (pending && (confirmed || finished)) {
       this._pendingTraining = null;
-      this._message = progress.message;
-      if (progress.state === "ready" && !pending.remove && (this._status.backend_profiles || []).includes(pending.user)) {
+      const success = confirmed || progress.state === "ready";
+      const outcome = pending.remove ? "Voice profile removed." : (pending.index != null
+        ? `Recording ${pending.index + 1} replaced.` : "Voice profile updated.");
+      this._message = success ? [outcome, this._trainingSummary(this._status.training_details?.[pending.user])].filter(Boolean).join(" ") : progress.message;
+      if (success && !pending.remove && (this._status.backend_profiles || []).includes(pending.user)) {
         this._lastTrainedUserId = pending.user;
         if (this._userId === pending.user) this._replacementIndex = null;
       }
@@ -459,14 +471,16 @@ class SpeakerRecognitionPanel extends HTMLElement {
         user_id: user,
         ...(confirm ? { replace_backend: confirm } : {}),
       });
-      if (result.pending || result.committed === false) {
-        this._pendingTraining = { user, id: result.operation_id };
+      if (result?.pending && result.operation_id) {
+        this._pendingTraining = { user, id: result.operation_id, index };
         this._message = "Checking training status. Your recordings are saved.";
-      } else {
+      } else if (result?.committed === true || (result?.committed == null && !result?.pending && Number.isInteger(result?.samples) && result.samples > 0)) {
         const outcome = index == null ? "Voice profile updated." : `Recording ${index + 1} replaced.`;
         this._message = [outcome, this._trainingSummary(result.details)].filter(Boolean).join(" ");
         this._lastTrainedUserId = user;
         if (this._userId === user) this._replacementIndex = null;
+      } else {
+        this._message = "Training could not be confirmed. Refresh the profile before trying again.";
       }
       await this._refresh(true);
     } catch (err) {
@@ -516,7 +530,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
   }
 
   async _testProfile() {
-    if (this._recordingPending || this._recording) return;
+    if (this._busy || this._recordingPending || this._recording || this._trainingBlocked()) return;
     if (!this._lastWav) {
       this._message = "Record an arbitrary phrase first, then choose Test profile.";
       this._render();
@@ -815,6 +829,9 @@ class SpeakerRecognitionPanel extends HTMLElement {
             ${summary ? `<p class="muted" id="profileTrainingDetails">Last training · ${this._escape(summary)}</p>` : ""}
             ${s.unmanaged_count ? `<p class="muted">${Number(s.unmanaged_count)} other backend profiles are outside this installation. These voices are excluded from matching.</p>` : ""}
             ${s.invalid_profile_count ? `<p class="warning">${Number(s.invalid_profile_count)} stored profiles could not be read. Check the backend storage and backups.</p>` : ""}
+            ${s.shadow_conflict_count ? `<p class="warning">A different experimental profile was found. That copy was left unchanged and excluded from comparisons.</p>` : ""}
+            ${s.changed_remote_count ? `<p class="warning">A backend profile changed independently during removal. Its newer copy was kept outside this installation.</p>` : ""}
+            ${s.media_cleanup_pending ? `<p class="warning">Some old recordings could not be removed. Check media access. Cleanup will retry on reload.</p>` : ""}
             ${s.shadow_cleanup_pending ? `<p class="warning">The experimental engine still needs to finish profile removal. Home Assistant will retry.</p>` : ""}
             ${unpaired ? `<div class="result warningStatus"><strong>Confirm the backend profile</strong>
               <p>This voice is paused until you approve rebuilding it from Home Assistant recordings on this backend.</p>

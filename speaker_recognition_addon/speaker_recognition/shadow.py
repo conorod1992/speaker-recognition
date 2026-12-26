@@ -47,7 +47,7 @@ class ShadowRecognitionService:
         self._last_error = None
 
     def record_error(self, error: Exception) -> None:
-        self._last_error = f"{type(error).__name__}: {error}"
+        self._last_error = type(error).__name__
 
     def configure(self, config: Config) -> None:
         """Configure a lazy shadow engine without warming it on startup."""

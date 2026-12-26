@@ -90,6 +90,7 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
   }
 
   async _testProfile() {
+    if (this._busy || this._recordingPending || this._recording || this._trainingBlocked()) return;
     if (!this._lastWav) {
       this._message = "Record a phrase first, then choose Test profile.";
       this._render();

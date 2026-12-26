@@ -151,7 +151,16 @@ async def websocket_status(
         if user.is_active and not user.system_generated
     ]
     active = {user["id"] for user in users}
-    backend_profiles = sorted((set(configured) & remote & active) - conflicts)
+    backend_profiles = sorted((set(configured) & remote & active) - conflicts
+                              - set(getattr(runtime, "restore_failures", set())))
+    receipts = {}
+    if runtime is not None and entry.state is ConfigEntryState.LOADED:
+        for user, item in getattr(getattr(runtime, "profiles", None), "confirmed", {}).items():
+            if user in backend_profiles and item.get("id"):
+                receipts[item["id"]] = "trained"
+        for user, item in getattr(getattr(runtime, "profiles", None), "removing", {}).items():
+            if user not in configured and item.get("primary_complete"):
+                receipts[item["id"]] = "removed"
     conflicts |= (active & remote) - set(configured)
     names = {user.id: user.name for user in auth_users if not user.system_generated}
     inactive = [{"id": user, "name": names.get(user) or "Deleted account"}
@@ -204,16 +213,23 @@ async def websocket_status(
             "configured": entry is not None,
             "users": users,
             "enrolled_users": configured,
-            "backend_loaded": runtime is not None,
+            "backend_loaded": runtime is not None and entry.state is ConfigEntryState.LOADED,
             "backend_profiles": backend_profiles,
             "versioned_profiles": bool(getattr(runtime, "versioned", False)),
             "training_status": domain_data.get("training_status", {}),
+            "training_receipts": receipts,
             "training_details": getattr(runtime, "training_details", {}),
             "restore_failures": sorted(getattr(runtime, "restore_failures", set())),
             "inactive_profiles": inactive,
             "unmanaged_count": len(remote - set(configured)),
             "invalid_profile_count": getattr(runtime, "invalid_profile_count", 0),
             "shadow_cleanup_pending": getattr(runtime, "shadow_cleanup_pending", False),
+            "shadow_conflict_count": len(getattr(runtime, "shadow_conflicts", set())),
+            "media_cleanup_pending": bool(getattr(getattr(runtime, "profiles", None), "cleanup", [])),
+            "changed_remote_count": sum(
+                bool(item.get("changed_remote"))
+                for item in getattr(getattr(runtime, "profiles", None), "removing", {}).values()
+            ),
             "profile_conflicts": {
                 user: runtime.revision_token(user) for user in conflicts
                 if callable(getattr(runtime, "revision_token", None))
@@ -753,6 +769,10 @@ async def _commit_change(hass, connection, msg, entry, options, success):
     }
     if not hass.config_entries.async_update_entry(entry, options=options):
         completion.cancel()
+        domain["training_status"] = {
+            **domain["training_status"], "state": "failed",
+            "message": "The profile changed. Refresh and try again.",
+        }
         connection.send_error(msg["id"], "profile_changed", "Refresh the profile and try again.")
         return
     try:
@@ -821,6 +841,8 @@ async def websocket_remove_profile(hass, connection, msg):
         return
     options = mark_change(dict(entry.options), user)
     options["profile_change"]["remove"] = fingerprint(row)
+    if user not in runtime.profiles.confirmed or user in runtime.conflicts:
+        options["profile_change"]["cleanup"] = row
     options[CONF_VOICE_SAMPLES] = [r for r in profiles if r.get(CONF_USER) != user]
     await _commit_change(hass, connection, msg, entry, options, {"removed": True})
 
@@ -876,7 +898,7 @@ async def websocket_test_sample(
     try:
         wav_data = base64.b64decode(msg["wav_base64"], validate=True)
         pcm_data, sample_rate = await hass.async_add_executor_job(decode_wav, wav_data)
-        result = await entry.runtime_data.async_recognize(pcm_data, sample_rate)
+        result = await entry.runtime_data.async_test_recognize(pcm_data, sample_rate)
     except InsufficientSpeechError as err:
         connection.send_error(msg["id"], "insufficient_speech", str(err))
         return

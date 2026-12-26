@@ -9,7 +9,7 @@ from custom_components.speaker_recognition import (
 from custom_components.speaker_recognition.promotions import pending_promotions
 from tests_real_ha import test_concurrency_failure_isolation as assist
 from tests_real_ha.test_migration_media_upgrade import _legacy_entry
-from tests_real_ha.test_promoted_samples import promotion_environment  # noqa: F401
+from tests_real_ha.test_promoted_samples import _promotion_environment  # noqa: F401
 
 pytestmark = pytest.mark.asyncio
 

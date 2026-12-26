@@ -467,3 +467,49 @@ test("recording guidance flags duplicates even when the audio is usable", t => {
   p._render();
   assert.match(p.shadowRoot.textContent, /Duplicate audio/);
 });
+
+
+test("restart receipts finish only the original replacement even after another update", t => {
+  const { p } = setup(t);
+  p._replacementIndex = 2;
+  p._pendingTraining = { id: "original", user: "alice", index: 2 };
+  p._status.backend_profiles = ["alice", "bob"];
+  p._status.training_status = { operation_id: "other", state: "ready" };
+  p._status.training_receipts = { original: "removed", other: "trained" };
+  p._checkTrainingStatus();
+  assert.equal(p._lastTrainedUserId, null);
+  p._status.training_receipts.original = "trained";
+  p._checkTrainingStatus();
+  assert.equal(p._lastTrainedUserId, "alice");
+  assert.equal(p._replacementIndex, null);
+  assert.match(p._message, /Recording 3 replaced/);
+});
+
+test("incomplete responses cannot mark training successful or discard a draft", async t => {
+  const { p } = setup(t);
+  p._replacementIndex = 0;
+  p._refresh = async () => {};
+  for (const result of [{}, { pending: true }, { committed: false }, null]) {
+    p._call = async () => result;
+    await p._commitEnrollment();
+    assert.equal(p._replacementIndex, 0);
+    assert.equal(p._lastTrainedUserId, null);
+    assert.match(p._message, /could not be confirmed/);
+  }
+});
+
+test("panel profile tests cannot submit while a recording or training is active", async t => {
+  const { p } = setup(t);
+  let count = 0;
+  p._call = async () => { count++; return { available: false }; };
+  p._lastWav = new Uint8Array([0, 0]);
+  p._recordingPending = true;
+  await p._testProfile();
+  p._recordingPending = false;
+  p._status.training_status = { state: "training" };
+  await p._testProfile();
+  assert.equal(count, 0);
+  p._status.training_status = { state: "ready" };
+  await p._testProfile();
+  assert.equal(count, 1);
+});

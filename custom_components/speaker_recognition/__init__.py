@@ -283,6 +283,7 @@ async def async_setup_main_entry(
         await async_reconcile_promotions(hass, voice_samples)
         if pending_user is None or pending_succeeded:
             await async_consume_committed_drafts(hass, voice_samples)
+        await _async_cleanup_replaced_media(hass, recognition, voice_samples)
         for user in recognition.profiles.removing.keys() - recognition.configured_users:
             item = recognition.profiles.removing[user]
             if not item.get("cleaned"):
@@ -428,10 +429,15 @@ async def _async_update_main_entry(
         return
 
     if changed_users:
-        await async_cleanup_managed_samples(
-            hass, previous_samples, changed_users, retained_samples=voice_samples
-        )
         try:
+            # The journal also covers a crash before this listener can run.
+            if isinstance(recognition, SpeakerRecognition):
+                await _async_cleanup_replaced_media(hass, recognition, voice_samples)
+                await recognition.profiles.save()
+            else:
+                await async_cleanup_managed_samples(
+                    hass, previous_samples, changed_users, retained_samples=voice_samples
+                )
             await async_reconcile_promotions(hass, voice_samples)
             await async_consume_committed_drafts(hass, voice_samples)
         except OSError:
@@ -448,6 +454,15 @@ async def _async_update_main_entry(
         # Training has committed, even if availability delays the new runtime.
         # Keep sidebar transactions excluded until the reload has finished.
         _resolve_enrollment_commits(hass, changed_users, True if reloaded else None)
+
+
+async def _async_cleanup_replaced_media(hass, recognition, retained):
+    """Retry superseded integration-owned WAV deletion until it succeeds."""
+    rows = recognition.profiles.cleanup
+    if rows and await async_cleanup_managed_samples(
+        hass, rows, {row["user"] for row in rows}, retained_samples=retained
+    ):
+        rows.clear()
 
 
 async def async_update_stt_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:

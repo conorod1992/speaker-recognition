@@ -191,6 +191,7 @@ class SpeakerRecognizer:
         if not directory.is_dir():
             return
         profile_storage.recover(directory)
+        profile_storage.discard_staging(directory)
         dimension = getattr(self._engine, "embedding_dimension", None)
         targets = set(directory.glob("*_profile.npz"))
         targets.update(path.with_suffix(".npz") for path in directory.glob("*_profile.bak"))
@@ -425,7 +426,7 @@ class SpeakerRecognizer:
                     try:
                         legacy.unlink(missing_ok=True)
                     except OSError:
-                        _LOGGER.warning("Committed legacy profile cleanup deferred: %s", legacy)
+                        _LOGGER.warning("Committed legacy profile cleanup deferred")
 
     def sync_profiles(
         self, desired_users: set[str], remove_revisions: Optional[dict[str, str]] = None
@@ -439,17 +440,11 @@ class SpeakerRecognizer:
         removed: list[str] = []
         for user_id in sorted(obsolete):
             path = self._profile_path(user_id)
-            # Remove recovery state first so a restart cannot resurrect a
-            # deliberately deleted profile after an interrupted replacement.
-            path.with_suffix(".bak").unlink(missing_ok=True)
-            if path.exists():
-                path.unlink()
-            if self.engine_id == DEFAULT_ENGINE_ID:
-                legacy_name = f"{user_id}_embedding.npy"
-                if Path(legacy_name).name == legacy_name:
-                    legacy = self._embeddings_directory / legacy_name
-                    if legacy.exists():
-                        legacy.unlink()
+            legacy_name = f"{user_id}_embedding.npy"
+            legacy = None
+            if self.engine_id == DEFAULT_ENGINE_ID and Path(legacy_name).name == legacy_name:
+                legacy = self._embeddings_directory / legacy_name
+            profile_storage.remove(path, legacy)
             self._reference_embeddings.pop(user_id, None)
             self._sample_embeddings.pop(user_id, None)
             self._sample_numbers.pop(user_id, None)

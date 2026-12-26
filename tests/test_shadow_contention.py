@@ -34,3 +34,21 @@ async def test_shadow_burst_fails_fast_and_health_remains_responsive(monkeypatch
         finally:
             api._SHADOW_LOCK.release()
             await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_shadow_train_rejects_a_deleted_or_stale_source(monkeypatch):
+    from speaker_recognition import api
+
+    monkeypatch.setattr(api, "shadow_service", SimpleNamespace(enabled=True))
+    monkeypatch.setattr(api, "recognizer", SimpleNamespace(profile_revisions={"alice": "a" * 32}))
+    transport = httpx.ASGITransport(app=api.app)
+    payload = {
+        "voice_samples": [{"user": "alice", "audio": {"audio_data": "AA=="}}] * 3,
+        "transaction": {"operation_id": "b" * 32, "expected_revision": None},
+        "source_revision": "b" * 32,
+    }
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        for versions in ({"alice": "a" * 32}, {}):
+            api.recognizer.profile_revisions = versions
+            assert (await client.post("/shadow/train", json=payload)).status_code == 409
