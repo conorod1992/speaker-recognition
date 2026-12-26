@@ -79,7 +79,7 @@ async def websocket_enhancement_preview(
             msg["id"], "audio_unavailable", "The live-test audio is no longer available"
         )
         return
-    connection.send_result(msg["id"], result)
+    connection.send_result(msg["id"], {**result, "expires_at": clip.get("expires_at")})
 
 
 def async_register_enhancement_websocket(hass: HomeAssistant) -> None:

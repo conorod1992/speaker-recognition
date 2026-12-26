@@ -45,18 +45,25 @@ class SpeakerRecognitionPanel extends HTMLElement {
   }
 
   disconnectedCallback() {
-    this._recordingGeneration += 1;
     if (this._satelliteCapture) this._cancelCapture();
-    this._recordingPending = false;
     if (this._pollTimer) clearTimeout(this._pollTimer);
     if (this._livePollTimer) clearTimeout(this._livePollTimer);
     this._statusGeneration++;
     clearTimeout(this._trainingPollTimer);
     if (this._qualityPollTimer) clearTimeout(this._qualityPollTimer);
-    if (this._recordingStopTimer) clearTimeout(this._recordingStopTimer);
+    this._clearLocalRecording();
+  }
+
+  _clearLocalRecording() {
+    // A microphone prompt or file read may finish after the selected
+    // person, recording, or the latest attempt has already changed.
+    this._recordingGeneration++;
+    this._recordingPending = false;
+    clearTimeout(this._recordingStopTimer);
     this._recordingStopTimer = null;
     this._stopRecorderTracks();
     this._recording = null;
+    this._stopRecordingPlayback();
     this._lastWav = null;
   }
 
@@ -79,7 +86,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
         this._qualityPollTimer = setTimeout(() => this._refresh(true), 1000);
       }
       if (!this._status.users.some(item => item.id === this._userId)) {
-        this._lastWav = null;
+        this._clearLocalRecording();
         this._replacementIndex = null;
         this._userId = "";
       }
@@ -91,7 +98,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
       if (replacement != null && this._replacementIndex !== replacement) {
         this._replacementIndex = replacement;
         this._sampleIndex = 0;
-        this._lastWav = null;
+        this._clearLocalRecording();
       }
       const enrollmentSatellites = this._status.enrollment_satellites || this._status.satellites || [];
       if (!this._satelliteId && enrollmentSatellites.length) {
@@ -102,7 +109,8 @@ class SpeakerRecognitionPanel extends HTMLElement {
         this._liveSatelliteId = availableSatellites[0]?.entity_id || "";
       }
       if (!(this._status.backend_profiles || []).includes(this._liveExpectedUserId)) this._liveExpectedUserId = "";
-      if (this._sampleIndex >= this._status.phrases.length) {
+      if (this._sampleIndex && this._sampleIndex >= this._status.phrases.length) {
+        this._clearLocalRecording();
         this._sampleIndex = this._nextIncompleteSample(-1);
       }
       if (!silent) {
@@ -157,13 +165,13 @@ class SpeakerRecognitionPanel extends HTMLElement {
 
   async _startRecording() {
     if (this._recordingPending || this._recording || this._busy) return;
-    this._lastWav = null;
+    this._clearLocalRecording();
     if (!this._canUseMicrophone()) {
       this._message = "Microphone access is unavailable here. Open Home Assistant over HTTPS, record with a voice satellite, or upload an existing WAV file from the integration options.";
       this._render();
       return;
     }
-    const generation = ++this._recordingGeneration;
+    const generation = this._recordingGeneration;
     this._recordingPending = true;
     this._message = "";
     this._render();
@@ -267,26 +275,59 @@ class SpeakerRecognitionPanel extends HTMLElement {
     return btoa(binary);
   }
 
-  _playRecording() {
+  _stopAudio(audio) {
+    if (!audio.paused) audio.pause();
+    audio.removeAttribute("src");
+    if (audio.readyState) audio.load();
+  }
+
+  _stopRecordingPlayback() {
+    const current = this._recordingPlayback;
+    if (!current) return;
+    this._recordingPlayback = null;
+    const { audio, url } = current;
+    audio.onended = audio.onerror = null;
+    this._stopAudio(audio);
+    URL.revokeObjectURL(url);
+  }
+
+  async _playRecording() {
     if (!this._lastWav || this._recordingPending || this._recording) return;
+    this._stopRecordingPlayback();
+    const audio = new Audio();
     const url = URL.createObjectURL(new Blob([this._lastWav], { type: "audio/wav" }));
-    const audio = new Audio(url);
-    audio.onended = () => URL.revokeObjectURL(url);
-    audio.play();
+    const current = { audio, url };
+    this._recordingPlayback = current;
+    const failed = () => {
+      if (current !== this._recordingPlayback) return;
+      this._stopRecordingPlayback();
+      this._message = "Could not play this recording. Check the WAV or record a new take.";
+      this._render();
+    };
+    audio.onended = () => {
+      if (current === this._recordingPlayback) this._stopRecordingPlayback();
+    };
+    audio.onerror = failed;
+    try {
+      audio.src = url;
+      await audio.play();
+    } catch {
+      failed();
+    }
   }
 
   async _importWav(file) {
     if (!file || this._busy || this._recordingPending || this._recording) return;
-    this._lastWav = null;
-    const target = [this._userId, this._sampleIndex, this._replacementIndex];
+    this._clearLocalRecording();
+    const generation = this._recordingGeneration;
     try {
       if (file.size > 16 * 1024 * 1024) throw new Error("WAV file exceeds the 16 MiB upload limit");
       const wav = await file.arrayBuffer();
-      if (!this.isConnected || target.some((value, index) =>
-        value !== [this._userId, this._sampleIndex, this._replacementIndex][index])) return;
+      if (!this.isConnected || generation !== this._recordingGeneration) return;
       this._lastWav = new Uint8Array(wav);
       this._message = "WAV loaded. Play it back or choose Use this recording to save it.";
     } catch (err) {
+      if (!this.isConnected || generation !== this._recordingGeneration) return;
       this._message = this._errorText(err);
     }
     this._render();
@@ -313,7 +354,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
       const label = this._replacementIndex == null ? `Sample ${savedIndex + 1}` : `Replacement for recording ${this._replacementIndex + 1}`;
       this._message = `${label} saved as a draft (${quality.duration}s)` +
         (warnings.length ? `. Note: ${warnings.join(" and ")}.` : ".");
-      this._lastWav = null;
+      this._clearLocalRecording();
       await this._refresh(true);
       if (this._replacementIndex == null) this._sampleIndex = this._nextIncompleteSample(savedIndex);
     } catch (err) {
@@ -326,7 +367,8 @@ class SpeakerRecognitionPanel extends HTMLElement {
 
   async _startSatellite() {
     this._qualityPollAttempts = 0;
-    if (!this._userId || !this._satelliteId) return;
+    if (!this._userId || !this._satelliteId || this._busy || this._recording || this._recordingPending) return;
+    this._clearLocalRecording();
     this._busy = true;
     this._message = "The selected satellite will read the phrase, then listen for your reply…";
     this._render();
@@ -380,7 +422,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
         this._message = this._replacementIndex == null
           ? `Sample ${index + 1} captured from the satellite.`
           : `Replacement for recording ${this._replacementIndex + 1} captured. Train to apply it.`;
-        this._lastWav = null;
+        this._clearLocalRecording();
         if (this._replacementIndex == null) this._sampleIndex = this._nextIncompleteSample(index);
       } else if (failed.includes(sessionId) || Date.now() - started > 90000) {
         this._message = "No matching satellite recording was saved. Check the proxy settings and retry this phrase.";
@@ -409,7 +451,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
         user_id: user,
       });
       if (user === this._userId) {
-        this._lastWav = null;
+        this._clearLocalRecording();
         this._replacementIndex = null;
       }
       this._message = `${result.discarded} unfinished recording(s) discarded. Active profile unchanged.`;
@@ -444,7 +486,10 @@ class SpeakerRecognitionPanel extends HTMLElement {
       this._message = success ? [outcome, this._trainingSummary(this._status.training_details?.[pending.user])].filter(Boolean).join(" ") : progress.message;
       if (success && !pending.remove && (this._status.backend_profiles || []).includes(pending.user)) {
         this._lastTrainedUserId = pending.user;
-        if (this._userId === pending.user) this._replacementIndex = null;
+        if (this._userId === pending.user && this._replacementIndex != null) {
+          this._clearLocalRecording();
+          this._replacementIndex = null;
+        }
       }
     }
     if (this.isConnected && this._trainingBlocked()) {
@@ -487,7 +532,10 @@ class SpeakerRecognitionPanel extends HTMLElement {
         const outcome = index == null ? "Voice profile updated." : `Recording ${index + 1} replaced.`;
         this._message = [outcome, this._trainingSummary(result.details)].filter(Boolean).join(" ");
         this._lastTrainedUserId = user;
-        if (this._userId === user) this._replacementIndex = null;
+        if (this._userId === user && this._replacementIndex != null) {
+          this._clearLocalRecording();
+          this._replacementIndex = null;
+        }
       } else {
         this._message = "Training could not be confirmed. Refresh the profile before trying again.";
       }
@@ -524,7 +572,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
       if (user === this._userId) {
         this._replacementIndex = null;
         this._sampleIndex = 0;
-        this._lastWav = null;
+        this._clearLocalRecording();
       }
       if (user === this._lastTrainedUserId) this._lastTrainedUserId = null;
       this._profileHealthUserId = null;
@@ -793,7 +841,8 @@ class SpeakerRecognitionPanel extends HTMLElement {
     const liveProfiles = s?.backend_profiles || [];
     const viewState = this._captureViewState();
     const previousNodes = Array.from(this.shadowRoot.childNodes);
-    const retainedAudio = new Map(Array.from(this.shadowRoot.querySelectorAll("audio[src]")).map(audio => [audio.getAttribute("src"), audio]));
+    // The original and DSP clips can be byte-for-byte identical.
+    const retainedAudio = new Set(this.shadowRoot.querySelectorAll("audio[src]"));
     const template = document.createElement("template");
     template.innerHTML = `
       <style>
@@ -914,9 +963,9 @@ class SpeakerRecognitionPanel extends HTMLElement {
     const incoming = template.content.querySelector(".wrap");
     this.shadowRoot.append(template.content);
     for (const audio of incoming.querySelectorAll("audio[src]")) {
-      const retained = retainedAudio.get(audio.getAttribute("src"));
+      const retained = Array.from(retainedAudio).find(old => old.getAttribute("src") === audio.getAttribute("src"));
       if (!retained) continue;
-      retainedAudio.delete(audio.getAttribute("src"));
+      retainedAudio.delete(retained);
       // State-preserving moves keep playback alive on browsers that support them.
       if (audio.parentNode.moveBefore) {
         audio.parentNode.moveBefore(retained, audio);
@@ -925,6 +974,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
         audio.replaceWith(retained);
       }
     }
+    for (const audio of retainedAudio) this._stopAudio(audio);
     for (const node of previousNodes) node.remove();
     if (this._busy || this._recording || this._recordingPending || this._status?.training_status?.state === "training") {
       for (const control of this.shadowRoot.querySelectorAll("#userSelect, [data-sample], #replaceSampleSelect, #cancelReplaceBtn, #satelliteSelect, #satelliteBtn, #commitBtn, #trainPromotedBtn, #discardStagedBtn, #discardPromotedBtn, [data-remove-profile], [data-discard-draft], #rebuildProfileBtn")) control.disabled = true;
@@ -975,7 +1025,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
       this._userId = e.target.value;
       this._replacementIndex = this._status.replacement_drafts?.[this._userId] ?? null;
       this._sampleIndex = this._replacementIndex == null ? this._nextIncompleteSample(-1) : 0;
-      this._lastWav = null;
+      this._clearLocalRecording();
       this._render();
     };
     if ($("satelliteSelect")) $("satelliteSelect").onchange = (e) => { this._satelliteId = e.target.value; };
@@ -987,12 +1037,12 @@ class SpeakerRecognitionPanel extends HTMLElement {
       this._message = "";
       this._replacementIndex = Number(event.target.value);
       this._sampleIndex = 0;
-      this._lastWav = null;
+      this._clearLocalRecording();
       this._render();
     };
     if ($("cancelReplaceBtn")) $("cancelReplaceBtn").onclick = () => {
       this._replacementIndex = null;
-      this._lastWav = null;
+      this._clearLocalRecording();
       this._render();
     };
     if ($("stopBtn")) $("stopBtn").onclick = () => this._stopRecording();
@@ -1022,7 +1072,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
     if ($("liveTestBtn")) $("liveTestBtn").onclick = () => this._startLiveTest();
     if ($("refreshHistoryBtn")) $("refreshHistoryBtn").onclick = () => this._refreshHistory();
     for (const button of this.shadowRoot.querySelectorAll("[data-sample]")) {
-      button.onclick = () => { this._sampleIndex = Number(button.dataset.sample); this._lastWav = null; this._render(); };
+      button.onclick = () => { this._sampleIndex = Number(button.dataset.sample); this._clearLocalRecording(); this._render(); };
     }
     for (const button of this.shadowRoot.querySelectorAll("[data-feedback]")) {
       const card = button.closest("[data-feedback-card]");

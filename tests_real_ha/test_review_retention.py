@@ -154,9 +154,13 @@ async def test_live_preview_shares_review_retention_and_discards_transient_pcm(
         await hass.async_block_till_done()
         assert not domain["utterance_audio"]
 
+    assert (await _call(client, "configure_review_audio", enabled=True,
+                        max_clips=10, max_days=1))["success"]
     await record_live(7)
     preview = await _call(client, "enhancement_preview", utterance_sequence=7)
     assert preview["result"]["original_wav_base64"]
+    clip = get_decision_history(hass).review_audio_for_turn(7, "stt.speaker_recognition")
+    assert preview["result"]["expires_at"] == clip["expires_at"] is not None
     clear = await _call(client, "clear_review_audio", confirm=True)
     assert clear["result"]["removed"] == 1
     denied = await _call(client, "enhancement_preview", utterance_sequence=7)

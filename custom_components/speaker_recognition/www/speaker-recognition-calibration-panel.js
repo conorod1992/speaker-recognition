@@ -16,6 +16,9 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
   }
 
   _releasePlayback(id) {
+    for (const audio of this.shadowRoot.querySelectorAll("audio[data-review-audio]")) {
+      if (audio.dataset.reviewAudio === id) this._stopAudio(audio);
+    }
     const url = this._reviewAudioUrls.get(id);
     if (url) URL.revokeObjectURL(url);
     this._reviewAudioUrls.delete(id);
@@ -26,6 +29,7 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
   _clearReviewPlayback() {
     this._playbackGeneration++;
     for (const id of this._reviewAudioUrls.keys()) this._releasePlayback(id);
+    this._clearEnhancementPreview?.();
   }
 
   disconnectedCallback() {
@@ -41,6 +45,11 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
       const activeIds = new Set((this._history.decisions || []).filter(item => item.has_audio).map(item => item.decision_id));
       for (const decisionId of this._reviewAudioUrls.keys()) {
         if (!activeIds.has(decisionId)) this._releasePlayback(decisionId);
+      }
+      if ((this._enhancementPreview || this._enhancementBusy) &&
+          !this._history.decisions?.some(row => row.has_audio &&
+            row.utterance_sequence === this._enhancementSequence)) {
+        this._clearEnhancementPreview?.("This test recording is no longer available.");
       }
     } catch (err) {
       this._historyMessage = this._errorText(err);
@@ -173,12 +182,17 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
         if (generation !== this._playbackGeneration || !this.isConnected) return;
         const item = this._history?.decisions?.find(row => row.decision_id === decisionId);
         if (!item?.has_audio) return;
+        const remaining = clip.expires_at ? Date.parse(clip.expires_at) - Date.now() : 60000;
+        if (!(remaining > 0)) {
+          item.has_audio = false;
+          this._render();
+          return;
+        }
         const sampleRate = Number(clip.sample_rate || 0);
         if (!sampleRate || !clip.pcm_base64) throw new Error("The saved clip is invalid");
         url = this._reviewWavUrl(this._base64ToBytes(clip.pcm_base64), sampleRate);
         this._releasePlayback(decisionId);
         this._reviewAudioUrls.set(decisionId, url);
-        const remaining = clip.expires_at ? Date.parse(clip.expires_at) - Date.now() : 60000;
         this._playbackExpiry.set(decisionId, setTimeout(() => {
           this._releasePlayback(decisionId);
           if (remaining <= 60000 && clip.expires_at) item.has_audio = false;

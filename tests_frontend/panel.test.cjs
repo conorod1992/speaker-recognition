@@ -654,3 +654,134 @@ test("a retake asks for the original phrase and full retraining remains optional
   p._render();
   assert.match(p.shadowRoot.querySelector(".sampleProgress").textContent, /0 of 5 recordings ready/);
 });
+
+const comparisonClip = { original_wav_base64: "d2F2MQ==", enhanced_wav_base64: "d2F2Mg==", sample_rate: 16000 };
+
+test("clearing review recordings removes both live comparison players and blocks late replies", async t => {
+  const { p, w } = setup(t);
+  p._status.live_test_result = { utterance_sequence: 4, stt_entity_id: "stt.a" };
+  p._settings.review_audio = { enabled: true, max_clips: 10, max_days: 0, retained: 1 };
+  p._call = async () => comparisonClip;
+  await p._loadEnhancementPreview(4);
+  const players = [...p.shadowRoot.querySelectorAll(".audioCompare audio[src]")];
+  assert.equal(players.length, 2);
+  w.confirm = () => true;
+  p._refreshHistory = async () => {};
+  p._call = async () => ({ ...p._settings.review_audio, retained: 0, removed: 1 });
+  await p._saveReviewPrivacy(true);
+  assert.equal(p._enhancementPreview, null);
+  assert.equal(p.shadowRoot.querySelectorAll(".audioCompare audio[src]").length, 0);
+  assert.ok(players.every(player => !player.hasAttribute("src")));
+  let resolve;
+  p._call = () => new Promise(done => { resolve = done; });
+  const reply = p._loadEnhancementPreview(4);
+  p._clearReviewPlayback();
+  resolve(comparisonClip);
+  await reply;
+  assert.equal(p._enhancementPreview, null);
+  assert.equal(p._enhancementBusy, false);
+});
+
+test("comparison audio follows expiration, dismissal, supersession and disconnect", async t => {
+  const { p } = setup(t);
+  p._status.live_test_result = { utterance_sequence: 7, stt_entity_id: "stt.a" };
+  p._call = async () => ({ ...comparisonClip, expires_at: new Date(Date.now() - 1000).toISOString() });
+  await p._loadEnhancementPreview(7);
+  assert.equal(p._enhancementPreview, null);
+  p._call = async () => comparisonClip;
+  await p._loadEnhancementPreview(7);
+  p._hass = { states: {} };
+  p._call = async msg => msg.type.endsWith("/settings") ? p._settings : { decisions: [] };
+  await p._refreshHistory();
+  assert.equal(p._enhancementPreview, null);
+  let resolve;
+  p._call = () => new Promise(done => { resolve = done; });
+  const old = p._loadEnhancementPreview(7);
+  p._status.live_test_result = { utterance_sequence: 8, stt_entity_id: "stt.a" };
+  resolve(comparisonClip);
+  await old;
+  assert.equal(p._enhancementPreview, null);
+  p._call = async () => comparisonClip;
+  await p._loadEnhancementPreview(8);
+  assert.ok(p._enhancementPreview);
+  p.remove();
+  assert.equal(p._enhancementPreview, null);
+  assert.equal(p.shadowRoot.querySelectorAll(".audioCompare audio[src]").length, 0);
+});
+
+test("late WAV imports cannot replace a newer take for the same recording", async t => {
+  const { p } = setup(t);
+  let finish;
+  const older = p._importWav({ size: 2, arrayBuffer: () => new Promise(resolve => { finish = resolve; }) });
+  await p._importWav({ size: 2, arrayBuffer: async () => Uint8Array.of(3, 4).buffer });
+  finish(Uint8Array.of(1, 2).buffer);
+  await older;
+  assert.deepEqual([...p._lastWav], [3, 4]);
+  let reject;
+  const stale = p._importWav({ size: 1, arrayBuffer: () => new Promise((_, no) => { reject = no; }) });
+  await p._importWav({ size: 2, arrayBuffer: async () => Uint8Array.of(5, 6).buffer });
+  reject(new Error("outdated import failure"));
+  await stale;
+  assert.doesNotMatch(p._message, /outdated/);
+});
+
+test("enrollment playback stops on user change, failed playback and disconnect", async t => {
+  const { p, w } = setup(t);
+  const revoked = [], players = [];
+  let nextId = 0;
+  w.URL.createObjectURL = () => "blob:test-" + nextId++;
+  w.URL.revokeObjectURL = value => revoked.push(value);
+  w.Audio = class {
+    constructor(url) { this.src = url; players.push(this); }
+    play() { return players.length === 2 ? Promise.reject(new Error("bad WAV")) : Promise.resolve(); }
+    pause() { this.paused = true; }
+    removeAttribute(key) { delete this[key]; }
+  };
+  p._lastWav = Uint8Array.of(1, 2);
+  await p._playRecording();
+  const select = p.shadowRoot.getElementById("userSelect");
+  select.value = "bob";
+  select.dispatchEvent(new w.Event("change"));
+  assert.ok(players[0].paused);
+  assert.deepEqual(revoked, ["blob:test-0"]);
+  p._lastWav = Uint8Array.of(3, 4);
+  await p._playRecording();
+  assert.match(p._message, /play/i);
+  await p._playRecording();
+  p.remove();
+  assert.ok(players[2].paused);
+  assert.deepEqual(revoked, ["blob:test-0", "blob:test-1", "blob:test-2"]);
+});
+
+test("disappearing users cannot transfer an active microphone take to another profile", async t => {
+  const { p, w } = setup(t), m = media(w, p);
+  p._hass = { states: {} };
+  const granted = p._startRecording();
+  m.grant();
+  await granted;
+  const newer = { ...p._status, users: [{ id: "bob", name: "Bob" }] };
+  p._call = async () => newer;
+  await p._refresh(true);
+  assert.equal(p._userId, "bob");
+  assert.equal(m.tracks[0].stopped, true);
+  assert.equal(p._recording, null);
+  assert.equal(p._lastWav, null);
+  assert.equal(p._recordingStopTimer, null);
+});
+
+test("identical live clips keep both players on refresh and stop both on dismissal", async t => {
+  const { p } = setup(t);
+  p._status.live_test_result = { utterance_sequence: 4, stt_entity_id: "stt.a" };
+  p._call = async () => ({ ...comparisonClip, enhanced_wav_base64: comparisonClip.original_wav_base64 });
+  await p._loadEnhancementPreview(4);
+  const players = () => [...p.shadowRoot.querySelectorAll(".audioCompare audio[src]")];
+  const [original, enhanced] = players();
+  p._render();
+  assert.equal(players()[0], original);
+  assert.equal(players()[1], enhanced);
+  p._status.live_test_result = null;
+  p._render();
+  assert.equal(players().length, 0);
+  assert.equal(original.hasAttribute("src"), false);
+  assert.equal(enhanced.hasAttribute("src"), false);
+});
