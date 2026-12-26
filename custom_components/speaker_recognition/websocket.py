@@ -476,6 +476,10 @@ async def websocket_stage_sample(
         if len(wav_data) > MAX_LOCAL_WAV_BYTES:
             raise ValueError("WAV file exceeds the 16 MiB upload limit")
         pcm_data, sample_rate = await hass.async_add_executor_job(decode_wav, wav_data)
+        user = await hass.auth.async_get_user(msg["user_id"])
+        if not user or user.system_generated or not user.is_active:
+            connection.send_error(msg["id"], "unknown_user", "Choose an active Home Assistant user")
+            return
         quality = await async_stage_pcm_sample(
             hass,
             msg["user_id"],
@@ -522,6 +526,10 @@ async def websocket_start_satellite_sample(
         )
         return
 
+    user = await hass.auth.async_get_user(msg["user_id"])
+    if not user or user.system_generated or not user.is_active:
+        connection.send_error(msg["id"], "unknown_user", "Choose an active Home Assistant user")
+        return
     sample_index = msg["sample_index"]
     try:
         replacement = _replacement_target(_main_entry(hass), msg)
@@ -555,6 +563,21 @@ async def websocket_start_satellite_sample(
         connection.send_error(msg["id"], "satellite_error", str(err))
         return
     connection.send_result(msg["id"], {"started": True, "session_id": session_id})
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): f"{DOMAIN}/cancel_satellite_sample",
+    vol.Required("satellite_id"): str,
+    vol.Required("session_id"): str,
+})
+@websocket_api.require_admin
+@callback
+def websocket_cancel_satellite_sample(hass, connection, msg):
+    """Cancel only the requested prompt, even if a newer one is already armed."""
+    cancel_satellite_session(hass, msg["satellite_id"], msg["session_id"])
+    connection.send_result(msg["id"], {
+        "captured": msg["session_id"] in completed_satellite_capture_ids(hass),
+    })
 
 
 @websocket_api.websocket_command(
@@ -726,6 +749,7 @@ async def _commit_change(hass, connection, msg, entry, options, success):
     completion.add_done_callback(release)
     domain["training_status"] = {
         "state": "training", "message": "Updating voice profiles…", "user_id": user_id,
+        "operation_id": options["profile_change"]["id"],
     }
     if not hass.config_entries.async_update_entry(entry, options=options):
         completion.cancel()
@@ -737,7 +761,9 @@ async def _commit_change(hass, connection, msg, entry, options, success):
     except asyncio.TimeoutError:
         succeeded = None
     if succeeded is None:
-        connection.send_result(msg["id"], {"pending": True, "committed": False})
+        connection.send_result(msg["id"], {
+            "pending": True, "committed": False, "operation_id": options["profile_change"]["id"],
+        })
     elif succeeded:
         connection.send_result(msg["id"], {
             **success, "details": runtime.training_details.get(user_id, {}),
@@ -905,6 +931,7 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_decision_feedback)
     websocket_api.async_register_command(hass, websocket_stage_sample)
     websocket_api.async_register_command(hass, websocket_start_satellite_sample)
+    websocket_api.async_register_command(hass, websocket_cancel_satellite_sample)
     websocket_api.async_register_command(hass, websocket_start_live_test)
     websocket_api.async_register_command(hass, websocket_commit_enrollment)
     websocket_api.async_register_command(hass, websocket_remove_profile)

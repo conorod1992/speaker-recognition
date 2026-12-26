@@ -32,6 +32,7 @@ from .const import (
     effective_use_basic_dsp,
 )
 from .proxy import validate_proxy_source
+from .telemetry import get_decision_history
 
 
 def _entries(hass: HomeAssistant) -> list[ConfigEntry]:
@@ -194,10 +195,12 @@ def websocket_settings(
                 }
             )
 
+    history = get_decision_history(hass)
     connection.send_result(
         msg["id"],
         {
             "main": main,
+            "review_audio": history.retention_settings() if history else None,
             "stt_entries": stt_entries,
             "conversation_entries": conversation_entries,
         },

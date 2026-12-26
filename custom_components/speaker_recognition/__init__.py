@@ -72,6 +72,14 @@ def _get_main_entry(hass: HomeAssistant) -> ConfigEntry | None:
     return None
 
 
+def _training_status(change, state, message) -> dict:
+    intent = change or {}
+    return {
+        "state": state, "message": message,
+        "user_id": intent.get("user"), "operation_id": intent.get("id"),
+    }
+
+
 def _resolve_enrollment_commits(
     hass: HomeAssistant, user_ids: set[str], succeeded: bool | None
 ) -> None:
@@ -143,6 +151,11 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 excluded.discard(sequence)
                 return
             history.record_event(dict(event.data))
+            # The shadow observer has already taken its own immutable reference.
+            # Only dedicated diagnostic previews need a replay cache.
+            live = domain_data.get("live_test_result")
+            if not isinstance(live, dict) or live.get("utterance_sequence") != sequence:
+                domain_data.get("utterance_audio", {}).pop(sequence, None)
 
         domain_data["decision_history_event_unsub"] = hass.bus.async_listen(
             "speaker_recognition_detected", _record_stt_decision
@@ -239,20 +252,20 @@ async def async_setup_main_entry(
     try:
         pending_succeeded = await async_initialize_recognition(recognition, pending_user)
     except (RecognitionBackendUnavailable, ProfileReconciliationFailed, TrainingPending, OSError) as error:
-        domain["training_status"] = {
-            "state": "retrying", "message": recognition.training_error or
+        domain["training_status"] = _training_status(
+            recognition.profiles.change, "retrying", recognition.training_error or
             "Waiting for profile reconciliation. Home Assistant will retry automatically.",
-        }
+        )
         raise ConfigEntryNotReady(
             "Speaker Recognition profiles are not ready"
         ) from error
 
     voice_samples = recognition.voice_samples
     if recognition.restore_failures:
-        domain["training_status"] = {
-            "state": "failed",
-            "message": recognition.training_error or "Check the incomplete profile recordings.",
-        }
+        domain["training_status"] = _training_status(
+            recognition.profiles.change, "failed",
+            recognition.training_error or "Check the incomplete profile recordings.",
+        )
     updated_options = dict(entry.options)
     if pending_succeeded:
         updated_options.pop(CONF_PENDING_ENROLLMENT, None)
@@ -262,7 +275,9 @@ async def async_setup_main_entry(
     if updated_options != entry.options:
         hass.config_entries.async_update_entry(entry, options=updated_options)
     if domain.get("training_status", {}).get("state") == "retrying":
-        domain["training_status"] = {"state": "ready", "message": "Profile reconciliation finished."}
+        domain["training_status"] = _training_status(
+            recognition.profiles.change, "ready", "Profile reconciliation finished."
+        )
 
     try:
         await async_reconcile_promotions(hass, voice_samples)
@@ -369,26 +384,25 @@ async def _async_update_main_entry(
         recognition.profiles.change = entry.options.get("profile_change", {})
     requested_change = entry.options.get("profile_change")
     if previous_samples != voice_samples or requested_change:
-        domain["training_status"] = {"state": "training", "message": "Updating voice profiles…"}
+        domain["training_status"] = _training_status(requested_change, "training", "Updating voice profiles…")
     try:
         changed_users = await async_apply_enrollment_update(
             recognition, voice_samples
         )
     except (TrainingPending, OSError):
-        domain["training_status"] = {
-            "state": "retrying", "message": "Checking training status. Keep the recordings until this finishes."
-        }
+        domain["training_status"] = _training_status(
+            requested_change, "retrying", "Checking training status. Keep the recordings until this finishes."
+        )
         try:
             await hass.config_entries.async_reload(entry.entry_id)
         finally:
             _resolve_enrollment_commits(hass, {row["user"] for row in [*previous_samples, *voice_samples]}, None)
         return
     except EnrollmentUpdateFailed as error:
-        domain["training_status"] = {
-            "state": "failed",
-            "message": getattr(recognition, "training_error", None) or
+        domain["training_status"] = _training_status(
+            requested_change, "failed", getattr(recognition, "training_error", None) or
             "Training failed. Check the recordings and try again.",
-        }
+        )
         updated_options = dict(entry.options)
         # Another options flow may have saved during training. Restore only the
         # failed users whose requested samples have not since been replaced.
@@ -427,7 +441,9 @@ async def _async_update_main_entry(
     try:
         reloaded = await hass.config_entries.async_reload(entry.entry_id)
         if changed_users and reloaded:
-            domain["training_status"] = {"state": "ready", "message": "Voice profiles updated."}
+            domain["training_status"] = _training_status(
+                requested_change, "ready", "Voice profiles updated."
+            )
     finally:
         # Training has committed, even if availability delays the new runtime.
         # Keep sidebar transactions excluded until the reload has finished.

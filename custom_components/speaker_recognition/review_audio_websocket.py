@@ -11,7 +11,7 @@ from homeassistant.core import HomeAssistant, callback
 
 from .const import DOMAIN
 from .promotions import confirmed_user, promotion_lock, promotion_target
-from .telemetry import get_decision_history
+from .telemetry import ReviewRetention, get_decision_history
 
 _REVIEW_LIMIT = 10
 _FEEDBACK_VALUES = ("correct", "wrong_speaker", "missed_speaker")
@@ -37,6 +37,7 @@ def websocket_review_decisions(
         msg["id"],
         {
             "decisions": decisions,
+            "retention": history.retention_settings(),
             "feedback_count": sum(1 for item in decisions if item.get("feedback")),
             "max_items": _REVIEW_LIMIT,
         },
@@ -66,7 +67,7 @@ def websocket_decision_audio(
         connection.send_error(
             msg["id"],
             "audio_expired",
-            "This clip is no longer in the ten-item review queue",
+            "This review clip is no longer available",
         )
         return
     connection.send_result(msg["id"], clip)
@@ -205,11 +206,58 @@ def websocket_review_dismiss_all(
         msg["id"], {"dismissed": history.dismiss_pending_reviews()}
     )
 
+@websocket_api.websocket_command({
+    vol.Required("type"): f"{DOMAIN}/configure_review_audio",
+    vol.Required("enabled"): bool,
+    vol.Required("max_clips"): vol.All(int, vol.Range(min=1, max=10)),
+    vol.Required("max_days"): vol.All(int, vol.Range(min=0, max=3650)),
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def websocket_configure_review_audio(hass, connection, msg):
+    """Update retention independently of profile settings and backend reloads."""
+    if type(msg["max_clips"]) is not int or type(msg["max_days"]) is not int:
+        connection.send_error(msg["id"], "invalid_retention", "Use whole numbers for days and recordings.")
+        return
+    await _update_retention(hass, connection, msg, ReviewRetention.load(msg))
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): f"{DOMAIN}/clear_review_audio",
+    vol.Required("confirm"): bool,
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def websocket_clear_review_audio(hass, connection, msg):
+    """Erase all retained clips, including reviewed results."""
+    if msg["confirm"] is not True:
+        connection.send_error(msg["id"], "confirmation_required", "Confirm clearing all review audio.")
+        return
+    await _update_retention(hass, connection, msg, None)
+
+
+async def _update_retention(hass, connection, msg, policy):
+    history = get_decision_history(hass)
+    if history is None:
+        connection.send_error(msg["id"], "history_unavailable", "History is unavailable")
+        return
+    try:
+        # A concurrent promotion must finish copying before the clear can return.
+        async with promotion_lock(hass):
+            settings = await history.async_set_retention(policy, clear=policy is None)
+    except OSError:
+        connection.send_error(msg["id"], "save_failed", "Could not persist audio settings. Check storage and retry.")
+        return
+    connection.send_result(msg["id"], settings)
+
+
 def async_register_review_audio_websocket(hass: HomeAssistant) -> None:
     """Register the bounded review queue, playback and simpler feedback commands."""
     data = hass.data.setdefault(DOMAIN, {})
     if data.get("review_audio_websocket_registered"):
         return
+    websocket_api.async_register_command(hass, websocket_configure_review_audio)
+    websocket_api.async_register_command(hass, websocket_clear_review_audio)
     websocket_api.async_register_command(hass, websocket_review_decisions)
     websocket_api.async_register_command(hass, websocket_decision_audio)
     websocket_api.async_register_command(hass, websocket_review_feedback)

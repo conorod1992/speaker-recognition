@@ -11,11 +11,25 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     this._calibrationBusy = false;
     this._showReviewed = false;
     this._reviewAudioUrls = new Map();
+    this._playbackExpiry = new Map();
+    this._playbackGeneration = 0;
+  }
+
+  _releasePlayback(id) {
+    const url = this._reviewAudioUrls.get(id);
+    if (url) URL.revokeObjectURL(url);
+    this._reviewAudioUrls.delete(id);
+    clearTimeout(this._playbackExpiry.get(id));
+    this._playbackExpiry.delete(id);
+  }
+
+  _clearReviewPlayback() {
+    this._playbackGeneration++;
+    for (const id of this._reviewAudioUrls.keys()) this._releasePlayback(id);
   }
 
   disconnectedCallback() {
-    for (const url of this._reviewAudioUrls.values()) URL.revokeObjectURL(url);
-    this._reviewAudioUrls.clear();
+    this._clearReviewPlayback();
     super.disconnectedCallback();
   }
 
@@ -24,12 +38,9 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     try {
       this._history = await this._call({ type: "speaker_recognition/review_decisions" });
       if (!silent) this._historyMessage = "";
-      const activeIds = new Set((this._history.decisions || []).map(item => item.decision_id));
-      for (const [decisionId, url] of this._reviewAudioUrls.entries()) {
-        if (!activeIds.has(decisionId)) {
-          URL.revokeObjectURL(url);
-          this._reviewAudioUrls.delete(decisionId);
-        }
+      const activeIds = new Set((this._history.decisions || []).filter(item => item.has_audio).map(item => item.decision_id));
+      for (const decisionId of this._reviewAudioUrls.keys()) {
+        if (!activeIds.has(decisionId)) this._releasePlayback(decisionId);
       }
     } catch (err) {
       this._historyMessage = this._errorText(err);
@@ -154,14 +165,25 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     let url = this._reviewAudioUrls.get(decisionId);
     if (!url) {
       try {
+        const generation = this._playbackGeneration;
         const clip = await this._call({
           type: "speaker_recognition/decision_audio",
           decision_id: decisionId,
         });
+        if (generation !== this._playbackGeneration || !this.isConnected) return;
+        const item = this._history?.decisions?.find(row => row.decision_id === decisionId);
+        if (!item?.has_audio) return;
         const sampleRate = Number(clip.sample_rate || 0);
         if (!sampleRate || !clip.pcm_base64) throw new Error("The saved clip is invalid");
         url = this._reviewWavUrl(this._base64ToBytes(clip.pcm_base64), sampleRate);
+        this._releasePlayback(decisionId);
         this._reviewAudioUrls.set(decisionId, url);
+        const remaining = clip.expires_at ? Date.parse(clip.expires_at) - Date.now() : 60000;
+        this._playbackExpiry.set(decisionId, setTimeout(() => {
+          this._releasePlayback(decisionId);
+          if (remaining <= 60000 && clip.expires_at) item.has_audio = false;
+          this._render();
+        }, Math.max(0, Math.min(60000, remaining))));
         this._render();
       } catch (err) {
         this._historyMessage = this._errorText(err);
@@ -522,7 +544,12 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
         heading.insertAdjacentElement("afterend", actions);
       }
       const intro = reviewCard.querySelector("h2 + p.muted");
-      if (intro) intro.textContent = "Review the latest recognition results. The newest 10 recordings can be played back; older answers can still help recommendations.";
+      if (intro) {
+        const retention = this._history?.retention;
+        intro.textContent = retention?.enabled === false
+          ? "Review the latest recognition results. Audio retention is off. You can still label decisions."
+          : `Review the latest recognition results. Up to ${Number(retention?.max_clips ?? 10)} recordings can be played back. Older labels still help recommendations.`;
+      }
 
     }
 

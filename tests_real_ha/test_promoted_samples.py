@@ -386,3 +386,16 @@ async def test_lost_reply_is_checked_against_backend_revision(hass, promotion_en
     assert len(entry.options["voice_samples"][0]["samples"]) == 6
     assert not pending_promotions(hass)
     assert sum(name == "POST /train" for name, _ in backend.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_review_clear_never_removes_explicit_training_copy(hass, promotion_environment):
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    ident = decision(actual=alice.id)
+    assert (await send("promote_decision", decision_id=ident))["success"]
+    pending = pending_promotions(hass, alice.id)
+    assert (await send("clear_review_audio", confirm=True))["result"]["removed"] == 1
+    assert history.review_audio_for_decision(ident) is None
+    assert pending_promotions(hass, alice.id) == pending
+    assert _managed_media_path(hass, pending[0]["media_content_id"]).is_file()
+    assert (await send("commit_enrollment", user_id=alice.id))["success"]

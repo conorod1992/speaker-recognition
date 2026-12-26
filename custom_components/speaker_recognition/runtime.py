@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from homeassistant.exceptions import HomeAssistantError
-
 from .live_evaluation import (
     LiveEvaluationSpeakerRecognition as _LiveEvaluationSpeakerRecognition,
 )
@@ -20,6 +18,8 @@ class LiveEvaluationSpeakerRecognition(_LiveEvaluationSpeakerRecognition):
                 if user.id in eligible and user.is_active and not user.system_generated}
 
     async def _async_read_media(self, media_content_id: str) -> bytes:
+        from homeassistant.exceptions import HomeAssistantError
+
         try:
             return await super()._async_read_media(media_content_id)
         except HomeAssistantError as error:

@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
 
-from homeassistant.core import HomeAssistant
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.event import async_track_point_in_utc_time
+from homeassistant.util import dt as dt_util
 from homeassistant.helpers.storage import Store
 
 from .const import DOMAIN
@@ -63,15 +67,40 @@ class DecisionRecord:
     shadow_processing_seconds: float | None = None
 
 
+@dataclass(frozen=True)
+class ReviewRetention:
+    """Count-bounded by default, with optional automatic expiry or opt-out."""
+
+    enabled: bool = True
+    max_clips: int = _MAX_REVIEW_AUDIO
+    max_days: int = 0
+
+    @classmethod
+    def load(cls, values) -> ReviewRetention:
+        if not isinstance(values, dict):
+            return cls()
+        count = values.get("max_clips", _MAX_REVIEW_AUDIO)
+        days = values.get("max_days", 0)
+        return cls(
+            enabled=values.get("enabled", True) is True,
+            max_clips=count if type(count) is int and 1 <= count <= _MAX_REVIEW_AUDIO else _MAX_REVIEW_AUDIO,
+            max_days=days if type(days) is int and 0 <= days <= 3650 else 0,
+        )
+
+
 class DecisionHistory:
     """Bounded persistent recognition history plus a tiny playable review queue."""
 
     def __init__(self, hass: HomeAssistant) -> None:
         self._hass = hass
         self.revision = 0
-        self._store = Store[dict[str, Any]](hass, _STORAGE_VERSION, _STORAGE_KEY)
+        self._store = Store[dict[str, Any]](hass, _STORAGE_VERSION, _STORAGE_KEY, private=True)
+        self._retention = ReviewRetention()
+        self._privacy_lock = asyncio.Lock()
+        self._cancel_expiry = None
+        self._cleared_through = -1
         self._audio_store = Store[dict[str, Any]](
-            hass, _AUDIO_STORAGE_VERSION, _AUDIO_STORAGE_KEY
+            hass, _AUDIO_STORAGE_VERSION, _AUDIO_STORAGE_KEY, private=True, atomic_writes=True
         )
         self._records: list[dict[str, Any]] = []
         self._review_audio: list[dict[str, Any]] = []
@@ -100,6 +129,10 @@ class DecisionHistory:
 
         audio_data = await self._audio_store.async_load()
         clips = audio_data.get("clips", []) if isinstance(audio_data, dict) else []
+        if isinstance(audio_data, dict):
+            self._retention = ReviewRetention.load(audio_data.get("retention"))
+        dates = {row["decision_id"]: row.get("created_at") for row in self._records
+                 if isinstance(row.get("decision_id"), str)}
         if isinstance(clips, list):
             valid: list[dict[str, Any]] = []
             for item in clips:
@@ -119,11 +152,16 @@ class DecisionHistory:
                     valid.append(
                         {
                             "decision_id": decision_id,
+                            "created_at": item.get("created_at") or dates.get(decision_id),
                             "pcm_base64": pcm_base64,
                             "sample_rate": sample_rate,
                         }
                     )
             self._review_audio = valid[-_MAX_REVIEW_AUDIO:]
+        if self._prune_audio() or (isinstance(clips, list) and len(clips) != len(self._review_audio)):
+            await self._audio_store.async_save(self._audio_payload())
+        self._schedule_expiry()
+        self._hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, self._stop_expiry)
 
     def _schedule_save(self) -> None:
         """Coalesce persistence so ordinary Assist use does not write every turn."""
@@ -134,9 +172,84 @@ class DecisionHistory:
 
     def _schedule_audio_save(self) -> None:
         """Persist only the small rolling playable-audio queue."""
-        self._audio_store.async_delay_save(
-            lambda: {"clips": self._review_audio[-_MAX_REVIEW_AUDIO:]}, _SAVE_DELAY
-        )
+        self._audio_store.async_delay_save(self._audio_payload, _SAVE_DELAY)
+        self._schedule_expiry()
+
+    def _audio_payload(self) -> dict:
+        return {"clips": list(self._review_audio), "retention": asdict(self._retention)}
+
+    def _expires_at(self, clip: dict) -> datetime:
+        try:
+            created = datetime.fromisoformat(clip["created_at"])
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+            return created + timedelta(days=self._retention.max_days)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return datetime.min.replace(tzinfo=timezone.utc)
+
+    def _prune_audio(self) -> bool:
+        """A missing timestamp cannot establish that a clip is within an age limit."""
+        before = len(self._review_audio)
+        if not self._retention.enabled:
+            self._review_audio.clear()
+        elif self._retention.max_days:
+            now = dt_util.utcnow()
+            self._review_audio = [clip for clip in self._review_audio if self._expires_at(clip) > now]
+        self._review_audio = self._review_audio[-self._retention.max_clips:]
+        return before != len(self._review_audio)
+
+    @callback
+    def _stop_expiry(self, _event=None) -> None:
+        if self._cancel_expiry is not None:
+            self._cancel_expiry()
+            self._cancel_expiry = None
+
+    def _schedule_expiry(self) -> None:
+        self._stop_expiry()
+        if self._retention.max_days and self._review_audio:
+            expires = min(self._expires_at(clip) for clip in self._review_audio)
+            self._cancel_expiry = async_track_point_in_utc_time(
+                self._hass, self._async_expire, expires
+            )
+
+    async def _async_expire(self, _now) -> None:
+        async with self._privacy_lock:
+            self._cancel_expiry = None
+            if self._prune_audio():
+                await self._audio_store.async_save(self._audio_payload())
+            self._schedule_expiry()
+
+    def _check_expiry(self) -> None:
+        if self._prune_audio():
+            self._schedule_audio_save()
+
+    def retention_settings(self) -> dict:
+        self._check_expiry()
+        return {**asdict(self._retention), "retained": len(self._review_audio)}
+
+    async def async_set_retention(self, policy: ReviewRetention | None = None, *, clear=False) -> dict:
+        """Persist the policy and remaining clips together before acknowledging."""
+        async with self._privacy_lock:
+            before = len(self._review_audio)
+            was_disabled = not self._retention.enabled
+            if policy is not None:
+                self._retention = policy
+            domain = self._hass.data.setdefault(DOMAIN, {})
+            if clear or not self._retention.enabled or was_disabled:
+                # A late STT event or Conversation enrichment cannot put back
+                # a clip the administrator just cleared.
+                self._cleared_through = max(
+                    self._cleared_through, domain.get("utterance_sequence", 0),
+                    *(row["utterance_sequence"] for row in self._records
+                      if type(row.get("utterance_sequence")) is int),
+                )
+                domain.get("utterance_audio", {}).clear()
+                self._review_audio.clear()
+            self._prune_audio()
+            removed = before - len(self._review_audio)
+            self._schedule_expiry()
+            await self._audio_store.async_save(self._audio_payload())
+            return {**self.retention_settings(), "removed": removed}
 
     @staticmethod
     def _turn_matches(
@@ -205,7 +318,9 @@ class DecisionHistory:
         """Copy this turn's cached PCM into the ten-item review queue."""
         decision_id = item.get("decision_id")
         sequence = item.get("utterance_sequence")
-        if not isinstance(decision_id, str) or not isinstance(sequence, int):
+        if (not self._retention.enabled or not isinstance(decision_id, str)
+                or type(sequence) is not int or sequence <= self._cleared_through
+                or item.get("review_dismissed")):
             return
         if any(clip.get("decision_id") == decision_id for clip in self._review_audio):
             return
@@ -231,11 +346,12 @@ class DecisionHistory:
         self._review_audio.append(
             {
                 "decision_id": decision_id,
+                "created_at": item.get("created_at"),
                 "pcm_base64": base64.b64encode(bounded_pcm).decode("ascii"),
                 "sample_rate": sample_rate,
             }
         )
-        self._review_audio = self._review_audio[-_MAX_REVIEW_AUDIO:]
+        self._prune_audio()
         self._schedule_audio_save()
 
     def _append(self, record: DecisionRecord) -> str:
@@ -439,6 +555,7 @@ class DecisionHistory:
 
     def review_recent(self, limit: int = _MAX_REVIEW_AUDIO) -> list[dict[str, Any]]:
         """Return pending review decisions newest first with playback availability."""
+        self._check_expiry()
         audio_ids = {
             clip["decision_id"]
             for clip in self._review_audio
@@ -499,6 +616,7 @@ class DecisionHistory:
 
     def review_audio_ids(self) -> list[str]:
         """Return decision IDs whose bounded PCM clip is still retained."""
+        self._check_expiry()
         return [
             str(clip["decision_id"])
             for clip in self._review_audio
@@ -507,11 +625,13 @@ class DecisionHistory:
 
     def review_audio_for_decision(self, decision_id: str) -> dict[str, Any] | None:
         """Return one retained PCM clip without exposing it through normal history."""
+        self._check_expiry()
         for clip in reversed(self._review_audio):
             if clip.get("decision_id") == decision_id:
                 return {
                     "pcm_base64": clip["pcm_base64"],
                     "sample_rate": clip["sample_rate"],
+                    "expires_at": self._expires_at(clip).isoformat() if self._retention.max_days else None,
                 }
         return None
 

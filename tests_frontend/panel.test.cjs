@@ -286,3 +286,184 @@ test("optional evaluation tab also participates in accessible navigation", t => 
   assert.equal(p.shadowRoot.getElementById("panel-evaluation").hidden, false);
   assert.equal(p.shadowRoot.getElementById("tab-evaluation").tabIndex, 0);
 });
+
+test("imported WAV can be used without a microphone", async t => {
+  const {p, w} = setup(t);
+  p._canUseMicrophone = () => false;
+  const data = p._encodeWav(new w.Float32Array(16000).fill(0.1), 16000);
+  await p._importWav(new w.File([data], "test.wav", {type:"audio/wav"}));
+  assert.equal(p._lastWav.length, 32044);
+  for (const id of ["useBtn", "playBtn", "testBtn"]) {
+    assert.ok(p.shadowRoot.getElementById(id), id + " should be accessible");
+  }
+});
+
+test("a completed enrollment cannot mark a different profile as trained", async t => {
+  const {p, w} = setup(t);
+  p._status.staged.alice = [0,1,2,3,4];
+  p._refresh = async () => {};
+  let finish;
+  let target;
+  p._call = msg => {
+    target = msg.user_id;
+    return new Promise(resolve => { finish = resolve; });
+  };
+  const pending = p._commitEnrollment();
+  assert.equal(target, "alice");
+  const selector = p.shadowRoot.getElementById("userSelect");
+  if (!selector.disabled) {
+    selector.value = "bob";
+    selector.dispatchEvent(new w.Event("change"));
+  }
+  finish({samples:5});
+  await pending;
+  assert.notEqual(p._lastTrainedUserId, "bob");
+});
+
+
+test("failed replacement keeps the exact draft and never claims the voice was updated", async t => {
+  const { p } = setup(t);
+  p._replacementIndex = 3;
+  p._status.staged.alice = [0];
+  p._refresh = async () => {};
+  p._call = async () => { throw new Error("The replacement was rejected. Record it again."); };
+  await p._commitEnrollment();
+  assert.equal(p._replacementIndex, 3);
+  assert.match(p._message, /rejected/);
+  assert.equal(p._lastTrainedUserId, null);
+  p._call = async () => ({ committed: true, details: { accepted: 4, rejected: 1, outliers: [5] } });
+  await p._commitEnrollment();
+  assert.match(p._message, /Recording 4 replaced.*4 recordings used.*1 excluded.*5/);
+  assert.equal(p._lastTrainedUserId, "alice");
+});
+
+test("pending training waits for its own receipt and locks the relevant controls", async t => {
+  const { p } = setup(t);
+  p._status.staged.alice = [0, 1, 2, 3, 4];
+  p._refresh = async () => {};
+  p._call = async () => ({ committed: false, pending: true, operation_id: "train-1" });
+  await p._commitEnrollment();
+  assert.equal(p._lastTrainedUserId, null);
+  assert.match(p._message, /Checking training status/);
+  p._status.training_status = { state: "training", message: "Working", operation_id: "train-1" };
+  p._render();
+  assert.equal(p.shadowRoot.getElementById("commitBtn").disabled, true);
+  assert.equal(p.shadowRoot.getElementById("userSelect").disabled, true);
+  p._status.backend_profiles = ["alice", "bob"];
+  p._status.training_status = { state: "ready", message: "Complete", operation_id: "train-2" };
+  p._checkTrainingStatus();
+  assert.equal(p._lastTrainedUserId, null);
+  p._status.training_status.operation_id = "train-1";
+  p._checkTrainingStatus();
+  assert.equal(p._lastTrainedUserId, "alice");
+  assert.equal(p._pendingTraining, null);
+});
+
+test("profile removal shows impact, handles cancellation and passes the preview token", async t => {
+  const { p, w } = setup(t);
+  p._status.inactive_profiles = [{ id: "inactive", name: "Former resident" }];
+  p._status.removal_previews = { inactive: { confirmation: "latest", managed: 2, external: 3, drafts: 1, promoted: 1, paired: true } };
+  const sent = [];
+  p._call = async msg => { sent.push(msg); throw new Error("Review the latest recordings before removing this profile."); };
+  p._refresh = async () => {};
+  p._render();
+  const button = p.shadowRoot.querySelector('[data-remove-profile="inactive"]');
+  assert.ok(button);
+  let impact;
+  w.confirm = note => { impact = note; return false; };
+  button.click();
+  assert.match(impact, /Former resident/);
+  assert.match(impact, /2 managed recordings/);
+  assert.match(impact, /3 external WAVs/);
+  assert.equal(sent.length, 0);
+  w.confirm = () => true;
+  await p._removeProfile("inactive");
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].confirmation, "latest");
+  assert.equal(sent[0].user_id, "inactive");
+  assert.equal(sent[0].type, "speaker_recognition/remove_profile");
+  assert.match(p._message, /Review the latest/);
+});
+
+test("changing backend requires confirmation before rebuilding from stored audio", async t => {
+  const { p, w } = setup(t);
+  p._status.staged.alice = [];
+  p._status.profile_clips = { alice: [{ index: 0 }] };
+  p._status.profile_conflicts = { alice: "backend-revision" };
+  p._render();
+  const sent = [];
+  p._call = async msg => { sent.push(msg); return { committed: true }; };
+  p._refresh = async () => {};
+  const rebuild = p.shadowRoot.getElementById("rebuildProfileBtn");
+  w.confirm = () => false;
+  rebuild.click();
+  assert.equal(sent.length, 0);
+  w.confirm = () => true;
+  await p._commitEnrollment();
+  assert.equal(sent[0].replace_backend, "backend-revision");
+});
+
+test("satellite failure unlocks the same phrase and cancellation names the original prompt", async t => {
+  const { p, w } = setup(t);
+  let poll;
+  w.setTimeout = cb => { poll = cb; return 1; };
+  p._refresh = async () => {};
+  p._sampleIndex = 2;
+  p._busy = true;
+  p._satelliteCapture = { satellite_id: "assist_satellite.one", session_id: "initial" };
+  p._status.failed_satellite_captures = ["initial"];
+  p._pollForSatelliteCapture(2, "initial");
+  await poll();
+  assert.equal(p._busy, false);
+  assert.equal(p._sampleIndex, 2);
+  assert.match(p._message, /retry/);
+  const sent = [];
+  p._call = async msg => { sent.push(msg); return { captured: false }; };
+  p._satelliteCapture = { satellite_id: "assist_satellite.one", session_id: "next" };
+  await p._cancelCapture();
+  assert.equal(sent[0].session_id, "next");
+  assert.equal(sent[0].type, "speaker_recognition/cancel_satellite_sample");
+  assert.equal(p._satelliteCapture, null);
+});
+
+test("privacy controls validate counts, persist opt-out and revoke existing and late playback", async t => {
+  const { p, w } = setup(t);
+  p._settings.review_audio = { enabled: true, max_clips: 10, max_days: 0, retained: 2 };
+  p._reviewAudioUrls.set("saved", "blob:old");
+  p._history = { decisions: [{ decision_id: "late", has_audio: true }] };
+  p._render();
+  const revoked = [], sent = [];
+  w.URL.revokeObjectURL = url => revoked.push(url);
+  let finish;
+  p._call = msg => {
+    if (msg.type.endsWith("/decision_audio")) return new Promise(resolve => { finish = resolve; });
+    sent.push(msg);
+    return Promise.resolve({ enabled: false, max_days: 7, max_clips: 3, retained: 0, removed: 2 });
+  };
+  p._refreshHistory = async () => {};
+  const pending = p._playReviewAudio("late");
+  const count = p.shadowRoot.getElementById("reviewLimit");
+  count.value = "11";
+  await p._saveReviewPrivacy(false);
+  assert.equal(sent.length, 0);
+  count.value = "3";
+  p.shadowRoot.getElementById("reviewDays").value = "7";
+  p.shadowRoot.getElementById("keepReviewAudio").checked = false;
+  w.confirm = () => true;
+  await p._saveReviewPrivacy(false);
+  finish({ sample_rate: 16000, pcm_base64: "AQA=" });
+  await pending;
+  assert.equal(sent[0].type, "speaker_recognition/configure_review_audio");
+  assert.equal(sent[0].enabled, false);
+  assert.equal(sent[0].max_days, 7);
+  assert.equal(sent[0].max_clips, 3);
+  assert.deepEqual(revoked, ["blob:old"]);
+  assert.equal(p._reviewAudioUrls.size, 0);
+});
+
+test("recording guidance flags duplicates even when the audio is usable", t => {
+  const { p } = setup(t);
+  p._status.enrollment_quality = { alice: { state: "ready", samples: { 1: { assessment: "good", duplicate: true } } } };
+  p._render();
+  assert.match(p.shadowRoot.textContent, /Duplicate audio/);
+});
