@@ -225,9 +225,10 @@ copies. The integration requests removal of the paired embedding and its
 matching experimental copy. It leaves external WAVs, other installations'
 profiles, existing backups, decision history and the HA account alone.
 
-Inactive accounts are excluded from matching. Removal remains an explicit
-administrator action. If an engine is offline, check the panel for cleanup
-status. A disabled shadow engine must be enabled again to reconcile its stored
+Inactive accounts are excluded from matching. If someone left before finishing
+enrollment, use **Discard recordings** under **Inactive or deleted accounts** to
+remove their draft. Profile removal remains an explicit administrator action.
+If an engine is offline, check the panel for cleanup status. A disabled shadow engine must be enabled again to reconcile its stored
 copies. An independently changed copy is preserved. Use **Clear all review
 audio** separately to remove retained review clips.
 
@@ -720,13 +721,20 @@ Home Assistant conversation threshold will not fix it.
 # Updating
 
 Back up HA configuration and enrollment media together with the backend
-embeddings. Update the backend first and check `GET /health` for
-`profile_protocol: 1`. Then update the HA integration. The tracked release
+embeddings. Pause the old integration during the upgrade, especially when
+moving to an existing backend. Old releases can request full-roster deletion.
+Update the backend and check `GET /health` for `profile_protocol: 1`. Then
+update and re-enable the HA integration. The tracked release
 version stays unchanged until the Release workflow runs.
 
 On an in-place upgrade, matching configured users can keep their existing
 profiles. Empty setup never clears an existing backend. Missing profiles are
 restored one person per request. HA retries incomplete updates after a restart.
+When the backend reports a changed roster during Assist, the affected turn
+continues without voice identity. HA checks the current revisions in the
+background, restores missing profiles, and pauses independently changed
+profiles for administrator review.
+
 A private, per-entry HA Store records intended media references and operation
 receipts. The backend journals staged archive changes before replacing files.
 Run a single writer per embeddings directory. Older backends lack revision

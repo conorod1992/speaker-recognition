@@ -14,15 +14,15 @@ Arm (`aarch64`) Home Assistant systems.
 1. In Home Assistant, open **Settings > Apps > Install app**.
 2. Open the three-dot menu, choose **Repositories**, and add
    `https://github.com/conorod1992/speaker-recognition`.
-3. Find **Speaker Recognition**, select **Install**, and wait for the local image
-   build to finish.
+3. Find **Speaker Recognition**, select **Install**, and wait for Home Assistant
+   to download the image for your architecture.
 4. Keep the default configuration for the first start, then select **Start**.
 5. Open **Logs**. A healthy start reports the selected configuration, the
    Supervisor-discovered trusted local host addresses, loads the Resemblyzer
    voice encoder, and starts Uvicorn on `0.0.0.0:8099`.
 
-The first installation can take several minutes because Supervisor builds the
-CPU-only machine-learning runtime locally.
+The release image includes the CPU runtime. The first download and model
+warm-up can take several minutes.
 
 ## About
 
