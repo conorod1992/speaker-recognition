@@ -457,7 +457,8 @@ async def _async_update_main_entry(
             requested_change, "retrying", "Checking training status. Keep the recordings until this finishes."
         )
         try:
-            await hass.config_entries.async_reload(entry.entry_id)
+            if not hass.is_stopping:
+                await hass.config_entries.async_reload(entry.entry_id)
         finally:
             _resolve_enrollment_commits(hass, {row["user"] for row in [*previous_samples, *voice_samples]}, None)
         return
@@ -509,7 +510,8 @@ async def _async_update_main_entry(
 
     reloaded = False
     try:
-        reloaded = await hass.config_entries.async_reload(entry.entry_id)
+        if not hass.is_stopping:
+            reloaded = await hass.config_entries.async_reload(entry.entry_id)
         if changed_users and reloaded:
             # A different writer can supersede an acknowledged POST while
             # HA reloads. Check exactly the same receipt as the polling UI.

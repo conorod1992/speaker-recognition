@@ -183,6 +183,8 @@ class DecisionHistory:
 
     async def _save_retention(self) -> None:
         """Verify the requested removal. HA Store logs some write failures."""
+        if self._hass.is_stopping:
+            raise OSError("Home Assistant is stopping. Check audio settings after startup.")
         payload = self._audio_payload()
         await self._audio_store.async_save(payload)
         stored = await self._audio_store.async_load()

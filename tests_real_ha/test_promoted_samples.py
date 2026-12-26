@@ -571,6 +571,8 @@ async def test_unwritten_retake_keeps_previous_draft_and_media(hass, promotion_e
     before = await async_stage_pcm_sample(hass, alice.id, 0, bytes(32000), 16000)
     state = hass.data[DOMAIN]
     store = state["enrollment_draft_store"]
+    directory = _managed_media_path(hass, before["media_content_id"]).parent
+    original_files = await hass.async_add_executor_job(lambda: set(directory.glob("*.wav")))
     with patch.object(type(store), "async_save", return_value=None):
         with pytest.raises(OSError, match="recording draft"):
             await async_stage_pcm_sample(hass, alice.id, 0, bytes(16000), 16000)
@@ -579,6 +581,7 @@ async def test_unwritten_retake_keeps_previous_draft_and_media(hass, promotion_e
     item = staged_samples(hass, alice.id)[0]
     assert item["media_content_id"] == before["media_content_id"]
     assert await hass.async_add_executor_job(_managed_media_path(hass, item["media_content_id"]).is_file)
+    assert await hass.async_add_executor_job(lambda: set(directory.glob("*.wav"))) == original_files
 
 
 @pytest.mark.asyncio
@@ -1078,3 +1081,102 @@ async def test_failed_audio_deletion_is_reported_and_retried_after_restart(
         assert await hass.async_add_executor_job(current.is_file)
     assert not (await send("status"))["result"]["media_cleanup_pending"]
     assert bob.id in entry.runtime_data.enrolled_users
+
+
+@pytest.mark.asyncio
+async def test_failed_flush_removes_only_the_new_audio(hass, tmp_path):
+    """The new file must not survive a failed flush or replace existing media."""
+    from custom_components.speaker_recognition.enrollment import _write_wav
+
+    path = tmp_path / "take.wav"
+    with patch("os.fsync", side_effect=OSError("disk full")):
+        with pytest.raises(OSError, match="disk full"):
+            await hass.async_add_executor_job(_write_wav, path, bytes(16000), 16000)
+    assert not await hass.async_add_executor_job(path.exists)
+    await hass.async_add_executor_job(path.write_bytes, b"prior take")
+    with pytest.raises(FileExistsError):
+        await hass.async_add_executor_job(_write_wav, path, bytes(16000), 16000)
+    assert await hass.async_add_executor_job(path.read_bytes) == b"prior take"
+
+
+@pytest.mark.asyncio
+async def test_failed_promotion_never_deletes_an_existing_file(hass, promotion_environment):
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    source = entry.options["voice_samples"][0]["samples"][0]["media_content_id"]
+    path = _managed_media_path(hass, source)
+    previous = await hass.async_add_executor_job(path.read_bytes)
+    with patch("custom_components.speaker_recognition.promotions._sample_location",
+               return_value=(path, source)):
+        result = await send("promote_decision", decision_id=decision(actual=alice.id))
+    assert result["error"]["code"] == "promotion_failed"
+    assert not pending_promotions(hass)
+    assert await hass.async_add_executor_job(path.read_bytes) == previous
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["promotion", "draft"])
+async def test_saved_recording_survives_transient_verification_error(
+    hass, promotion_environment, operation
+):
+    """One failed verification read must not undo an acknowledged disk write."""
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    data = hass.data[DOMAIN]
+    key = "promotion_store" if operation == "promotion" else "enrollment_draft_store"
+    store = data[key]
+    original = type(store).async_load
+    failed = False
+
+    async def read(current):
+        nonlocal failed
+        if current is store and not failed:
+            failed = True
+            raise OSError("transient read failure")
+        return await original(current)
+
+    with patch.object(type(store), "async_load", read):
+        if operation == "promotion":
+            result = await send("promote_decision", decision_id=decision(actual=alice.id))
+            assert result["success"]
+        else:
+            await async_stage_pcm_sample(hass, alice.id, 0, bytes(16000), 16000)
+    assert failed
+    data.pop(key)
+    if operation == "promotion":
+        await async_setup_promotions(hass)
+        item = pending_promotions(hass, alice.id)[0]
+    else:
+        await async_setup_enrollment_drafts(hass)
+        item = staged_samples(hass, alice.id)[0]
+    assert await hass.async_add_executor_job(_managed_media_path(hass, item["media_content_id"]).is_file)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["profile", "draft", "retention"])
+async def test_shutdown_cannot_acknowledge_unflushed_storage(
+    hass, promotion_environment, operation
+):
+    """HA's stopping state queues saves in memory until the final write event."""
+    from homeassistant.core import CoreState
+
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    profiles = entry.runtime_data.profiles
+    before = await async_stage_pcm_sample(hass, alice.id, 0, bytes(32000), 16000)
+    path = _managed_media_path(hass, before["media_content_id"])
+    await hass.async_block_till_done(wait_background_tasks=True)
+    state = hass.state
+    try:
+        hass.set_state(CoreState.stopping)
+        if operation == "profile":
+            profiles.begin(entry.options["voice_samples"][0], None)
+            with pytest.raises(OSError, match="stopping"):
+                await profiles.save()
+        elif operation == "draft":
+            with pytest.raises(OSError, match="stopping"):
+                await async_stage_pcm_sample(hass, alice.id, 0, bytes(16000), 16000)
+            assert staged_samples(hass, alice.id)[0]["media_content_id"] == before["media_content_id"]
+            assert await hass.async_add_executor_job(path.is_file)
+        else:
+            with pytest.raises(OSError, match="stopping"):
+                await history.async_set_retention(clear=True)
+    finally:
+        hass.set_state(state)

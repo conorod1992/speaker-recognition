@@ -141,6 +141,11 @@ class ProfileState:
             "cleanup": self.cleanup,
         })
         if self.store is not None and snapshot != self._saved:
+            # During shutdown HA reads pending saves from memory. Sending a
+            # backend update then could leave us without a durable intent.
+            hass = getattr(self.store, "hass", None)
+            if hass is not None and hass.is_stopping:
+                raise ProfileWriteError("Home Assistant is stopping")
             await self.store.async_save(snapshot)
             # HA Store can log an I/O failure and return normally. Do not send
             # a write or release old media without a durable matching record.

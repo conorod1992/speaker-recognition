@@ -169,7 +169,36 @@ async def async_retry_deletions(hass: HomeAssistant, key: str) -> None:
         return
 
 
-async def _save_drafts(hass: HomeAssistant, drafts: dict, *, discard=()) -> None:
+async def async_save_recordings(
+    hass: HomeAssistant, store, payload: dict, label: str, new_path: Path | None
+) -> None:
+    """Verify HA's write before retiring any existing or new recording."""
+    if hass.is_stopping:
+        # A queued final write cannot authorize deleting the previous take.
+        if new_path is not None:
+            await hass.async_add_executor_job(_delete_paths, [new_path])
+        raise OSError("Home Assistant is stopping. Retry after startup.")
+    # HA can report a failed write only in the log. If an exception arrives
+    # after the atomic rename, read back the file to resolve the outcome too.
+    try:
+        await store.async_save(payload)
+    except OSError:
+        pass
+    try:
+        saved = await store.async_load()
+    except OSError:
+        # Never unlink a recording when we cannot tell if it was committed.
+        # An interrupted, unreferenced write is covered by orphan cleanup.
+        saved = await store.async_load()
+    if saved != payload:
+        if new_path is not None:
+            await hass.async_add_executor_job(_delete_paths, [new_path])
+        raise OSError(f"Could not save the {label}. Check Home Assistant storage.")
+
+
+async def _save_drafts(
+    hass: HomeAssistant, drafts: dict, *, discard=(), new_path: Path | None = None
+) -> None:
     data = _domain_data(hass)
     store = data["enrollment_draft_store"]
     retained = {item["media_content_id"] for row in drafts.values() for item in row.values()}
@@ -179,9 +208,7 @@ async def _save_drafts(hass: HomeAssistant, drafts: dict, *, discard=()) -> None
         user: {str(index): sample for index, sample in rows.items()}
         for user, rows in drafts.items()
     }, "pending_delete": sorted(pending)}
-    await store.async_save(payload)
-    if await store.async_load() != payload:
-        raise OSError("Could not save the recording draft. Check Home Assistant storage.")
+    await async_save_recordings(hass, store, payload, "recording draft", new_path)
     data["enrollment_staged"] = drafts
     data["enrollment_draft_store_cleanup"] = pending
 
@@ -234,14 +261,21 @@ def _write_wav(path: Path, pcm_data: bytes, sample_rate: int) -> None:
         raise ValueError("Enrollment media must be stored in a local directory")
     path.parent.mkdir(parents=True, exist_ok=True)
     # The draft store must never point to a not-yet-flushed recording.
-    with path.open("xb") as stream:
-        with wave.open(stream, "wb") as wav_file:
-            wav_file.setnchannels(1)
-            wav_file.setsampwidth(2)
-            wav_file.setframerate(sample_rate)
-            wav_file.writeframes(pcm_data)
-        stream.flush()
-        os.fsync(stream.fileno())
+    # Opening exclusively establishes ownership. A failed open (including
+    # an existing filename) must never cause cleanup of someone else's file.
+    stream = path.open("xb")
+    try:
+        with stream:
+            with wave.open(stream, "wb") as wav_file:
+                wav_file.setnchannels(1)
+                wav_file.setsampwidth(2)
+                wav_file.setframerate(sample_rate)
+                wav_file.writeframes(pcm_data)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except Exception:
+        _delete_paths([path])
+        raise
 
 
 def _managed_media_path(hass: HomeAssistant, media_id: str) -> Path | None:
@@ -433,6 +467,7 @@ async def async_stage_pcm_sample(
         await _save_drafts(
             hass, {**original, user_id: staged},
             discard=[previous["media_content_id"]] if previous else [],
+            new_path=absolute_path,
         )
         if session is not None:
             # Cancellation, timeout or a new prompt can arrive during the

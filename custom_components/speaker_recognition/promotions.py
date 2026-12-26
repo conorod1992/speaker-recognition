@@ -12,7 +12,7 @@ from .calibration import _actual_user_for_engine_trial, contradictory_feedback
 from .const import DOMAIN
 from .enrollment import (
     _delete_paths, _managed_media_path, _sample_location, _write_wav,
-    async_retry_deletions, pending_deletions,
+    async_retry_deletions, async_save_recordings, pending_deletions,
 )
 from .telemetry import get_decision_history
 
@@ -106,15 +106,13 @@ def _valid_promotions(hass, rows):
     ][:MAX_PENDING_PROMOTIONS]
 
 
-async def _save(hass, rows, *, discard=()) -> None:
+async def _save(hass, rows, *, discard=(), new_path=None) -> None:
     data = hass.data[DOMAIN]
     store = data["promotion_store"]
     retained = {row["media_content_id"] for row in rows}
     pending = (data.get("promotion_store_cleanup", set()) | set(discard)) - retained
     payload = {"samples": rows, "pending_delete": sorted(pending)}
-    await store.async_save(payload)
-    if await store.async_load() != payload:
-        raise OSError("Could not save the training queue. Check Home Assistant storage.")
+    await async_save_recordings(hass, store, payload, "training queue", new_path)
     data["promoted_samples"] = rows
     data["promotion_store_cleanup"] = pending
 
@@ -224,8 +222,8 @@ async def async_promote_decision(hass, entry, decision_id: str) -> dict:
         ):
             raise ValueError("Invalid retained PCM audio")
         path, media_id = _sample_location(hass, target, 6 + total)
+        await hass.async_add_executor_job(_write_wav, path, pcm, rate)
         try:
-            await hass.async_add_executor_job(_write_wav, path, pcm, rate)
             # Recheck after disk I/O: a simultaneous user/profile removal must not
             # leave a new staged recording assigned to an ineligible profile.
             user = await hass.auth.async_get_user(target)
@@ -255,10 +253,10 @@ async def async_promote_decision(hass, entry, decision_id: str) -> dict:
                 "media_content_id": media_id,
                 "source": "assist",
             }
-            await _save(hass, pending + [item])
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             await hass.async_add_executor_job(_delete_paths, [path])
             raise
+        await _save(hass, pending + [item], new_path=path)
         history.mark_promoted(decision_id, target)
         from .enrollment_quality import schedule_quality_analysis
 
