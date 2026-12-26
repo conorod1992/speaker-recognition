@@ -23,9 +23,13 @@ API_HOST = "127.0.0.1"
 
 def start_api_server(port: int) -> None:
     """Start the API server in a subprocess."""
-    from speaker_recognition.api import app
+    from speaker_recognition.models import config
+    import tempfile
 
-    uvicorn.run(app, host=API_HOST, port=port, log_level="error")
+    with tempfile.TemporaryDirectory() as profiles:
+        config.embeddings_directory = profiles
+        from speaker_recognition.api import app
+        uvicorn.run(app, host=API_HOST, port=port, log_level="error")
 
 
 def read_audio_file_as_base64(file_path: Path) -> tuple[str, int]:

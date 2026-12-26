@@ -12,7 +12,7 @@ async def test_shadow_burst_fails_fast_and_health_remains_responsive(monkeypatch
     from speaker_recognition import api
 
     shadow = SimpleNamespace(
-        engine_id="ecapa_tdnn", engine_name="Test", is_trained=True, enrolled_users=[],
+        engine_id="ecapa_tdnn", engine_name="Test", is_trained=True, enrolled_users=[], profile_revisions={},
     )
     monkeypatch.setattr(api, "shadow_service", SimpleNamespace(enabled=True, recognizer=shadow, last_error=None))
     transport = httpx.ASGITransport(app=api.app)

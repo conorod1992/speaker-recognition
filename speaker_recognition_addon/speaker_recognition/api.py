@@ -32,7 +32,7 @@ from speaker_recognition.models import (
     TrainingResult,
     config,
 )
-from speaker_recognition.recognizer import recognizer
+from speaker_recognition.recognizer import RevisionConflict, recognizer
 from speaker_recognition.shadow import shadow_service
 from speaker_recognition.warmup import WarmupStatus, warm_encoder
 
@@ -41,11 +41,13 @@ _RECOGNIZER_LOCK = Lock()
 _SHADOW_LOCK = Lock()
 _WARMUP_STATUS: WarmupStatus = warm_encoder(recognizer)
 # Updated under the authoritative lock; health reads it if training holds the lock.
-_LAST_HEALTH_PROFILES: tuple[bool, list[str], str, str] = (
+_LAST_HEALTH_PROFILES = (
     recognizer.is_trained,
     recognizer.enrolled_users,
     recognizer.engine_id,
     recognizer.engine_name,
+    recognizer.profile_revisions,
+    recognizer.invalid_profile_count,
 )
 
 
@@ -178,7 +180,8 @@ app.add_middleware(RequestBodyLimitMiddleware, max_body_size=MAX_REQUEST_BODY_BY
 def health_check() -> HealthResponse:
     """Health check endpoint, retrying only the authoritative encoder warm-up."""
     global _WARMUP_STATUS, _LAST_HEALTH_PROFILES
-    if _RECOGNIZER_LOCK.acquire(blocking=False):
+    acquired = _RECOGNIZER_LOCK.acquire(blocking=False)
+    if acquired:
         try:
             if not _WARMUP_STATUS.ready:
                 _WARMUP_STATUS = warm_encoder(recognizer)
@@ -187,12 +190,14 @@ def health_check() -> HealthResponse:
                 recognizer.enrolled_users,
                 recognizer.engine_id,
                 recognizer.engine_name,
+                recognizer.profile_revisions,
+                recognizer.invalid_profile_count,
             )
         finally:
             _RECOGNIZER_LOCK.release()
     # Keep the health endpoint responsive while training holds the model lock.
     # The last snapshot is advisory; readiness still reflects encoder warm-up.
-    trained, enrolled_users, engine_id, engine_name = _LAST_HEALTH_PROFILES
+    trained, enrolled_users, engine_id, engine_name, revisions, invalid = _LAST_HEALTH_PROFILES
     # Never wait for the experimental lock in /health. A first ECAPA model
     # download or shadow training run may take much longer than the container
     # health-check timeout, but it must not make the authoritative service unhealthy.
@@ -214,6 +219,11 @@ def health_check() -> HealthResponse:
 
     return HealthResponse(
         status="healthy" if _WARMUP_STATUS.ready else "degraded",
+        profile_protocol=1,
+        profiles_busy=not acquired,
+        profile_revisions=revisions,
+        invalid_profile_count=invalid,
+        shadow_profile_revisions=shadow_service.recognizer.profile_revisions if shadow_service.enabled else {},
         acceptance_thresholds=config.acceptance_thresholds,
         trained=trained,
         enrolled_users=enrolled_users,
@@ -270,7 +280,9 @@ def train(request: TrainingRequest) -> TrainingResult:
         with _RECOGNIZER_LOCK:
             return recognizer.train(request)
     except ValueError as error:
-        _LOGGER.error("Validation error during training: %s", error)
+        if isinstance(error, RevisionConflict):
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        _LOGGER.warning("Training rejected the supplied recordings")
         raise HTTPException(status_code=400, detail=str(error)) from error
     except Exception as error:
         _LOGGER.exception("Error during training")
@@ -297,7 +309,9 @@ def train_shadow(request: TrainingRequest) -> TrainingResult:
         shadow_service.clear_error()
         return result
     except ValueError as error:
-        _LOGGER.warning("Shadow training rejected samples: %s", error)
+        if isinstance(error, RevisionConflict):
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        _LOGGER.warning("Shadow training rejected recordings")
         raise HTTPException(status_code=400, detail=str(error)) from error
     except Exception as error:
         shadow_service.record_error(error)
@@ -317,11 +331,13 @@ def sync_profiles(request: ProfileSyncRequest) -> ProfileSyncResult:
     """Remove authoritative profiles no longer present in HA configuration."""
     try:
         with _RECOGNIZER_LOCK:
-            removed_users = recognizer.sync_profiles(set(request.desired_users))
+            removed_users = recognizer.sync_profiles(set(request.desired_users), request.remove_revisions)
             return ProfileSyncResult(
                 enrolled_users=recognizer.enrolled_users,
                 removed_users=removed_users,
             )
+    except RevisionConflict as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     except Exception as error:
         _LOGGER.exception("Error synchronizing speaker profiles")
         raise HTTPException(
@@ -344,12 +360,14 @@ def sync_shadow_profiles(request: ProfileSyncRequest) -> ProfileSyncResult:
         raise HTTPException(status_code=503, detail="Shadow engine is temporarily busy")
     try:
         shadow = shadow_service.recognizer
-        removed_users = shadow.sync_profiles(set(request.desired_users))
+        removed_users = shadow.sync_profiles(set(request.desired_users), request.remove_revisions)
         shadow_service.clear_error()
         return ProfileSyncResult(
             enrolled_users=shadow.enrolled_users,
             removed_users=removed_users,
         )
+    except RevisionConflict as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     except Exception as error:
         shadow_service.record_error(error)
         _LOGGER.exception("Error synchronizing experimental shadow profiles")
@@ -380,6 +398,8 @@ def recognize(request: RecognitionRequest) -> RecognitionResult:
     try:
         try:
             result = recognizer.recognize(request)
+        except RevisionConflict as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
         except InsufficientSpeechError as error:
             raise HTTPException(
                 status_code=422,
