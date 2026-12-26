@@ -195,7 +195,8 @@ usually preferable.
 
 In **Voices**, select the person and use **Replace one profile recording** to
 choose a recording to retake. Record or import a replacement, then select
-**Train with replacement**. You can also repeat the full enrollment.
+**Train with replacement**. The browser and satellite use the original
+guided phrase when it is available. You can also repeat the full enrollment.
 
 Retraining updates only the selected person. A duplicate warning means at least
 two clips have the same decoded audio. Use different takes for better coverage.

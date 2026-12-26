@@ -337,3 +337,38 @@ async def test_real_assist_satellite_task_handoff(hass, tmp_path, monkeypatch, m
         assert enrollment.staged_samples(hass, alice.id)[0]["media_content_id"]
         assert history.recent(10) == []
         assert not received
+
+
+async def test_retake_speaks_the_original_phrase_when_unrecorded_slots_were_skipped(
+    hass, promotion_environment,
+):
+    from homeassistant.components.assist_satellite import AssistSatelliteEntityFeature
+
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    # Slot two is the third phrase because the second phrase was skipped.
+    for index in (0, 2, 3, 4, 5):
+        await enrollment.async_stage_pcm_sample(
+            hass, alice.id, index, b"\x04\x00" * 16000, 16000,
+        )
+    assert (await send("commit_enrollment", user_id=alice.id))["success"]
+    status = (await send("status"))["result"]
+    clip = status["profile_clips"][alice.id][1]
+    assert clip["phrase"] == enrollment.ENROLLMENT_PHRASES[2]
+
+    satellite = "assist_satellite.kitchen"
+    capabilities = {"supported_features": int(AssistSatelliteEntityFeature.START_CONVERSATION)}
+    hass.states.async_set(satellite, "idle", capabilities)
+    spoken = []
+
+    async def prompt(call):
+        spoken.append(call.data["start_message"])
+
+    hass.services.async_register("assist_satellite", "start_conversation", prompt)
+    result = await send("start_satellite_sample", user_id=alice.id, sample_index=0,
+                        replacement_index=1, satellite_id=satellite)
+    assert result["success"]
+    assert (await send("cancel_satellite_sample", satellite_id=satellite,
+                       session_id=result["result"]["session_id"]))["success"]
+    assert len(spoken) == 1 and spoken[0].endswith(clip["phrase"])
+    assert clip["prompt_index"] == 2
+    assert not enrollment.staged_samples(hass, alice.id)

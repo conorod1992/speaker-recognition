@@ -107,10 +107,22 @@ def _replace_user_samples(
     return retained
 
 
-def _replacement_target(entry: ConfigEntry | None, msg: dict[str, Any]) -> dict | None:
+def _recording_phrase(profile: dict, index: int) -> tuple[str | None, int]:
+    """Only speak our enrollment prompts, even for imported or promoted media."""
+    metadata = profile.get("sample_metadata")
+    item = metadata[index] if isinstance(metadata, list) and index < len(metadata) else None
+    phrase = item.get("phrase") if isinstance(item, dict) else None
+    if phrase in ENROLLMENT_PHRASES:
+        return phrase, ENROLLMENT_PHRASES.index(phrase)
+    return None, index % len(ENROLLMENT_PHRASES)
+
+
+def _replacement_target(
+    entry: ConfigEntry | None, msg: dict[str, Any],
+) -> tuple[dict | None, int]:
     index = msg.get("replacement_index")
     if index is None:
-        return None
+        return None, msg["sample_index"]
     if type(index) is not int or msg["sample_index"] != 0:
         raise ValueError("Choose one recording to replace")
     profiles = entry.options.get(CONF_VOICE_SAMPLES, []) if entry else []
@@ -121,7 +133,8 @@ def _replacement_target(entry: ConfigEntry | None, msg: dict[str, Any]) -> dict 
     media_id = recordings[index].get("media_content_id")
     if not isinstance(media_id, str):
         raise ValueError("The selected profile recording is no longer available")
-    return {"index": index, "media_content_id": media_id}
+    _, prompt_index = _recording_phrase(profile, index)
+    return {"index": index, "media_content_id": media_id}, prompt_index
 
 
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/status"})
@@ -190,18 +203,16 @@ async def websocket_status(
     for profile in entry.options.get(CONF_VOICE_SAMPLES, []) if entry else []:
         if not isinstance(profile, dict) or not isinstance(profile.get(CONF_USER), str):
             continue
-        metadata = profile.get("sample_metadata", [])
-        metadata = metadata if isinstance(metadata, list) else []
-        profile_clips[profile[CONF_USER]] = [
-            {
-                "index": index,
-                "promoted": item.get("source") == "assist",
-                "phrase": metadata[index].get("phrase")
-                if index < len(metadata) and isinstance(metadata[index], dict) else None,
-            }
-            for index, item in enumerate(profile_recordings(profile))
-            if isinstance(item, dict) and isinstance(item.get("media_content_id"), str)
-        ]
+        clips = []
+        for index, item in enumerate(profile_recordings(profile)):
+            if not isinstance(item, dict) or not isinstance(item.get("media_content_id"), str):
+                continue
+            phrase, prompt_index = _recording_phrase(profile, index)
+            clips.append({
+                "index": index, "promoted": item.get("source") == "assist",
+                "phrase": phrase, "prompt_index": prompt_index,
+            })
+        profile_clips[profile[CONF_USER]] = clips
 
     live_session, live_result = live_test_status(hass)
     connection.send_result(
@@ -494,7 +505,7 @@ async def websocket_stage_sample(
 ) -> None:
     """Validate and stage a WAV sample recorded in the browser or imported."""
     try:
-        replacement = _replacement_target(_main_entry(hass), msg)
+        replacement, _ = _replacement_target(_main_entry(hass), msg)
         wav_data = base64.b64decode(msg["wav_base64"], validate=True)
         if len(wav_data) > MAX_LOCAL_WAV_BYTES:
             raise ValueError("WAV file exceeds the 16 MiB upload limit")
@@ -560,7 +571,7 @@ async def websocket_start_satellite_sample(
         return
     sample_index = msg["sample_index"]
     try:
-        replacement = _replacement_target(_main_entry(hass), msg)
+        replacement, prompt_index = _replacement_target(_main_entry(hass), msg)
         staged = staged_samples(hass, msg["user_id"])
         if any(sample.get("replacement") != replacement for sample in staged.values()):
             raise ValueError("Finish or discard this voice's current draft before starting another")
@@ -570,7 +581,7 @@ async def websocket_start_satellite_sample(
     session_id = start_satellite_session(
         hass, msg["user_id"], satellite_id, sample_index, replacement
     )
-    phrase = ENROLLMENT_PHRASES[sample_index]
+    phrase = ENROLLMENT_PHRASES[prompt_index]
     try:
         await hass.services.async_call(
             "assist_satellite",

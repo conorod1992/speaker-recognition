@@ -770,12 +770,14 @@ class SpeakerRecognitionPanel extends HTMLElement {
   _render() {
     if (!this.shadowRoot) return;
     const s = this._status;
-    const phrase = s && s.phrases[this._sampleIndex] ? s.phrases[this._sampleIndex] : "";
     const promoted = (s?.promoted_samples || []).filter(item => item.user === this._userId);
     const staged = this._stagedIndexes();
     const minimum = s ? s.minimum_samples : 5;
     const replacing = this._replacementIndex != null;
     const clips = s?.profile_clips?.[this._userId] || [];
+    // Replacements share draft slot zero. Their original phrase can be different.
+    const prompt = replacing ? clips.find(item => item.index === this._replacementIndex)?.prompt_index ?? 0 : this._sampleIndex;
+    const phrase = s?.phrases?.[prompt] || "";
     const quality = s?.enrollment_quality?.[this._userId]?.samples || {};
     const invalidDraft = staged.some(index => quality[index]?.assessment === "insufficient_speech");
     const micAvailable = this._canUseMicrophone();
@@ -855,7 +857,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
             ${replacing
               ? `<p><strong>Replacing recording ${this._replacementIndex + 1}</strong> ${staged.length ? "" : '<button class="secondary" id="cancelReplaceBtn">Cancel replacement</button>'}</p>`
               : `<div class="samples">${s.phrases.map((_, i) => `<button class="sample ${staged.includes(i) ? "done" : "secondary"}" data-sample="${i}">${i + 1}${staged.includes(i) ? " ✓" : ""}</button>`).join("")}</div>`}
-            <div class="phrase"><strong>Phrase ${this._sampleIndex + 1}:</strong><br>${this._escape(phrase)}</div>
+            <div class="phrase"><strong>${replacing ? "Replacement phrase" : `Phrase ${this._sampleIndex + 1}`}</strong><br>${this._escape(phrase)}</div>
             <label>Import WAV <input type="file" id="importEnrollmentWav" accept=".wav,audio/wav" ${this._busy || this._recordingPending || this._recording ? "disabled" : ""}></label>
             <h3>Record with this device</h3>
             ${!micAvailable ? `<p class="warning">Microphone unavailable. Import a WAV or use a voice satellite.</p>` : ""}
@@ -982,6 +984,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
     if ($("importEnrollmentWav")) $("importEnrollmentWav").onchange = event => this._importWav(event.target.files[0]);
     if ($("replaceSampleSelect")) $("replaceSampleSelect").onchange = event => {
       if (!event.target.value) return;
+      this._message = "";
       this._replacementIndex = Number(event.target.value);
       this._sampleIndex = 0;
       this._lastWav = null;

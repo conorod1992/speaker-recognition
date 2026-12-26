@@ -629,3 +629,28 @@ test("ready without the promised receipt cannot confirm a recording replacement"
   assert.match(p._message, /Recording 1 replaced/);
   assert.equal(p._lastTrainedUserId, "alice");
 });
+
+
+test("a retake asks for the original phrase and full retraining remains optional", t => {
+  const { p, w } = setup(t);
+  p._status.backend_profiles = ["alice", "bob"];
+  p._status.staged = {};
+  p._status.profile_clips = { alice: [
+    { index: 0, phrase: "A", prompt_index: 0 },
+    { index: 1, phrase: "C", prompt_index: 2 },
+  ] };
+  p._message = "Recording 1 replaced.";
+  p._render();
+  const select = p.shadowRoot.getElementById("replaceSampleSelect");
+  select.value = "1";
+  select.dispatchEvent(new w.Event("change"));
+  assert.equal(p._sampleIndex, 0);
+  assert.match(p.shadowRoot.querySelector(".phrase").textContent, /Replacement phrase.*C/);
+  assert.doesNotMatch(p.shadowRoot.textContent, /Recording 1 replaced/);
+  p.shadowRoot.getElementById("cancelReplaceBtn").click();
+  assert.match(p.shadowRoot.querySelector(".sampleProgress").textContent, /Optional/);
+  assert.doesNotMatch(p.shadowRoot.querySelector(".trainingAction").textContent, /more recordings needed/);
+  p._status.enrolled_users = ["bob"];
+  p._render();
+  assert.match(p.shadowRoot.querySelector(".sampleProgress").textContent, /0 of 5 recordings ready/);
+});

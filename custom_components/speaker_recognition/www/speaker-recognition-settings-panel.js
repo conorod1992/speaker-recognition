@@ -456,7 +456,8 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     if (samples) {
       const progress = document.createElement("div");
       progress.className = "sampleProgress";
-      const count = remaining ? `${staged.length} of ${minimum} recordings ready` : `${staged.length} recordings ready`;
+      const count = configured && !staged.length ? "Optional full retraining" :
+        remaining ? `${staged.length} of ${minimum} recordings ready` : `${staged.length} recordings ready`;
       progress.innerHTML = `<strong>Training phrases</strong><span>${count}</span>`;
       samples.insertAdjacentElement("beforebegin", progress);
       for (const button of samples.querySelectorAll("[data-sample]")) {
@@ -482,7 +483,9 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
       commit.textContent = replacing ? "Train with replacement" : configured ? "Update voice profile" : "Create voice profile";
       const guidance = commit.nextElementSibling;
       if (guidance && !replacing) {
-        guidance.textContent = remaining
+        guidance.textContent = configured && !staged.length
+          ? `For a full update, record at least ${minimum} phrases.`
+          : remaining
           ? `${remaining} more recording${remaining === 1 ? "" : "s"} needed.`
           : `${staged.length} recording${staged.length === 1 ? "" : "s"} ready.`;
       }
