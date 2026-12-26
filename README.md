@@ -178,12 +178,14 @@ selecting existing local WAVs.
 
 ### Satellite enrollment
 
-Compatible Assist satellites can be prompted directly from the panel. The
-integration checks the selected satellite and exact Assist turn. If transcription
+Wait for the selected Assist satellite to be idle, then prompt it from the
+panel. The integration checks the satellite and exact Assist turn. If transcription
 cannot establish the source, the Conversation proxy must confirm the same turn
 before HA saves any recording. Use both proxies on that satellite. On a failed,
 short or cancelled turn, select the same phrase and start a fresh capture. Use
-**Cancel capture** to stop waiting. A prompt expires after 90 seconds.
+**Cancel capture** to stop waiting. A prompt expires after 90 seconds. It also
+ends if the satellite goes offline or stops listening before the proxy receives
+the turn.
 
 For useful training data, speak naturally rather than deliberately changing
 your voice. Recording conditions reasonably similar to normal Assist use are
@@ -231,8 +233,8 @@ older releases, are eligible for automatic deletion.
 Inactive accounts are excluded from matching. If someone left before finishing
 enrollment, use **Discard recordings** under **Inactive or deleted accounts** to
 remove their draft. Profile removal remains an explicit administrator action.
-If an engine is offline, check the panel for cleanup status. A disabled shadow engine must be enabled again to reconcile its stored
-copies. An independently changed copy is preserved. Use **Clear all review
+If an engine is offline, check the panel for cleanup status. A disabled shadow
+engine must be enabled again to reconcile its stored copies. An independently changed copy is preserved. Use **Clear all review
 audio** separately to remove retained review clips.
 
 ---

@@ -184,3 +184,156 @@ async def test_cancel_during_satellite_retake_preserves_previous_draft(
     assert len(await hass.async_add_executor_job(lambda: list(old.parent.glob("*.wav")))) == 6
     if event == "rearm":
         assert enrollment._satellite_sessions(hass)[satellite].sample_index == 1
+
+
+@pytest.mark.parametrize("event", ["no_stt", "offline", "removed", "timeout"])
+async def test_unclaimed_prompt_never_attaches_to_the_next_listening_window(
+    hass, promotion_environment, event, monkeypatch
+):
+    """The first Assist run can terminate before an STT provider is called."""
+    from homeassistant.components.assist_satellite import AssistSatelliteEntityFeature
+
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    satellite = "assist_satellite.kitchen"
+    capabilities = {"supported_features": int(AssistSatelliteEntityFeature.START_CONVERSATION)}
+    hass.states.async_set(satellite, "idle", capabilities)
+
+    async def prompt(call):
+        assert call.data["entity_id"] == satellite
+        # The announcement itself can return to idle before listening.
+        hass.states.async_set(satellite, "responding", capabilities)
+        hass.states.async_set(satellite, "idle", capabilities)
+
+    hass.services.async_register("assist_satellite", "start_conversation", prompt)
+    if event == "timeout":
+        monkeypatch.setattr(enrollment, "_SESSION_TIMEOUT", 0)
+    result = await send("start_satellite_sample", user_id=alice.id, sample_index=1,
+                        satellite_id=satellite)
+    assert result["success"], result
+    ident = result["result"]["session_id"]
+    await hass.async_block_till_done()
+    if event != "timeout":
+        assert ident not in enrollment.failed_satellite_capture_ids(hass)
+        if event == "offline":
+            hass.states.async_set(satellite, "unavailable")
+        elif event == "removed":
+            hass.states.async_remove(satellite)
+        else:
+            hass.states.async_set(satellite, "listening")
+            hass.states.async_set(satellite, "idle")
+        await hass.async_block_till_done()
+    assert ident in enrollment.failed_satellite_capture_ids(hass)
+    hass.states.async_set(satellite, "listening")
+    assert enrollment.claim_satellite_enrollment_turn(hass, 2) is None
+    assert not enrollment.staged_samples(hass, alice.id)
+
+
+async def test_claimed_prompt_can_finish_in_conversation_after_listening_stops(
+    hass, promotion_environment
+):
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    satellite = "assist_satellite.kitchen"
+    session = enrollment.start_satellite_session(hass, alice.id, satellite, 1)
+    hass.states.async_set(satellite, "listening")
+    claim = enrollment.claim_satellite_enrollment_turn(hass, 1)
+    assert claim is not None
+    assert not await enrollment.async_capture_claimed_satellite_sample(
+        hass, claim, 1, bytes(16000), 16000
+    )
+    hass.states.async_set(satellite, "processing")
+    await hass.async_block_till_done()
+    assert await enrollment.async_capture_satellite_sample(hass, satellite, 1, session)
+    assert session in enrollment.completed_satellite_capture_ids(hass)
+    assert session not in enrollment.failed_satellite_capture_ids(hass)
+
+
+async def test_busy_satellite_does_not_arm_over_an_existing_command(hass, promotion_environment):
+    from homeassistant.components.assist_satellite import AssistSatelliteEntityFeature
+
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    satellite = "assist_satellite.kitchen"
+    capabilities = {"supported_features": int(AssistSatelliteEntityFeature.START_CONVERSATION)}
+    hass.states.async_set(satellite, "listening", capabilities)
+    result = await send("start_satellite_sample", user_id=alice.id, sample_index=1,
+                        satellite_id=satellite)
+    assert result["error"]["code"] == "satellite_busy"
+    assert enrollment.claim_satellite_enrollment_turn(hass, 1) is None
+
+
+@pytest.mark.parametrize("mode", ["enroll_stt", "enroll_conversation", "assist"])
+async def test_real_assist_satellite_task_handoff(hass, tmp_path, monkeypatch, mode):
+    """Run HA's actual satellite pipeline, with only the microphone and STT provider simulated."""
+    from homeassistant.components import assist_pipeline, assist_satellite
+    from homeassistant.setup import async_setup_component
+
+    from custom_components.speaker_recognition.telemetry import get_decision_history
+    from tests_real_ha import test_conversation_proxy_streaming as pipeline_test
+
+    hass.config.media_dirs = {"local": str(tmp_path)}
+    alice = await hass.auth.async_create_user("Alice")
+    assert await async_setup_component(hass, "homeassistant", {})
+    assert await async_setup_component(hass, "assist_pipeline", {})
+    assert await async_setup_component(hass, "assist_satellite", {})
+    assert await async_setup_component(hass, "speaker_recognition", {})
+    received = []
+
+    class Agent(pipeline_test.NonStreamingSource):
+        async def _async_handle_message(self, user_input, chat_log):
+            received.append(user_input.context.user_id)
+            return await super()._async_handle_message(user_input, chat_log)
+
+    proxy = await pipeline_test._setup_proxy(hass, Agent())
+    main = proxy._main_entry
+    main.runtime_data = assist.MarkerRecognition({1: alice.id})
+    history = get_decision_history(hass)
+    events = []
+
+    class TestSatellite(assist_satellite.AssistSatelliteEntity):
+        _attr_name = "Enrollment test"
+        _attr_unique_id = "enrollment-test"
+
+        def async_get_configuration(self):
+            raise NotImplementedError
+
+        async def async_set_configuration(self, config):
+            raise NotImplementedError
+
+        def on_pipeline_event(self, event):
+            events.append(event)
+
+    satellite = TestSatellite()
+    satellite.entity_id = "assist_satellite.enrollment_test"
+    await hass.data[assist_satellite.DATA_COMPONENT].async_add_entities([satellite])
+    monkeypatch.setattr(satellite.platform, "config_entry", main)
+    hass.states.async_set(assist.STT_SOURCE, "unknown")
+    speech = assist._stt_entity(hass, main)
+    speech.entity_id = "stt.enrollment_test"
+    monkeypatch.setattr(stt, "async_get_speech_to_text_entity", lambda *_: assist.ConcurrentSourceSTT())
+    await hass.data[assist.stt.DATA_COMPONENT].async_add_entities([speech])
+    pipeline = assist_pipeline.Pipeline(
+        conversation_engine=proxy.entity_id, conversation_language="*",
+        language="en", name="Enrollment", stt_engine=speech.entity_id, stt_language="en-US",
+        tts_engine=None, tts_language=None, tts_voice=None, wake_word_entity=None,
+        wake_word_id=None, prefer_local_intents=False,
+    )
+    monkeypatch.setattr(assist_pipeline, "async_get_pipeline", lambda *args, **kwargs: pipeline)
+    if mode != "assist":
+        ident = enrollment.start_satellite_session(hass, alice.id, satellite.entity_id, 0)
+    stage = assist_pipeline.PipelineStage
+    await satellite.async_accept_pipeline_from_satellite(
+        assist._stream(1), end_stage=stage.STT if mode == "enroll_stt" else stage.INTENT
+    )
+    await hass.async_block_till_done()
+    assert not [event.data for event in events if event.type == "error"]
+    assert any(event.type == "stt-end" for event in events)
+    if mode == "assist":
+        assert received == [alice.id]
+        decisions = history.recent(10)
+        assert len(decisions) == 1
+        assert decisions[0]["identity_applied"] is True
+        assert decisions[0]["satellite_id"] == satellite.entity_id
+    else:
+        assert ident in enrollment.completed_satellite_capture_ids(hass)
+        assert enrollment.staged_samples(hass, alice.id)[0]["media_content_id"]
+        assert history.recent(10) == []
+        assert not received

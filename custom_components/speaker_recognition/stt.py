@@ -41,7 +41,8 @@ from .const import (
 )
 from .correlation import (
     CorrelatedRecognition,
-    clear_correlated_recognition,
+    begin_stt_turn,
+    prepare_assist_turn,
     set_correlated_recognition,
 )
 from .diagnostics import claim_live_test_turn, record_live_test_result, schedule_whisper_analysis
@@ -247,11 +248,18 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
         """Return a list of supported channels."""
         return self._cached_channels or []
 
+    @callback
+    def async_get_audio_processing(self, metadata: SpeechMetadata):
+        """Keep HA's normal input processing and bind this request to its caller."""
+        processing = super().async_get_audio_processing(metadata)
+        prepare_assist_turn(self, metadata)
+        return processing
+
     async def async_process_audio_stream(
         self, metadata: SpeechMetadata, stream: AsyncIterable[bytes]
     ) -> SpeechResult:
         """Process audio while keeping recognition bound to this Assist task."""
-        clear_correlated_recognition()
+        turn = begin_stt_turn(self, metadata)
 
         source_entity = async_get_speech_to_text_entity(self.hass, self._stt_entity_id)
         # Keep one utterance bound to the recognition runtime that existed when
@@ -265,7 +273,7 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
         domain_data["utterance_sequence"] = utterance_sequence
 
         enrollment_turn_claimed = claim_satellite_enrollment_turn(
-            self.hass, utterance_sequence
+            self.hass, utterance_sequence, pipeline_task=turn.owner() if turn else None
         )
         if source_entity is None:
             if enrollment_turn_claimed:
@@ -487,7 +495,7 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
         if enrollment_turn_claimed:
             # Prompted audio and placeholder decisions stay out of event
             # listeners, review history, diagnostics and model evaluation.
-            set_correlated_recognition(correlated)
+            set_correlated_recognition(correlated, turn)
             return result
 
         if live_test_claimed:
@@ -504,7 +512,7 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
                 ),
             )
 
-        set_correlated_recognition(correlated)
+        set_correlated_recognition(correlated, turn)
         self.hass.bus.async_fire(
             "speaker_recognition_detected",
             {

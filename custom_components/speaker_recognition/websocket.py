@@ -543,6 +543,7 @@ async def websocket_start_satellite_sample(
     if (
         state is None
         or not satellite_id.startswith("assist_satellite.")
+        or state.state in ("unknown", "unavailable")
         or not int(state.attributes.get("supported_features", 0) or 0) & feature
     ):
         connection.send_error(
@@ -555,6 +556,10 @@ async def websocket_start_satellite_sample(
     user = await hass.auth.async_get_user(msg["user_id"])
     if not user or user.system_generated or not user.is_active:
         connection.send_error(msg["id"], "unknown_user", "Choose an active Home Assistant user")
+        return
+    state = hass.states.get(satellite_id)
+    if state is None or state.state != "idle":
+        connection.send_error(msg["id"], "satellite_busy", "Wait for the satellite to be idle and try again.")
         return
     sample_index = msg["sample_index"]
     try:

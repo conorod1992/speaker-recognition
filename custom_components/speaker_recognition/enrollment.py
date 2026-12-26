@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from array import array
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -13,7 +14,9 @@ import time
 import wave
 
 from homeassistant.components import assist_satellite
-from homeassistant.core import HomeAssistant
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.storage import Store
 
 from .const import CONF_SAMPLES, CONF_VOICE_SAMPLES, DOMAIN
@@ -45,6 +48,7 @@ class SatelliteEnrollmentSession:
     source_verified: bool = False
     awaiting_conversation: tuple[bytes, int] | None = None
     expiry: asyncio.TimerHandle | None = None
+    unsubscribe: Callable[[], None] | None = None
     replacement: dict | None = None
 
 
@@ -473,7 +477,7 @@ def start_satellite_session(
     """Expect exactly one enrollment turn from a chosen satellite."""
     session_id = secrets.token_urlsafe(12)
     cancel_satellite_session(hass, satellite_id)
-    _satellite_sessions(hass)[satellite_id] = SatelliteEnrollmentSession(
+    session = SatelliteEnrollmentSession(
         session_id=session_id,
         user_id=user_id,
         satellite_id=satellite_id,
@@ -481,6 +485,33 @@ def start_satellite_session(
         expires_at=time.monotonic() + _SESSION_TIMEOUT,
         replacement=replacement,
     )
+    _satellite_sessions(hass)[satellite_id] = session
+
+    @callback
+    def track_prompt(event) -> None:
+        # A satellite can finish or disconnect before calling the STT proxy.
+        # Never leave that prompt armed for the next command. A claimed STT
+        # can still be waiting for its matching Conversation turn.
+        new = event.data.get("new_state")
+        old = event.data.get("old_state")
+        if (new is None or new.state in ("unavailable", "unknown")
+                or (session.claimed_utterance_sequence is None and old is not None
+                    and old.state == "listening" and new.state != "listening")):
+            retire_satellite_turn(hass, session)
+
+    @callback
+    def on_stop(_event) -> None:
+        retire_satellite_turn(hass, session)
+
+    stop_tracking = async_track_state_change_event(hass, satellite_id, track_prompt)
+    stop_shutdown = hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, on_stop)
+
+    def unsubscribe() -> None:
+        stop_tracking()
+        stop_shutdown()
+
+    session.unsubscribe = unsubscribe
+    session.expiry = hass.loop.call_later(_SESSION_TIMEOUT, retire_satellite_turn, hass, session)
     return session_id
 
 
@@ -508,6 +539,9 @@ def failed_satellite_capture_ids(hass: HomeAssistant) -> list[str]:
 def retire_satellite_turn(hass: HomeAssistant, session: SatelliteEnrollmentSession) -> None:
     """Never cancel a newer prompt for the same satellite."""
     session.awaiting_conversation = None
+    if session.unsubscribe is not None:
+        session.unsubscribe()
+        session.unsubscribe = None
     if session.expiry:
         session.expiry.cancel()
         session.expiry = None
@@ -541,7 +575,7 @@ def _listening_satellite_ids(hass: HomeAssistant) -> list[str]:
 
 
 def claim_satellite_enrollment_turn(
-    hass: HomeAssistant, utterance_sequence: int
+    hass: HomeAssistant, utterance_sequence: int, *, pipeline_task: asyncio.Task | None = None
 ) -> SatelliteEnrollmentSession | None:
     """Bind a single prompt to one sequence. Listening alone cannot prove origin."""
     sessions = _satellite_sessions(hass)
@@ -562,7 +596,7 @@ def claim_satellite_enrollment_turn(
     if session is None or session.claimed_utterance_sequence is not None:
         return None
     task = _satellite_pipeline_task(hass, session.satellite_id)
-    if task is not None and task is not asyncio.current_task():
+    if task is not None and task is not (pipeline_task or asyncio.current_task()):
         return None  # A browser or a different pipeline is active.
     session.source_verified = task is not None
     session.claimed_utterance_sequence = utterance_sequence
@@ -587,9 +621,6 @@ async def async_capture_claimed_satellite_sample(
         return False
     if not from_conversation and not session.source_verified:
         session.awaiting_conversation = (pcm_data, sample_rate)
-        session.expiry = hass.loop.call_later(
-            max(0, session.expires_at - time.monotonic()), retire_satellite_turn, hass, session
-        )
         return False
     try:
         user = await hass.auth.async_get_user(session.user_id)
