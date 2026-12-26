@@ -9,6 +9,7 @@ import xml.etree.ElementTree as ET
 REQUIRED_TESTS = {
     "test_real_ha_main_entry_trains_recognizes_and_reconciles_real_addon",
     "test_real_ha_wrong_addon_token_fails_setup_closed",
+    "test_real_ha_panel_replaces_and_removes_recording_on_real_addon",
 }
 
 

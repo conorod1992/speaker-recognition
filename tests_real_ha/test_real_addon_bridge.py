@@ -195,3 +195,87 @@ async def test_real_ha_wrong_addon_token_fails_setup_closed(hass: HomeAssistant)
     await hass.async_block_till_done()
 
     assert entry.state is ConfigEntryState.SETUP_RETRY
+
+
+@pytest.mark.asyncio
+async def test_real_ha_panel_replaces_and_removes_recording_on_real_addon(
+    hass: HomeAssistant, hass_ws_client, tmp_path: Path,
+) -> None:
+    """Exercise the administrator actions across the complete HA and model boundary."""
+    from io import BytesIO
+
+    from custom_components.speaker_recognition.enrollment import _managed_media_path
+
+    hass.config.media_dirs = {"local": str(tmp_path)}
+    user = await hass.auth.async_create_user("Replacement test")
+    entry = _main_entry(user.id)
+    entry.add_to_hass(hass)
+
+    async def resolve(_hass, media_id, target):
+        owned = await hass.async_add_executor_job(_managed_media_path, hass, media_id)
+        if owned is None:
+            return await hass.async_add_executor_job(_resolve_media, hass, media_id, target)
+        return media_source.PlayMedia(url=f"/media/{owned.name}", mime_type="audio/wav", path=owned)
+
+    async def send(command, **values):
+        await client.send_json_auto_id({"type": f"{DOMAIN}/{command}", **values})
+        response = await client.receive_json()
+        assert response["success"], response.get("error")
+        return response["result"]
+
+    async def stage(wav_bytes):
+        staged = await send(
+            "stage_sample", user_id=user.id, sample_index=0, replacement_index=1,
+            wav_base64=base64.b64encode(wav_bytes).decode("ascii"),
+        )
+        await hass.async_block_till_done(wait_background_tasks=True)
+        return await hass.async_add_executor_job(
+            _managed_media_path, hass, staged["media_content_id"]
+        )
+
+    with patch(
+        "custom_components.speaker_recognition.recognition.media_source.async_resolve_media",
+        side_effect=resolve,
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        client = await hass_ws_client(hass)
+        before = (await entry.runtime_data._async_get("/health"))["profile_revisions"]
+        old = entry.options[CONF_VOICE_SAMPLES][0][CONF_SAMPLES][1]
+        source = _audio_dir() / "train-2.wav"
+        wav_bytes = await hass.async_add_executor_job(source.read_bytes)
+        silent = BytesIO()
+        with wave.open(silent, "wb") as stream:
+            stream.setparams((1, 2, 16000, 0, "NONE", ""))
+            stream.writeframes(b"\x00\x00" * 16000)
+        rejected = await stage(silent.getvalue())
+        await client.send_json_auto_id({"type": f"{DOMAIN}/commit_enrollment", "user_id": user.id})
+        error = await client.receive_json()
+        assert error["error"]["code"] in ("insufficient_speech", "training_failed")
+        assert entry.options[CONF_VOICE_SAMPLES][0][CONF_SAMPLES][1] == old
+        assert (await entry.runtime_data._async_get("/health"))["profile_revisions"] == before
+        assert await hass.async_add_executor_job(rejected.is_file)
+        assert (await send("status"))["replacement_drafts"][user.id] == 1
+
+        # A fresh take for the same slot must replace only the rejected draft.
+        valid = await stage(wav_bytes)
+        assert not await hass.async_add_executor_job(rejected.exists)
+        result = await send("commit_enrollment", user_id=user.id)
+        assert result["committed"] and result["details"]["accepted"] == 3
+        assert await hass.async_add_executor_job(valid.is_file)
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        current = (await entry.runtime_data._async_get("/health"))["profile_revisions"]
+        assert current[user.id] != before[user.id]
+        status = await send("status")
+        assert status["training_receipts"][current[user.id]] == "trained"
+        assert not status["replacement_drafts"]
+        preview = status["removal_previews"][user.id]
+        assert preview["paired"] and preview["managed"] == 1 and preview["external"] == 2
+        removed = await send("remove_profile", user_id=user.id, confirmation=preview["confirmation"])
+        assert removed["removed"]
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert not await hass.async_add_executor_job(valid.exists)
+        assert await hass.async_add_executor_job(source.read_bytes) == wav_bytes
+        assert user.id not in (await entry.runtime_data._async_get("/health"))["profile_revisions"]
+        assert await hass.auth.async_get_user(user.id) is not None

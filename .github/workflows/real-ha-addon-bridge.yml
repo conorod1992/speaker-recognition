@@ -217,7 +217,7 @@ jobs:
             -v --tb=short --asyncio-mode=auto \
             --junitxml="${RUNNER_TEMP}/ha-bridge-results.xml"
 
-      - name: Assert both real add-on acceptance cases executed
+      - name: Assert all real add-on acceptance cases executed
         run: python scripts/assert_ha_bridge_results.py "${RUNNER_TEMP}/ha-bridge-results.xml"
 
       - name: Show add-on logs
