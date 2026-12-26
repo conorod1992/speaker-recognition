@@ -70,16 +70,20 @@ async def async_initialize_recognition(
     if pending_user is not None and pending_user in configured:
         missing.add(pending_user)
 
-    if missing and not await recognition.async_train(missing):
-        raise ProfileReconciliationFailed(
-            "Configured speaker profiles could not be restored"
-        )
+    # Preserve unpaired remote copies until an administrator confirms a rebuild.
+    conflicts = getattr(recognition, "conflicts", set())
+    missing -= conflicts
+    # Recovery is resumable. Never put the entire installation in one request.
+    for user in sorted(missing):
+        if not await recognition.async_train({user}):
+            recover = getattr(recognition, "recover_rejected_profile", None)
+            if recover and recover(user):
+                continue
+            raise ProfileReconciliationFailed("A configured speaker profile could not be restored")
 
-    # Stale profiles are not allowed to remain identity candidates. If cleanup
-    # itself fails, runtime identity validation still rejects unconfigured IDs,
-    # and the next setup/update retries synchronization.
-    await recognition.async_sync_profiles()
-    return pending_user is None or pending_user in recognition.enrolled_users
+    if not await recognition.async_sync_profiles():
+        raise ProfileReconciliationFailed("Profile reconciliation needs another attempt")
+    return pending_user is None or pending_user in recognition.enrolled_users - conflicts
 
 
 async def async_apply_enrollment_update(
@@ -96,6 +100,9 @@ async def async_apply_enrollment_update(
         if previous.get(user_id) != sample
     }
 
+    change = getattr(getattr(recognition, "profiles", None), "change", {})
+    if isinstance(change, dict) and change.get("replace_backend") and change.get("user") in current:
+        changed_users.add(change["user"])
     recognition.update_voice_samples(voice_samples)
     if changed_users and not await recognition.async_train(changed_users):
         recognition.update_voice_samples(previous_samples)

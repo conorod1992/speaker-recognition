@@ -11,6 +11,7 @@ import sys
 import time
 import wave
 
+from homeassistant.components import assist_satellite
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 
@@ -40,6 +41,9 @@ class SatelliteEnrollmentSession:
     sample_index: int
     expires_at: float
     claimed_utterance_sequence: int | None = None
+    source_verified: bool = False
+    awaiting_conversation: tuple[bytes, int] | None = None
+    expiry: asyncio.TimerHandle | None = None
     replacement: dict | None = None
 
 
@@ -204,11 +208,16 @@ def _managed_media_path(hass: HomeAssistant, media_id: str) -> Path | None:
     return None
 
 
-async def async_discard_staged_samples(hass: HomeAssistant, user_id: str) -> int:
+async def async_discard_staged_samples(hass: HomeAssistant, user_id: str, *, removing: bool = False) -> int:
     """Discard uncommitted audio for one user without touching active profiles."""
     async with enrollment_draft_lock(hass):
         await _load_drafts(hass)
-        _check_draft_writable(hass, user_id)
+        if not removing:
+            _check_draft_writable(hass, user_id)
+        else:
+            for session in list(_satellite_sessions(hass).values()):
+                if session.user_id == user_id:
+                    retire_satellite_turn(hass, session)
         staging = dict(_domain_data(hass)["enrollment_staged"])
         samples = staging.pop(user_id, {})
         if samples:
@@ -335,6 +344,7 @@ async def async_stage_pcm_sample(
     sample_rate: int,
     *,
     replacement: dict | None = None,
+    session: SatelliteEnrollmentSession | None = None,
 ) -> dict[str, float | bool | str]:
     """Persist one enrollment sample and return basic quality metrics."""
     if not 0 <= sample_index < len(ENROLLMENT_PHRASES):
@@ -361,6 +371,9 @@ async def async_stage_pcm_sample(
 
         absolute_path, media_id = _sample_location(hass, user_id, sample_index)
         await hass.async_add_executor_job(_write_wav, absolute_path, pcm_data, sample_rate)
+        if session is not None and not _current_session(hass, session):
+            await hass.async_add_executor_job(_delete_paths, [absolute_path])
+            raise ValueError("This capture was cancelled or replaced")
         staged[sample_index] = {"media_content_id": media_id}
         if replacement is not None:
             staged[sample_index]["replacement"] = replacement
@@ -431,6 +444,7 @@ def start_satellite_session(
 ) -> str:
     """Expect exactly one enrollment turn from a chosen satellite."""
     session_id = secrets.token_urlsafe(12)
+    cancel_satellite_session(hass, satellite_id)
     _satellite_sessions(hass)[satellite_id] = SatelliteEnrollmentSession(
         session_id=session_id,
         user_id=user_id,
@@ -442,9 +456,51 @@ def start_satellite_session(
     return session_id
 
 
-def cancel_satellite_session(hass: HomeAssistant, satellite_id: str) -> None:
+def cancel_satellite_session(hass: HomeAssistant, satellite_id: str, session_id: str | None = None) -> None:
     """Cancel the pending enrollment session for one satellite."""
-    _satellite_sessions(hass).pop(satellite_id, None)
+    if (session := _satellite_sessions(hass).get(satellite_id)) is not None:
+        if session_id is None or session.session_id == session_id:
+            retire_satellite_turn(hass, session)
+
+
+def _current_session(hass: HomeAssistant, session: SatelliteEnrollmentSession) -> bool:
+    return (_satellite_sessions(hass).get(session.satellite_id) is session
+            and time.monotonic() < session.expires_at)
+
+
+def failed_satellite_capture_ids(hass: HomeAssistant) -> list[str]:
+    """Report a failed capture promptly so the panel can retry this phrase."""
+    failed = _domain_data(hass).setdefault("failed_satellite_captures", {})
+    for key, timestamp in list(failed.items()):
+        if time.monotonic() - timestamp > _COMPLETION_TTL:
+            failed.pop(key, None)
+    return list(failed)
+
+
+def retire_satellite_turn(hass: HomeAssistant, session: SatelliteEnrollmentSession) -> None:
+    """Never cancel a newer prompt for the same satellite."""
+    session.awaiting_conversation = None
+    if session.expiry:
+        session.expiry.cancel()
+        session.expiry = None
+    sessions = _satellite_sessions(hass)
+    if sessions.get(session.satellite_id) is session:
+        sessions.pop(session.satellite_id)
+        failed_satellite_capture_ids(hass)
+        _domain_data(hass)["failed_satellite_captures"][session.session_id] = time.monotonic()
+
+
+def _satellite_pipeline_task(hass: HomeAssistant, satellite_id: str) -> asyncio.Task | None:
+    """Optional HA capability. An exact task match can prove the STT source.
+
+    SpeechMetadata itself has no satellite ID. HA may change how it tracks
+    pipeline tasks, so unknown origins always need Conversation confirmation.
+    """
+    component = hass.data.get(getattr(assist_satellite, "DATA_COMPONENT", None))
+    get_entity = getattr(component, "get_entity", None)
+    entity = get_entity(satellite_id) if callable(get_entity) else None
+    task = getattr(entity, "_pipeline_task", None)
+    return task if isinstance(task, asyncio.Task) and not task.done() else None
 
 
 def _listening_satellite_ids(hass: HomeAssistant) -> list[str]:
@@ -458,104 +514,92 @@ def _listening_satellite_ids(hass: HomeAssistant) -> list[str]:
 
 def claim_satellite_enrollment_turn(
     hass: HomeAssistant, utterance_sequence: int
-) -> bool:
-    """Claim an armed enrollment only for an unambiguous listening satellite.
-
-    STT metadata does not carry the source satellite. Home Assistant does expose
-    satellite listening state before STT starts, so this fallback is safe only when
-    exactly one Assist Satellite is listening and that same entity has an armed
-    enrollment session. If multiple satellites are listening, the turn is left
-    unclaimed rather than risking capture from the wrong room.
-    """
+) -> SatelliteEnrollmentSession | None:
+    """Bind a single prompt to one sequence. Listening alone cannot prove origin."""
     sessions = _satellite_sessions(hass)
-    now = time.monotonic()
-
-    for satellite_id, session in list(sessions.items()):
-        if now > session.expires_at:
-            sessions.pop(satellite_id, None)
-
+    if not sessions:
+        return None
+    for session in list(sessions.values()):
+        if not _current_session(hass, session):
+            retire_satellite_turn(hass, session)
     listening = _listening_satellite_ids(hass)
     if len(listening) != 1:
-        return False
+        # Never leave an ambiguous armed prompt to absorb the next command.
+        for satellite in listening:
+            if (session := sessions.get(satellite)) and session.claimed_utterance_sequence is None:
+                retire_satellite_turn(hass, session)
+        return None
 
     session = sessions.get(listening[0])
     if session is None or session.claimed_utterance_sequence is not None:
-        return False
-
+        return None
+    task = _satellite_pipeline_task(hass, session.satellite_id)
+    if task is not None and task is not asyncio.current_task():
+        return None  # A browser or a different pipeline is active.
+    session.source_verified = task is not None
     session.claimed_utterance_sequence = utterance_sequence
-    return True
+    return session
 
 
 async def async_capture_claimed_satellite_sample(
     hass: HomeAssistant,
+    session: SatelliteEnrollmentSession,
     utterance_sequence: int,
     pcm_data: bytes,
     sample_rate: int,
+    *,
+    from_conversation: bool = False,
 ) -> bool:
-    """Persist audio for the enrollment session claimed by this STT utterance."""
-    sessions = _satellite_sessions(hass)
-    session = next(
-        (
-            candidate
-            for candidate in sessions.values()
-            if candidate.claimed_utterance_sequence == utterance_sequence
-        ),
-        None,
-    )
-    if session is None:
+    """Stage successful STT only after source, session and turn all match."""
+    if (not _current_session(hass, session)
+            or session.claimed_utterance_sequence != utterance_sequence):
         return False
-    if time.monotonic() > session.expires_at:
-        sessions.pop(session.satellite_id, None)
+    if sample_rate <= 0 or not sample_rate <= len(pcm_data) <= sample_rate * 60:
+        retire_satellite_turn(hass, session)
         return False
-
-    await async_stage_pcm_sample(
-        hass,
-        session.user_id,
-        session.sample_index,
-        pcm_data,
-        sample_rate,
-        replacement=session.replacement,
-    )
-    sessions.pop(session.satellite_id, None)
-    _completed_satellite_captures(hass)[session.session_id] = time.monotonic()
-    completed_turns = _completed_enrollment_turns(hass)
-    now = time.monotonic()
-    # Expire stale entries rather than evicting a still-live earlier turn.
-    for sequence, timestamp in list(completed_turns.items()):
-        if now - timestamp > _TURN_MARKER_TTL:
-            completed_turns.pop(sequence, None)
-    completed_turns[utterance_sequence] = now
-    _domain_data(hass).setdefault("calibration_excluded_utterances", set()).add(
-        utterance_sequence
-    )
+    if not from_conversation and not session.source_verified:
+        session.awaiting_conversation = (pcm_data, sample_rate)
+        session.expiry = hass.loop.call_later(
+            max(0, session.expires_at - time.monotonic()), retire_satellite_turn, hass, session
+        )
+        return False
+    try:
+        await async_stage_pcm_sample(
+            hass, session.user_id, session.sample_index, pcm_data, sample_rate,
+            replacement=session.replacement, session=session,
+        )
+        sessions = _satellite_sessions(hass)
+        if sessions.get(session.satellite_id) is session:
+            sessions.pop(session.satellite_id)
+        _completed_satellite_captures(hass)[session.session_id] = time.monotonic()
+    finally:
+        retire_satellite_turn(hass, session)
+    if not from_conversation:
+        completed_turns = _completed_enrollment_turns(hass)
+        now = time.monotonic()
+        for sequence, timestamp in list(completed_turns.items()):
+            if now - timestamp > _TURN_MARKER_TTL:
+                completed_turns.pop(sequence, None)
+        completed_turns[utterance_sequence] = now
     return True
 
 
 async def async_capture_satellite_sample(
-    hass: HomeAssistant,
-    satellite_id: str | None,
-    pcm_data: bytes,
-    sample_rate: int,
+    hass: HomeAssistant, satellite_id: str | None,
+    utterance_sequence: int, session_id: str,
 ) -> bool:
-    """Capture audio only when it belongs to the explicitly selected satellite."""
-    if satellite_id is None:
+    """Confirm a provisional STT claim on this exact Conversation turn."""
+    session = next((item for item in _satellite_sessions(hass).values()
+                    if item.session_id == session_id
+                    and item.claimed_utterance_sequence == utterance_sequence), None)
+    if session is None:
         return False
-    sessions = _satellite_sessions(hass)
-    session = sessions.get(satellite_id)
-    if not isinstance(session, SatelliteEnrollmentSession):
-        return False
-    if time.monotonic() > session.expires_at:
-        sessions.pop(satellite_id, None)
-        return False
-
-    await async_stage_pcm_sample(
-        hass,
-        session.user_id,
-        session.sample_index,
-        pcm_data,
-        sample_rate,
-        replacement=session.replacement,
-    )
-    sessions.pop(satellite_id, None)
-    _completed_satellite_captures(hass)[session.session_id] = time.monotonic()
-    return True
+    try:
+        if satellite_id != session.satellite_id or session.awaiting_conversation is None:
+            return False
+        return await async_capture_claimed_satellite_sample(
+            hass, session, utterance_sequence, *session.awaiting_conversation,
+            from_conversation=True,
+        )
+    finally:
+        retire_satellite_turn(hass, session)

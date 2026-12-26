@@ -44,6 +44,30 @@ def pending_promotions(hass, user_id: str | None = None) -> list[dict]:
     ]
 
 
+def promotion_target(hass, decision_id: str) -> tuple[str, int | None] | None:
+    """Find the still-referenced copy, even while a commit is in progress."""
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        for profile in entry.options.get("voice_samples", []):
+            for index, item in enumerate(_items(profile)):
+                if isinstance(item, dict) and item.get("decision_id") == decision_id:
+                    return profile["user"], index
+    for row in pending_promotions(hass):
+        if row["decision_id"] == decision_id:
+            return row["user"], None
+    return None
+
+
+def validate_promoted_labels(hass, promoted: list[dict], user: str) -> bool:
+    """A pending copy cannot override a corrected or missing label."""
+    history = get_decision_history(hass)
+    return all(
+        history is not None
+        and (record := history.decision(item["decision_id"])) is not None
+        and confirmed_user(record) == user
+        for item in promoted
+    )
+
+
 async def async_setup_promotions(hass) -> None:
     data = hass.data.setdefault(DOMAIN, {})
     if "promotion_store" in data:
@@ -141,6 +165,7 @@ async def async_promote_decision(hass, entry, decision_id: str) -> dict:
             or user.system_generated
             or not user.is_active
             or runtime is None
+            or target in getattr(runtime, "conflicts", set())
             or target not in runtime.enrolled_users
             or target not in runtime.configured_users
         ):

@@ -39,6 +39,7 @@ async def promotion_environment(hass, tmp_path, hass_ws_client):
         samples.append({"user": user.id, "samples": items})
     hass.data[DOMAIN]["enrollment_staged"] = {}
     backend = StatefulBackend({alice.id, bob.id})
+    backend.versioned = True
     await backend.start()
     entry = _main_entry(backend.url, samples)
     entry.add_to_hass(hass)
@@ -85,8 +86,9 @@ async def promotion_environment(hass, tmp_path, hass_ws_client):
         try:
             yield alice, bob, entry, backend, history, decision, send
         finally:
-            await hass.async_block_till_done()
+            await hass.async_block_till_done(wait_background_tasks=True)
             await backend.stop()
+            await hass.async_block_till_done()
 
 
 @pytest.mark.asyncio
@@ -259,3 +261,128 @@ async def test_promoted_and_phrase_samples_share_advisory_preview(hass, promotio
         assert (await send("discard_promoted_samples", user_id=alice.id))["success"]
         await hass.async_block_till_done()
         assert set(hass.data[DOMAIN]["enrollment_quality"][alice.id]["samples"]) == {0}
+
+
+@pytest.mark.asyncio
+async def test_removal_preview_expires_and_confirmed_removal_preserves_other_users(
+    hass, promotion_environment
+):
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    before = (await send("status"))["result"]["removal_previews"][alice.id]
+    assert before["managed"] == 5 and before["external"] == 0
+    ident = decision(actual=alice.id)
+    assert (await send("promote_decision", decision_id=ident))["success"]
+    pending = pending_promotions(hass, alice.id)[0]
+    draft = await async_stage_pcm_sample(hass, alice.id, 0, b"\x03\x00" * 16000, 16000)
+    paths = [_managed_media_path(hass, row["media_content_id"]) for row in [
+        *entry.options["voice_samples"][0]["samples"], pending, draft
+    ]]
+    other = entry.options["voice_samples"][1]
+    stale = await send("remove_profile", user_id=alice.id, confirmation=before["confirmation"])
+    assert stale["error"]["code"] == "profile_changed"
+    assert backend.enrolled_users == {alice.id, bob.id}
+    await hass.auth.async_deactivate_user(alice)
+    status = (await send("status"))["result"]
+    assert alice.id not in status["backend_profiles"]
+    assert status["inactive_profiles"][0]["id"] == alice.id
+    assert alice.id not in await entry.runtime_data._eligible_users()
+    preview = status["removal_previews"][alice.id]
+    assert preview["drafts"] == preview["promoted"] == 1
+    assert (await send("remove_profile", user_id=alice.id,
+                       confirmation=preview["confirmation"]))["success"]
+    assert entry.options["voice_samples"] == [other]
+    assert backend.enrolled_users == {bob.id}
+    assert not pending_promotions(hass, alice.id)
+    assert not staged_samples(hass, alice.id)
+    assert all(not path.exists() for path in paths)
+    assert all(_managed_media_path(hass, row["media_content_id"]).is_file()
+               for row in other["samples"])
+    await hass.config_entries.async_reload(entry.entry_id)
+    assert backend.enrolled_users == {bob.id}
+
+
+@pytest.mark.asyncio
+async def test_committed_clip_cannot_change_identity_silently(hass, promotion_environment):
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    ident = decision(actual=alice.id)
+    assert (await send("promote_decision", decision_id=ident))["success"]
+    assert (await send("commit_enrollment", user_id=alice.id))["success"]
+    result = await send("review_feedback", decision_id=ident,
+                        feedback="missed_speaker", actual_user_id=bob.id)
+    assert result["error"]["code"] == "promotion_conflict"
+    assert "recording 6" in result["error"]["message"]
+    assert history.decision(ident)["actual_user_id"] == alice.id
+
+
+@pytest.mark.asyncio
+async def test_revision_conflict_requires_fresh_confirmation(hass, promotion_environment):
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    backend.revisions[alice.id] = "b" * 32
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    status = (await send("status"))["result"]
+    assert set(status["backend_profiles"]) == {bob.id}
+    assert alice.id not in await entry.runtime_data._eligible_users()
+    assert not (await send("commit_enrollment", user_id=alice.id, replace_backend="stale"))["success"]
+    assert not any(name == "POST /train" for name, _ in backend.requests)
+    result = await send("commit_enrollment", user_id=alice.id,
+                        replace_backend=status["profile_conflicts"][alice.id])
+    assert result["success"], result
+    assert backend.revisions[alice.id] != "b" * 32
+    assert not entry.runtime_data.conflicts
+    assert alice.id in await entry.runtime_data._eligible_users()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["before_post", "after_commit", "before_save"])
+async def test_interrupted_promotion_recovers_one_commit(hass, promotion_environment, when):
+    from custom_components.speaker_recognition.profile_state import mark_change
+
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    ident = decision(actual=alice.id)
+    assert (await send("promote_decision", decision_id=ident))["success"]
+    pending = pending_promotions(hass, alice.id)[0]
+    old = entry.options["voice_samples"][0]
+    changed = {**old, "samples": [*old["samples"], {k: v for k, v in pending.items() if k != "user"}]}
+    options = mark_change({"voice_samples": [changed, entry.options["voice_samples"][1]]}, alice.id)
+    state = entry.runtime_data.profiles
+    state.change = options["profile_change"]
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    if when != "before_save":
+        hass.config_entries.async_update_entry(entry, options=options)
+    if when != "before_post":
+        item = state.begin(changed, backend.revisions[alice.id])
+        await state.save()
+        backend.revisions[alice.id] = item["id"]
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.options["voice_samples"][0] == changed
+    assert not pending_promotions(hass)
+    assert entry.runtime_data.profiles.confirmed[alice.id]["row"] == changed
+    assert not entry.runtime_data.profiles.pending
+    assert "profile_change" not in entry.options
+    calls = [body for name, body in backend.requests if name == "POST /train"]
+    assert len(calls) == int(when == "before_post")
+    assert backend.revisions[alice.id] == options["profile_change"]["id"]
+
+
+@pytest.mark.asyncio
+async def test_lost_reply_is_checked_against_backend_revision(hass, promotion_environment):
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    ident = decision(actual=alice.id)
+    assert (await send("promote_decision", decision_id=ident))["success"]
+    runtime = entry.runtime_data
+    original = runtime._async_post
+
+    async def drop(path, payload, **kwargs):
+        response = await original(path, payload, **kwargs)
+        if path == "/train":
+            raise OSError("the reply was lost")
+        return response
+
+    with patch.object(runtime, "_async_post", side_effect=drop):
+        result = await send("commit_enrollment", user_id=alice.id)
+    assert result["result"]["committed"], result
+    assert entry.runtime_data.profiles.confirmed[alice.id]["revision"] == backend.revisions[alice.id]
+    assert len(entry.options["voice_samples"][0]["samples"]) == 6
+    assert not pending_promotions(hass)
+    assert sum(name == "POST /train" for name, _ in backend.requests) == 1

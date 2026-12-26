@@ -25,6 +25,8 @@ from .const import (
     ENTRY_TYPE_MAIN,
     ENTRY_TYPE_STT,
     MAX_SPEAKER_WAIT_MS,
+    backend_options,
+    backend_origin,
     effective_backend_url,
     effective_speaker_wait_ms,
     effective_use_basic_dsp,
@@ -237,13 +239,13 @@ def websocket_update_settings(
     options = dict(entry.options)
 
     if entry_type == ENTRY_TYPE_MAIN:
-        backend_url = msg.get("backend_url")
-        if not isinstance(backend_url, str) or not backend_url.strip():
+        backend_url = msg.get(CONF_BACKEND_URL)
+        if not isinstance(backend_url, str) or backend_origin(backend_url.strip()) is None:
             connection.send_error(
-                msg["id"], "invalid_backend_url", "Backend URL cannot be empty"
+                msg["id"], "invalid_backend_url", "Enter an HTTP or HTTPS base URL without credentials, query or fragment."
             )
             return
-        options[CONF_BACKEND_URL] = backend_url.strip()
+        options = backend_options(entry.data, options, backend_url.strip())
         policy = msg.get("acceptance_thresholds")
         if policy is not None:
             if not all(math.isfinite(value) for value in policy.values()):

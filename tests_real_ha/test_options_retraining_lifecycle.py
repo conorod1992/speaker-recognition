@@ -37,6 +37,8 @@ class StatefulBackend:
         self.port = 0
         self.enrolled_users = set(enrolled_users or set())
         self.fail_training = False
+        self.versioned = False
+        self.revisions = {user: "a" * 32 for user in self.enrolled_users}
         self.requests: list[tuple[str, dict[str, Any] | None]] = []
         self._runner: web.AppRunner | None = None
 
@@ -45,7 +47,14 @@ class StatefulBackend:
         return f"http://127.0.0.1:{self.port}"
 
     async def start(self) -> None:
-        app = web.Application()
+        @web.middleware
+        async def close_connection(request, handler):
+            # Do not keep an idle test-server socket alive past fixture teardown.
+            response = await handler(request)
+            response.force_close()
+            return response
+
+        app = web.Application(middlewares=[close_connection])
         app.router.add_get("/health", self._health)
         app.router.add_post("/train", self._train)
         app.router.add_post("/profiles/sync", self._sync)
@@ -70,6 +79,7 @@ class StatefulBackend:
                 "trained": bool(self.enrolled_users),
                 "enrolled_users": sorted(self.enrolled_users),
                 "encoder_ready": True,
+                **({"profile_protocol": 1, "profile_revisions": self.revisions} if self.versioned else {}),
                 "warmup_error": None,
             }
         )
@@ -78,7 +88,7 @@ class StatefulBackend:
         payload = await request.json()
         self.requests.append(("POST /train", payload))
         if self.fail_training:
-            return web.json_response({"error": "training failed"}, status=500)
+            return web.json_response({"error": "training failed"}, status=400 if self.versioned else 500)
 
         models = payload.get("voice_samples", [])
         counts = Counter(
@@ -87,11 +97,19 @@ class StatefulBackend:
             if isinstance(item, dict) and isinstance(item.get("user"), str)
         )
         trained_users = sorted(counts)
+        if self.versioned:
+            assert len(trained_users) == 1
+            user = trained_users[0]
+            transaction = payload["transaction"]
+            if transaction["expected_revision"] != self.revisions.get(user):
+                return web.json_response({}, status=409)
+            self.revisions[user] = transaction["operation_id"]
         self.enrolled_users.update(trained_users)
         return web.json_response(
             {
                 "trained_users": trained_users,
                 "accepted_samples": dict(counts),
+                "profile_revisions": {u: self.revisions[u] for u in trained_users} if self.versioned else {},
             }
         )
 
@@ -100,6 +118,10 @@ class StatefulBackend:
         self.requests.append(("POST /profiles/sync", payload))
         desired = set(payload.get("desired_users", []))
         removed = sorted(self.enrolled_users - desired)
+        if self.versioned:
+            assert all(payload["remove_revisions"].get(u) == self.revisions[u] for u in removed)
+            for user in removed:
+                self.revisions.pop(user)
         self.enrolled_users.intersection_update(desired)
         return web.json_response(
             {

@@ -1,6 +1,9 @@
 """Constants for speaker recognition integration."""
 
+from __future__ import annotations
+
 from typing import Any, Mapping
+from urllib.parse import urlsplit
 
 DOMAIN = "speaker_recognition"
 
@@ -48,10 +51,46 @@ def effective_backend_url(data: Mapping[str, Any], options: Mapping[str, Any]) -
     return value if isinstance(value, str) else DEFAULT_BACKEND_URL
 
 
+def backend_origin(address: str) -> tuple[str, str, int] | None:
+    """Validate an HTTP(S) base URL and canonicalize its credential scope."""
+    if not isinstance(address, str) or any(
+        c.isspace() or ord(c) < 32 or c in "\\?#" for c in address
+    ):
+        return None
+    try:
+        url = urlsplit(address)
+        if (url.scheme not in ("http", "https") or not url.hostname
+                or url.username is not None or url.port == 0
+                or url.netloc.endswith(":") or "%" in url.netloc):
+            return None
+        return url.scheme, url.hostname, url.port or (443 if url.scheme == "https" else 80)
+    except ValueError:
+        return None
+
+
 def effective_backend_token(data: Mapping[str, Any], options: Mapping[str, Any]) -> str:
-    """Return the optional API token for a remote standalone backend."""
+    """Never reuse an earlier credential at a different origin."""
+    origin = backend_origin(effective_backend_url(data, options))
+    bound = data.get(CONF_BACKEND_URL, DEFAULT_BACKEND_URL)
+    if CONF_BACKEND_TOKEN in options:
+        bound = options.get("backend_token_url", bound)
+    if origin is None or origin != backend_origin(bound):
+        return ""
     value = options.get(CONF_BACKEND_TOKEN, data.get(CONF_BACKEND_TOKEN, ""))
     return value if isinstance(value, str) else ""
+
+
+def backend_options(data: Mapping[str, Any], options: Mapping[str, Any],
+                    url: str, token: str = "", *, clear: bool = False) -> dict:
+    """Keep a saved secret only for an unchanged origin and a blank password field."""
+    if clear:
+        token = ""
+    elif not token and backend_origin(url) == backend_origin(effective_backend_url(data, options)):
+        token = effective_backend_token(data, options)
+    return {
+        **options, CONF_BACKEND_URL: url,
+        CONF_BACKEND_TOKEN: token, "backend_token_url": url,
+    }
 
 
 def effective_use_basic_dsp(data: Mapping[str, Any], options: Mapping[str, Any]) -> bool:

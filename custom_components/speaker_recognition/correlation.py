@@ -32,6 +32,7 @@ class CorrelatedRecognition:
     timed_out: bool = False
     insufficient_speech: bool = False
     whisper_pending: bool = False
+    enrollment_session_id: str | None = None
 
     @property
     def recognition_status(self) -> str:

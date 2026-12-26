@@ -110,7 +110,7 @@ async def test_main_entry_loads_through_real_home_assistant(hass: HomeAssistant)
         assert entry.state is ConfigEntryState.LOADED
         assert entry.runtime_data is not None
         assert ("GET /health", None) in backend.requests
-        assert ("POST /profiles/sync", None) in backend.requests
+        assert ("POST /profiles/sync", None) not in backend.requests
     finally:
         await backend.stop()
 
@@ -154,7 +154,7 @@ async def test_main_entry_reload_rebuilds_runtime(hass: HomeAssistant) -> None:
         assert [request[0] for request in backend.requests].count("GET /health") == 2
         assert [request[0] for request in backend.requests].count(
             "POST /profiles/sync"
-        ) == 2
+        ) == 0
     finally:
         await backend.stop()
 
@@ -249,7 +249,6 @@ async def test_backend_token_is_used_for_startup_requests(hass: HomeAssistant) -
         assert entry.state is ConfigEntryState.LOADED
         assert backend.requests == [
             ("GET /health", "Bearer test-secret"),
-            ("POST /profiles/sync", "Bearer test-secret"),
         ]
     finally:
         await backend.stop()

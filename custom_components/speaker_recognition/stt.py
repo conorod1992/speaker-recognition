@@ -26,10 +26,11 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_state_change_event
 
 from .audio import prepare_live_pcm
+from .proxy import effective_proxy_source
 from .const import (
     CONF_ENTRY_TYPE,
     CONF_MIN_CONFIDENCE,
-    CONF_STT_ENTITY,
+    ENTRY_TYPE_STT,
     DEFAULT_MIN_CONFIDENCE,
     DEFAULT_SPEAKER_WAIT_MS,
     DOMAIN,
@@ -47,6 +48,7 @@ from .diagnostics import claim_live_test_turn, record_live_test_result, schedule
 from .enrollment import (
     async_capture_claimed_satellite_sample,
     claim_satellite_enrollment_turn,
+    retire_satellite_turn,
 )
 from .recognition import InsufficientSpeechError, SpeakerRecognition
 from .stream import async_process_buffered_stream
@@ -89,9 +91,9 @@ async def async_setup_entry(
 ) -> None:
     """Set up Speaker Recognition STT platform via config entry."""
     registry = er.async_get(hass)
-    configured_stt = config_entry.options.get(
-        CONF_STT_ENTITY, config_entry.data[CONF_STT_ENTITY]
-    )
+    configured_stt = effective_proxy_source(config_entry, ENTRY_TYPE_STT)
+    if not configured_stt:
+        return
     stt_entity_id = str(configured_stt)
     entity_id = er.async_validate_entity_id(registry, stt_entity_id)
 
@@ -252,9 +254,6 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
         clear_correlated_recognition()
 
         source_entity = async_get_speech_to_text_entity(self.hass, self._stt_entity_id)
-        if source_entity is None:
-            return SpeechResult(None, SpeechResultState.ERROR)
-
         # Keep one utterance bound to the recognition runtime that existed when
         # the turn started. A main-entry reload may replace runtime_data while
         # the wrapped STT is still consuming audio, but that new generation
@@ -268,6 +267,11 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
         enrollment_turn_claimed = claim_satellite_enrollment_turn(
             self.hass, utterance_sequence
         )
+        if source_entity is None:
+            if enrollment_turn_claimed:
+                retire_satellite_turn(self.hass, enrollment_turn_claimed)
+            return SpeechResult(None, SpeechResultState.ERROR)
+        enrollment_audio: tuple[bytes, int] | None = None
         live_test_claimed = False
         if not enrollment_turn_claimed:
             live_test_claimed = claim_live_test_turn(self.hass, utterance_sequence)
@@ -317,7 +321,7 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
                 )
 
         async def recognize_speaker(audio_data: bytes):
-            nonlocal recognition_seconds, preparation_seconds, insufficient_speech
+            nonlocal recognition_seconds, preparation_seconds, insufficient_speech, enrollment_audio
             nonlocal audio_seconds, recognition_completed_at, recognition_started_at
             recognition_started_at = perf_counter()
             try:
@@ -351,29 +355,15 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
                     preparation_seconds,
                     utterance_sequence,
                 )
+                if enrollment_turn_claimed:
+                    # Recognition can finish before STT returns an error. Hold
+                    # this turn locally until the final STT result is known.
+                    enrollment_audio = (pcm_audio, sample_rate)
+                    return None
                 audio_cache = domain_data.setdefault("utterance_audio", {})
                 audio_cache[utterance_sequence] = (pcm_audio, sample_rate)
                 for old_sequence in sorted(audio_cache)[:-8]:
                     audio_cache.pop(old_sequence, None)
-
-                if enrollment_turn_claimed:
-                    try:
-                        if await async_capture_claimed_satellite_sample(
-                            self.hass,
-                            utterance_sequence,
-                            pcm_audio,
-                            sample_rate,
-                        ):
-                            _LOGGER.info(
-                                "Captured satellite enrollment audio for utterance %d",
-                                utterance_sequence,
-                            )
-                    except Exception:
-                        _LOGGER.exception(
-                            "Failed to capture satellite enrollment audio for utterance %d",
-                            utterance_sequence,
-                        )
-                    return None
 
                 if recognition is None:
                     return None
@@ -399,22 +389,34 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
             if recognition_started_at is not None:
                 recognition_seconds = recognition_completed_at - recognition_started_at
 
-        result, recognition_result = await async_process_buffered_stream(
-            stream,
-            process_stt,
-            recognize_speaker,
-            # The explicitly requested recording is required for enrollment.
-            recognition_wait_seconds=(
-                None if enrollment_turn_claimed else self._speaker_wait_ms / 1000
-            ),
-            on_recognition_timeout=on_recognition_timeout,
-            # Providers with their own endpointing (Home Assistant Cloud STT v2)
-            # can return before the input ends. Only pass buffered audio to
-            # recognition or enrollment on a successful early return.
-            accept_early_return=lambda stt_result: (
-                stt_result.result == SpeechResultState.SUCCESS
-            ),
-        )
+        try:
+            result, recognition_result = await async_process_buffered_stream(
+                stream,
+                process_stt,
+                recognize_speaker,
+                # The explicitly requested recording is required for enrollment.
+                recognition_wait_seconds=(
+                    None if enrollment_turn_claimed else self._speaker_wait_ms / 1000
+                ),
+                on_recognition_timeout=on_recognition_timeout,
+                # Providers with their own endpointing (Home Assistant Cloud STT v2)
+                # can return before the input ends. Only pass buffered audio to
+                # recognition or enrollment on a successful early return.
+                accept_early_return=lambda stt_result: (
+                    stt_result.result == SpeechResultState.SUCCESS
+                ),
+            )
+            if (enrollment_turn_claimed and result.result == SpeechResultState.SUCCESS
+                    and enrollment_audio is not None):
+                try:
+                    await async_capture_claimed_satellite_sample(
+                        self.hass, enrollment_turn_claimed, utterance_sequence, *enrollment_audio
+                    )
+                except (ValueError, OSError) as exc:
+                    _LOGGER.warning("Unable to stage satellite sample (%s)", type(exc).__name__)
+        finally:
+            if enrollment_turn_claimed and enrollment_turn_claimed.awaiting_conversation is None:
+                retire_satellite_turn(self.hass, enrollment_turn_claimed)
 
         added_latency_seconds = 0.0
         if stt_completed_at is not None and recognition_completed_at is not None:
@@ -452,10 +454,14 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
                 audio_seconds=audio_seconds,
                 timed_out=recognition_timed_out,
                 insufficient_speech=insufficient_speech,
+                enrollment_session_id=(enrollment_turn_claimed.session_id
+                                       if enrollment_turn_claimed else None),
             )
         else:
             correlated = CorrelatedRecognition(
                 user_id=recognition_result.user_id,
+                engine_id=getattr(recognition_result, "engine_id", "resemblyzer"),
+                backend_processing_seconds=getattr(recognition_result, "processing_seconds", 0.0),
                 candidate_user_id=recognition_result.candidate_user_id,
                 confidence=recognition_result.confidence,
                 similarity=recognition_result.similarity,
@@ -472,27 +478,16 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
                 audio_seconds=audio_seconds,
             )
 
-            _LOGGER.info(
-                "Speaker recognition decision - User: %s, Candidate: %s, "
-                "Similarity: %.3f, Margin: %s, Accepted: %s, "
-                "Recognition: %.3fs, "
-                "Added Assist latency: %.3fs, All scores: %s",
-                recognition_result.user_id,
-                recognition_result.candidate_user_id,
-                recognition_result.similarity,
-                (
-                    f"{recognition_result.margin:.3f}"
-                    if recognition_result.margin is not None
-                    else "n/a"
-                ),
-                recognition_result.accepted,
-                recognition_seconds,
-                added_latency_seconds,
-                {
-                    user: f"{score:.3f}"
-                    for user, score in recognition_result.all_scores.items()
-                },
+            _LOGGER.debug(
+                "Speaker recognition accepted=%s duration=%.3fs added_latency=%.3fs",
+                recognition_result.accepted, recognition_seconds, added_latency_seconds,
             )
+
+        if enrollment_turn_claimed:
+            # Prompted audio and placeholder decisions stay out of event
+            # listeners, review history, diagnostics and model evaluation.
+            set_correlated_recognition(correlated)
+            return result
 
         if live_test_claimed:
             threshold = _diagnostic_threshold(self.hass)

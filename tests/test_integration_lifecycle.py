@@ -246,3 +246,29 @@ def test_effective_backend_url_prefers_current_options() -> None:
         )
         == "http://current:8099"
     )
+
+
+@pytest.mark.parametrize("destination", [
+    "https://example.net", "https://server:8080", "http://server",
+    "https://user:pass@server", "file:///tmp", "https://server:70000",
+    "https://server?next=1", "http://server#fragment", "https://server:0",
+])
+def test_moved_or_invalid_backend_never_inherits_a_token(destination):
+    const = _load_integration_module("const.py")
+    old = {"backend_url": "https://server", "backend_token": "saved"}
+    assert not const.effective_backend_token(old, {"backend_url": destination})
+    options = const.backend_options(old, {}, destination)
+    assert not options["backend_token"]
+    assert not const.effective_backend_token(old, options)
+
+
+def test_same_origin_and_explicit_password_replacement():
+    const = _load_integration_module("const.py")
+    old = {"backend_url": "https://SERVER:443", "backend_token": "saved"}
+    options = const.backend_options(old, {}, "https://server/path")
+    assert const.effective_backend_token(old, options) == "saved"
+    options = const.backend_options(old, options, "http://[::1]:8099", "new")
+    assert const.effective_backend_token(old, options) == "new"
+    assert not const.effective_backend_token(old, {**options, "backend_url": "https://server"})
+    options = const.backend_options(old, options, "http://[::1]:8099", clear=True)
+    assert not const.effective_backend_token(old, options)

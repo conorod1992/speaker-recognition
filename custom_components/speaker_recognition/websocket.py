@@ -10,7 +10,7 @@ import voluptuous as vol
 
 from homeassistant.components import websocket_api
 from homeassistant.components.assist_satellite import AssistSatelliteEntityFeature
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
 
 from .audio import MAX_LOCAL_WAV_BYTES, decode_wav
@@ -35,6 +35,7 @@ from .enrollment import (
     async_stage_pcm_sample,
     cancel_satellite_session,
     completed_satellite_capture_ids,
+    failed_satellite_capture_ids,
     enrollment_draft_lock,
     profile_recordings,
     staged_samples,
@@ -42,7 +43,11 @@ from .enrollment import (
 )
 from .review_audio_websocket import async_save_decision_feedback
 from .telemetry import get_decision_history
-from .promotions import pending_promotions, promotion_lock, async_promote_decision, async_discard_promotions
+from .profile_state import fingerprint, mark_change
+from .promotions import (
+    async_discard_promotions, async_promote_decision, pending_promotions,
+    promotion_lock, validate_promoted_labels,
+)
 from .recognition import InsufficientSpeechError
 
 _FEEDBACK_VALUES = ("correct", "wrong_speaker", "missed_speaker")
@@ -137,14 +142,21 @@ async def websocket_status(
         ]
 
     runtime = getattr(entry, "runtime_data", None)
-    backend_profiles = sorted(set(configured) & getattr(runtime, "enrolled_users", set()))
+    remote = set(getattr(runtime, "enrolled_users", set()))
+    conflicts = set(getattr(runtime, "conflicts", set()))
 
     auth_users = await hass.auth.async_get_users()
     users = [
         {"id": user.id, "name": user.name or user.id}
         for user in auth_users
-        if not user.system_generated
+        if user.is_active and not user.system_generated
     ]
+    active = {user["id"] for user in users}
+    backend_profiles = sorted((set(configured) & remote & active) - conflicts)
+    conflicts |= (active & remote) - set(configured)
+    names = {user.id: user.name for user in auth_users if not user.system_generated}
+    inactive = [{"id": user, "name": names.get(user) or "Deleted account"}
+                for user in sorted(set(configured) - active)]
 
     satellites = []
     enrollment_satellites = []
@@ -178,6 +190,7 @@ async def websocket_status(
         profile_clips[profile[CONF_USER]] = [
             {
                 "index": index,
+                "promoted": item.get("source") == "assist",
                 "phrase": metadata[index].get("phrase")
                 if index < len(metadata) and isinstance(metadata[index], dict) else None,
             }
@@ -194,6 +207,23 @@ async def websocket_status(
             "enrolled_users": configured,
             "backend_loaded": runtime is not None,
             "backend_profiles": backend_profiles,
+            "versioned_profiles": bool(getattr(runtime, "versioned", False)),
+            "training_status": domain_data.get("training_status", {}),
+            "training_details": getattr(runtime, "training_details", {}),
+            "restore_failures": sorted(getattr(runtime, "restore_failures", set())),
+            "inactive_profiles": inactive,
+            "unmanaged_count": len(remote - set(configured)),
+            "invalid_profile_count": getattr(runtime, "invalid_profile_count", 0),
+            "shadow_cleanup_pending": getattr(runtime, "shadow_cleanup_pending", False),
+            "profile_conflicts": {
+                user: runtime.revision_token(user) for user in conflicts
+                if callable(getattr(runtime, "revision_token", None))
+            },
+            "removal_previews": {
+                row[CONF_USER]: _removal_preview(hass, runtime, row)
+                for row in (entry.options.get(CONF_VOICE_SAMPLES, []) if entry else [])
+                if callable(getattr(runtime, "revision_token", None))
+            },
             "phrases": list(ENROLLMENT_PHRASES),
             "minimum_samples": MIN_ENROLLMENT_SAMPLES,
             "satellites": satellites,
@@ -209,6 +239,7 @@ async def websocket_status(
                 for row in (entry.options.get(CONF_VOICE_SAMPLES, []) if entry else [])
             },
             "completed_satellite_captures": completed_satellite_capture_ids(hass),
+            "failed_satellite_captures": failed_satellite_capture_ids(hass),
             "live_test_active": (
                 {
                     "session_id": live_session.session_id,
@@ -521,7 +552,7 @@ async def websocket_start_satellite_sample(
             blocking=True,
         )
     except Exception as err:  # Home Assistant may surface platform-specific service errors.
-        cancel_satellite_session(hass, satellite_id)
+        cancel_satellite_session(hass, satellite_id, session_id)
         connection.send_error(msg["id"], "satellite_error", str(err))
         return
     connection.send_result(msg["id"], {"started": True, "session_id": session_id})
@@ -571,6 +602,7 @@ def websocket_start_live_test(
 @websocket_api.websocket_command(
     {
         vol.Required("type"): f"{DOMAIN}/commit_enrollment",
+        vol.Optional("replace_backend"): str,
         vol.Required("user_id"): str,
     }
 )
@@ -602,7 +634,8 @@ async def websocket_commit_enrollment(
     staged = staged_samples(hass, msg["user_id"])
     ordered = [(index, staged[index]) for index in sorted(staged)]
     single_replacement = staged.get(0, {}).get("replacement")
-    if not single_replacement and len(ordered) < MIN_ENROLLMENT_SAMPLES and not (promoted and previous and not ordered):
+    rebuilding = bool(msg.get("replace_backend") and previous and not ordered)
+    if not rebuilding and not single_replacement and len(ordered) < MIN_ENROLLMENT_SAMPLES and not (promoted and previous and not ordered):
         connection.send_error(
             msg["id"],
             "too_few_samples",
@@ -622,11 +655,27 @@ async def websocket_commit_enrollment(
         )
         return
 
+    runtime = getattr(entry, "runtime_data", None)
+    if runtime is None or entry.state is not ConfigEntryState.LOADED:
+        connection.send_error(msg["id"], "not_ready", "Wait for the backend to reconnect. Your draft is saved.")
+        return
+    conflict = user_id in runtime.conflicts or (user_id in runtime.enrolled_users and previous is None)
+    if (conflict or msg.get("replace_backend")) and (
+        not conflict or msg.get("replace_backend") != runtime.revision_token(user_id)
+    ):
+        connection.send_error(msg["id"], "profile_changed", "Check the backend profile before replacing it.")
+        return
+    if not single_replacement and not validate_promoted_labels(hass, promoted, user_id):
+        connection.send_error(msg["id"], "promotion_conflict", "A pending label changed or expired. Discard the pending clips and review again.")
+        return
     quality = domain_data.get("enrollment_quality", {}).get(user_id, {}).get("samples", {})
     if any(quality.get(index, {}).get("assessment") == "insufficient_speech" for index, _ in ordered):
         connection.send_error(msg["id"], "insufficient_speech", "Re-record samples with no usable speech before training")
         return
     if single_replacement:
+        if not runtime.versioned:
+            connection.send_error(msg["id"], "update_required", "Update the backend for safe recording replacement.")
+            return
         recordings = list(profile_recordings(previous or {}))
         index = single_replacement["index"]
         if (
@@ -644,9 +693,11 @@ async def websocket_commit_enrollment(
     else:
         replacement = _replace_user_samples(existing, user_id, ordered) if ordered else [dict(row) for row in existing]
 
-    completion = hass.loop.create_future()
-    waiters[user_id] = completion
-    options = dict(entry.options)
+    options = mark_change(
+        dict(entry.options), user_id,
+        required_sample=single_replacement["index"] + 1 if single_replacement else None,
+        replace_backend=msg.get("replace_backend"),
+    )
     for row in replacement:
         if row.get(CONF_USER) == user_id:
             base_samples = row.get(CONF_SAMPLES, [])
@@ -655,30 +706,98 @@ async def websocket_commit_enrollment(
                 {key: value for key, value in item.items() if key != "user"} for item in promoted
             ]
     options[CONF_VOICE_SAMPLES] = replacement
-    hass.config_entries.async_update_entry(entry, options=options)
+    await _commit_change(hass, connection, msg, entry, options, {
+        "committed": True, "samples": len(ordered) + len(promoted)
+    })
 
-    try:
-        succeeded = await asyncio.wait_for(asyncio.shield(completion), timeout=305)
-    except asyncio.TimeoutError:
-        connection.send_error(
-            msg["id"],
-            "training_timeout",
-            "Speaker training did not finish in time; the previous enrollment remains active",
-        )
-        return
-    finally:
+
+async def _commit_change(hass, connection, msg, entry, options, success):
+    """Keep the transaction locked until the listener finishes, even on disconnect."""
+    domain = hass.data[DOMAIN]
+    waiters = domain.setdefault("enrollment_commit_waiters", {})
+    user_id = msg["user_id"]
+    runtime = entry.runtime_data
+    completion = hass.loop.create_future()
+    waiters[user_id] = completion
+
+    def release(_):
         if waiters.get(user_id) is completion:
             waiters.pop(user_id, None)
 
-    if not succeeded:
-        connection.send_error(
-            msg["id"],
-            "training_failed",
-            "Speaker training failed; the previous enrollment remains active",
-        )
+    completion.add_done_callback(release)
+    domain["training_status"] = {
+        "state": "training", "message": "Updating voice profiles…", "user_id": user_id,
+    }
+    if not hass.config_entries.async_update_entry(entry, options=options):
+        completion.cancel()
+        connection.send_error(msg["id"], "profile_changed", "Refresh the profile and try again.")
         return
+    try:
+        # A long job can outlive a sidebar connection. Status remains pollable.
+        succeeded = await asyncio.wait_for(asyncio.shield(completion), timeout=30)
+    except asyncio.TimeoutError:
+        succeeded = None
+    if succeeded is None:
+        connection.send_result(msg["id"], {"pending": True, "committed": False})
+    elif succeeded:
+        connection.send_result(msg["id"], {
+            **success, "details": runtime.training_details.get(user_id, {}),
+        })
+    else:
+        connection.send_error(msg["id"], "training_failed", domain["training_status"]["message"])
 
-    connection.send_result(msg["id"], {"committed": True, "samples": len(ordered) + len(promoted)})
+
+def _removal_preview(hass, runtime, row):
+    user = row[CONF_USER]
+    recordings = profile_recordings(row)
+    managed = sum(
+        isinstance(item, dict) and "/speaker_recognition_enrollment/" in str(item.get("media_content_id"))
+        for item in recordings
+    )
+    staged = staged_samples(hass, user)
+    promoted = pending_promotions(hass, user)
+    return {
+        "confirmation": fingerprint({
+            "profile": row, "revision": runtime.revision_token(user),
+            "staged": staged, "promoted": promoted,
+        }),
+        "managed": managed, "external": len(recordings) - managed,
+        "drafts": len(staged), "promoted": len(promoted),
+        "paired": user in runtime.profiles.confirmed and user not in runtime.conflicts,
+    }
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): f"{DOMAIN}/remove_profile",
+    vol.Required("user_id"): str,
+    vol.Required("confirmation"): str,
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def websocket_remove_profile(hass, connection, msg):
+    """Explicitly remove a profile, including deleted or disabled HA users."""
+    entry = _main_entry(hass)
+    runtime = getattr(entry, "runtime_data", None)
+    if runtime is None or entry.state is not ConfigEntryState.LOADED:
+        connection.send_error(msg["id"], "not_ready", "Wait for the backend to reconnect.")
+        return
+    domain = hass.data[DOMAIN]
+    lock = domain.get("main_update_lock")
+    if (promotion_lock(hass).locked() or enrollment_draft_lock(hass).locked()
+            or (lock and lock.locked())
+            or any(not item.done() for item in domain.get("enrollment_commit_waiters", {}).values())):
+        connection.send_error(msg["id"], "commit_in_progress", "Wait for the current update to finish.")
+        return
+    user = msg["user_id"]
+    profiles = entry.options.get(CONF_VOICE_SAMPLES, [])
+    row = next((r for r in profiles if r.get(CONF_USER) == user), None)
+    if row is None or _removal_preview(hass, runtime, row)["confirmation"] != msg["confirmation"]:
+        connection.send_error(msg["id"], "profile_changed", "Review the latest recordings before removing this profile.")
+        return
+    options = mark_change(dict(entry.options), user)
+    options["profile_change"]["remove"] = fingerprint(row)
+    options[CONF_VOICE_SAMPLES] = [r for r in profiles if r.get(CONF_USER) != user]
+    await _commit_change(hass, connection, msg, entry, options, {"removed": True})
 
 
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/promote_decision", vol.Required("decision_id"): str})
@@ -724,7 +843,7 @@ async def websocket_test_sample(
 ) -> None:
     """Run an arbitrary browser recording through the current profile decision."""
     entry = _main_entry(hass)
-    if entry is None:
+    if getattr(entry, "runtime_data", None) is None:
         connection.send_error(
             msg["id"], "not_ready", "Speaker Recognition is not ready"
         )
@@ -789,6 +908,7 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_start_satellite_sample)
     websocket_api.async_register_command(hass, websocket_start_live_test)
     websocket_api.async_register_command(hass, websocket_commit_enrollment)
+    websocket_api.async_register_command(hass, websocket_remove_profile)
     websocket_api.async_register_command(hass, websocket_discard_staged_samples)
     websocket_api.async_register_command(hass, websocket_promote_decision)
     websocket_api.async_register_command(hass, websocket_discard_promoted_samples)

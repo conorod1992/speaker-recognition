@@ -8,6 +8,7 @@ import base64
 from .audio import decode_persisted_training_wav, read_bounded_wav
 from .const import DOMAIN
 from .enrollment import _managed_media_path
+from .recognition import duplicate_positions
 
 
 def _snapshot(hass, user_id):
@@ -71,6 +72,7 @@ async def _analyze(hass, runtime, user_id):
                             },
                         }
                     )
+                duplicates = await hass.async_add_executor_job(duplicate_positions, samples)
                 result = await runtime._async_post(
                     "/enrollment/quality",
                     {"voice_samples": samples},
@@ -92,7 +94,7 @@ async def _analyze(hass, runtime, user_id):
                         not in ("good", "inconsistent", "insufficient_evidence", "insufficient_speech")
                     ):
                         raise ValueError("Invalid sample assessment")
-                    mapped[index] = dict(item)
+                    mapped[index] = {**item, "duplicate": position in duplicates}
                 quality = {
                     "state": "ready",
                     "samples": mapped,

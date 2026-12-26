@@ -10,6 +10,7 @@ from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
 
 from .const import DOMAIN
+from .promotions import confirmed_user, promotion_lock, promotion_target
 from .telemetry import get_decision_history
 
 _REVIEW_LIMIT = 10
@@ -117,14 +118,29 @@ async def async_save_decision_feedback(
 
     if isinstance(actual_user_id, str):
         auth_users = await hass.auth.async_get_users()
-        valid_users = {user.id for user in auth_users if not user.system_generated}
+        valid_users = {user.id for user in auth_users if user.is_active and not user.system_generated}
         if actual_user_id not in valid_users:
             connection.send_error(
                 msg["id"], "unknown_user", "The selected Home Assistant user was not found"
             )
             return
 
+    async with promotion_lock(hass):
+        _save_feedback(hass, history, connection, msg, feedback, actual_user_id)
+
+
+def _save_feedback(hass, history, connection, msg, feedback, actual_user_id):
     decision = history.decision(msg["decision_id"])
+    if decision and (target := promotion_target(hass, msg["decision_id"])):
+        proposed = {**decision, "feedback": feedback, "actual_user_id": actual_user_id}
+        if confirmed_user(proposed) != target[0]:
+            message = (
+                "Discard the pending training clip before changing its speaker."
+                if target[1] is None else
+                f"Replace recording {target[1] + 1} in the trained profile before changing its speaker."
+            )
+            connection.send_error(msg["id"], "promotion_conflict", message)
+            return
     if decision is not None and feedback == "wrong_speaker" and (
         actual_user_id is not None and actual_user_id == decision.get("user_id")
     ):

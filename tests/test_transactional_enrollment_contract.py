@@ -19,14 +19,16 @@ def test_commit_waits_for_backend_training_result() -> None:
     assert '"enrollment_commit_waiters"' in source
     assert "await asyncio.wait_for(asyncio.shield(completion)" in source
     assert '"training_failed"' in source
-    assert '"training_timeout"' in source
+    assert '"pending": True, "committed": False' in source
+    assert "completion.add_done_callback(release)" in source
+    assert "previous enrollment remains active" not in source
 
 
 def test_update_listener_reports_training_success_or_failure() -> None:
     source = (HA / "__init__.py").read_text(encoding="utf-8")
     assert "def _resolve_enrollment_commits(" in source
     assert "_resolve_enrollment_commits(hass, error.changed_users, False)" in source
-    assert "_resolve_enrollment_commits(hass, changed_users, True)" in source
+    assert "_resolve_enrollment_commits(hass, changed_users, True if reloaded else None)" in source
 
 
 def test_superseded_managed_recordings_are_cleaned_only_after_success() -> None:
