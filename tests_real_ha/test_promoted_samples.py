@@ -765,3 +765,74 @@ async def test_training_json_encoding_runs_outside_the_ha_loop(hass, promotion_e
     await hass.async_block_till_done()
     assert len(calls) == 1 and calls[0] != thread
     assert backend.revisions[alice.id] == options["profile_change"]["id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail", [False, True])
+async def test_original_label_stays_protected_until_replacement_is_confirmed(
+    hass, hass_ws_client, promotion_environment, fail
+):
+    """Another panel can edit feedback while a replacement is awaiting HTTP."""
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    ident = decision(actual=alice.id)
+    assert (await send("promote_decision", decision_id=ident))["success"]
+    assert (await send("commit_enrollment", user_id=alice.id))["success"]
+    current = entry.runtime_data.profiles.confirmed[alice.id]["row"]["samples"]
+    assert current[5]["decision_id"] == ident
+    await async_stage_pcm_sample(
+        hass, alice.id, 0, b"\x03\x00" * 16000, 16000,
+        replacement={"index": 5, "media_content_id": current[5]["media_content_id"]},
+    )
+    other = await hass_ws_client(hass)
+    runtime = entry.runtime_data
+    original = runtime._async_post
+    attempted = []
+
+    async def relabel():
+        await other.send_json_auto_id({
+            "type": f"{DOMAIN}/review_feedback", "decision_id": ident,
+            "feedback": "missed_speaker", "actual_user_id": bob.id,
+        })
+        return await other.receive_json()
+
+    async def while_training(path, *args, **kwargs):
+        if path == "/train":
+            attempted.append(await relabel())
+        return await original(path, *args, **kwargs)
+
+    backend.fail_training = fail
+    with patch.object(runtime, "_async_post", side_effect=while_training):
+        result = await send("commit_enrollment", user_id=alice.id)
+    await hass.async_block_till_done()
+    assert result["success"] is not fail
+    assert len(attempted) == 1
+    assert attempted[0].get("error", {}).get("code") == "promotion_conflict"
+    assert history.decision(ident)["actual_user_id"] == alice.id
+    assert (await relabel())["success"] is not fail
+
+
+@pytest.mark.asyncio
+async def test_interrupted_local_only_removal_never_deletes_the_remote(hass, promotion_environment):
+    """The preview only authorized local cleanup, even if an old revision reappears."""
+    from custom_components.speaker_recognition.profile_state import mark_change, fingerprint
+
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    old, retained = entry.options["voice_samples"]
+    original = backend.revisions[alice.id]
+    backend.revisions[alice.id] = "c" * 32
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    status = (await send("status"))["result"]
+    assert not status["removal_previews"][alice.id]["paired"]
+    options = mark_change({"voice_samples": [retained]}, alice.id)
+    options["profile_change"].update(remove=fingerprint(old), local_only=True, cleanup=old)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    hass.config_entries.async_update_entry(entry, options=options)
+    backend.revisions[alice.id] = original
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.runtime_data.configured_users == {bob.id}
+    assert backend.enrolled_users == {alice.id, bob.id}
+    assert not any(name == "POST /profiles/sync" for name, _ in backend.requests)
+    for sample in old["samples"]:
+        path = _managed_media_path(hass, sample["media_content_id"])
+        assert not await hass.async_add_executor_job(path.exists)

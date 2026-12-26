@@ -855,7 +855,7 @@ async def websocket_remove_profile(hass, connection, msg):
     options = mark_change(dict(entry.options), user)
     options["profile_change"]["remove"] = fingerprint(row)
     if user not in runtime.profiles.confirmed or user in runtime.conflicts:
-        options["profile_change"]["cleanup"] = row
+        options["profile_change"].update(local_only=True, cleanup=row)
     options[CONF_VOICE_SAMPLES] = [r for r in profiles if r.get(CONF_USER) != user]
     await _commit_change(hass, connection, msg, entry, options, {"removed": True})
 

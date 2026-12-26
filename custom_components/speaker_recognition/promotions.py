@@ -47,7 +47,15 @@ def pending_promotions(hass, user_id: str | None = None) -> list[dict]:
 def promotion_target(hass, decision_id: str) -> tuple[str, int | None] | None:
     """Find the still-referenced copy, even while a commit is in progress."""
     for entry in hass.config_entries.async_entries(DOMAIN):
-        for profile in entry.options.get("voice_samples", []):
+        # The options can already contain a replacement even though the
+        # backend still has the original, which a rejection would restore.
+        runtime = getattr(entry, "runtime_data", None)
+        state = getattr(runtime, "profiles", None)
+        profiles = list(entry.options.get("voice_samples", []))
+        if state is not None:
+            profiles.extend(item["row"] for item in state.confirmed.values())
+            profiles.extend(item["row"] for item in state.pending.values())
+        for profile in profiles:
             for index, item in enumerate(_items(profile)):
                 if isinstance(item, dict) and item.get("decision_id") == decision_id:
                     return profile["user"], index

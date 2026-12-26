@@ -804,8 +804,10 @@ class SpeakerRecognition:
         desired = self.configured_users
         removed_user = state.change.get("user")
         if state.change.get("remove") and removed_user not in desired:
-            # Even an unpaired local-only removal needs durable draft cleanup.
-            if removed_user not in state.confirmed or removed_user in self.conflicts:
+            # An unpaired preview authorized local cleanup only. Persist that
+            # limit across restarts even if the old backend revision reappears.
+            if (state.change.get("local_only") or "cleanup" in state.change
+                    or removed_user not in state.confirmed or removed_user in self.conflicts):
                 if removed_user not in state.removing:
                     state.defer_cleanup(state.change.get("cleanup") or
                                         state.confirmed.get(removed_user, {}).get("row", {}))
