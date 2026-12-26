@@ -235,7 +235,8 @@ async def async_setup_main_entry(
     domain = hass.data.setdefault(DOMAIN, {})
     journal = Store(hass, 1, f"{DOMAIN}.profiles.{entry.entry_id}", private=True, atomic_writes=True)
     voice_samples = await recognition.profiles.open(
-        journal, list(voice_samples), entry.options.get("profile_change")
+        journal, list(voice_samples), entry.options.get("profile_change"),
+        entry.options.get("profile_generation", 0),
     )
     recognition.update_voice_samples(voice_samples)
 
@@ -268,6 +269,8 @@ async def async_setup_main_entry(
             "failed", recognition.restore_errors[failed_user],
         )
     updated_options = dict(entry.options)
+    if recognition.profiles.generation:
+        updated_options["profile_generation"] = recognition.profiles.generation
     # A rejected or superseded edit is no longer an in-flight operation.
     # Its independent draft remains available for an explicit new attempt.
     if (pending_succeeded or pending_user not in recognition.configured_users

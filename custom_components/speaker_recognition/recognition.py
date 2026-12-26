@@ -824,6 +824,7 @@ class SpeakerRecognition:
                                         state.confirmed.get(removed_user, {}).get("row", {}))
                 state.removing.setdefault(removed_user, {
                     "id": state.change["id"], "previous": state.change["remove"],
+                    "generation": state.change.get("generation", 0),
                     "complete": True, "local_only": True,
                 })
                 state.confirmed.pop(removed_user, None)

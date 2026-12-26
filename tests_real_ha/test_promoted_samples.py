@@ -980,3 +980,45 @@ async def test_another_revision_during_reload_is_not_reported_as_active(
     assert "changed" in result["error"]["message"]
     assert status["training_status"]["state"] == "failed"
     assert status["training_status"]["operation_id"] == operation
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("final_action", ["update", "remove"])
+@pytest.mark.parametrize("stale_marker", [False, True])
+async def test_multiple_profile_edits_before_delayed_config_save(
+    hass, promotion_environment, final_action, stale_marker
+):
+    """The journal can be several edits ahead of HA's on-disk options."""
+    from custom_components.speaker_recognition.profile_state import mark_change
+
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    original = dict(entry.options)
+    # Model an earlier native edit that reached HA's config store before
+    # its listener ran, or the even earlier unmarked version of the row.
+    first = mark_change(original, alice.id)
+    hass.config_entries.async_update_entry(entry, options=first)
+    await hass.async_block_till_done()
+    for _ in range(2):
+        ident = decision(actual=alice.id)
+        assert (await send("promote_decision", decision_id=ident))["success"]
+        assert (await send("commit_enrollment", user_id=alice.id))["success"]
+    if final_action == "remove":
+        preview = (await send("status"))["result"]["removal_previews"][alice.id]
+        assert (await send("remove_profile", user_id=alice.id, confirmation=preview["confirmation"]))["success"]
+    expected = dict(entry.options)
+    revisions = dict(backend.revisions)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    hass.config_entries.async_update_entry(entry, options=first if stale_marker else original)
+    backend.requests.clear()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.options["voice_samples"] == expected["voice_samples"]
+    assert entry.runtime_data.configured_users == set(revisions)
+    assert backend.revisions == revisions
+    assert not any(name == "POST /train" for name, _ in backend.requests)
+    assert "profile_change" not in entry.options
+    # A subsequent intentional enrollment must still be honored.
+    change = mark_change(dict(entry.options), bob.id)
+    hass.config_entries.async_update_entry(entry, options=change)
+    await hass.async_block_till_done()
+    assert backend.revisions[bob.id] == change["profile_change"]["id"]

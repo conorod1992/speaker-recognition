@@ -74,11 +74,15 @@ class ProfileState:
         self.initialized = False
         self.switched = False
         self.unpaired: set[str] = set()
+        self.generation = 0
         self._saved: dict | None = None
 
-    async def open(self, store, rows: list[dict], change: dict | None) -> list[dict]:
+    async def open(
+        self, store, rows: list[dict], change: dict | None, generation: int = 0
+    ) -> list[dict]:
         self.store = store
         self.change = change or {}
+        self.generation = generation
         saved = await store.async_load()
         if not saved:
             return rows
@@ -94,9 +98,21 @@ class ProfileState:
         self.removing = deepcopy(saved["removing"])
         self.cleanup = deepcopy(saved.get("cleanup", []))
         recovered = index_profiles(rows)
-        # A newer explicit edit always wins over an older receipt. Recover
-        # only if the config still matches that exact operation's predecessor.
-        for user, item in {**self.confirmed, **self.pending, **self.removing}.items():
+        # HA coalesces config writes. Two or more commits can reach the
+        # journal before *any* of their options reach disk. Use each user's
+        # generation, so a deletion cannot be undone by an older snapshot.
+        for user, item in {**self.confirmed, **self.removing, **self.pending}.items():
+            if item.get("generation", 0) > generation:
+                self.generation = max(self.generation, item["generation"])
+                if self.change.get("user") == user:
+                    self.change = {}
+                if item.get("row") is None:
+                    recovered.pop(user, None)
+                else:
+                    recovered[user] = item["row"]
+                continue
+            # A newer explicit edit wins. For unversioned journal entries
+            # use the exact predecessor of the most recent operation.
             if self.change.get("user") == user and self.change.get("id") != item.get("id"):
                 if not item.get("supersedes") or item["supersedes"] != self.change.get("id"):
                     continue
@@ -152,19 +168,19 @@ class ProfileState:
         prior = self.confirmed.get(user, {})
         item = {
             "id": change.get("id") or uuid4().hex,
+            "generation": change.get("generation", prior.get("generation", 0)),
             "row": row,
             "previous": fingerprint(prior.get("row")),
             "supersedes": prior.get("id"),
             "expected_revision": revision,
             "required_sample": change.get("required_sample"),
         }
-        self.removing.pop(user, None)
         self.pending[user] = item
         return item
 
     def finish(self, user: str, revision: str | None, details: dict | None = None) -> None:
         item = self.pending.pop(user)
-        previous = self.confirmed.get(user, {})
+        previous = self.confirmed.get(user) or self.removing.get(user, {})
         if previous.get("row") and previous["row"] != item["row"]:
             self.defer_cleanup(previous["row"])
         owned = set(previous.get("shadow_owned", []))
@@ -173,6 +189,7 @@ class ProfileState:
         self.confirmed[user] = {
             "shadow_owned": sorted(owned), "shadow_enabled": previous.get("shadow_enabled", False),
             "supersedes": item.get("supersedes"),
+            "generation": item.get("generation", 0),
             "id": item["id"], "row": item["row"], "revision": revision,
             "previous": item["previous"], "details": details,
         }
@@ -196,8 +213,10 @@ class ProfileState:
         owned = set(previous.get("shadow_owned", []))
         if previous.get("revision") and previous.get("shadow_enabled"):
             owned.add(shadow_revision(previous["revision"]))
+        change = self.change if self.change.get("user") == user else {}
         self.removing[user] = {
-            "id": (self.change.get("id") if self.change.get("user") == user else None) or uuid4().hex,
+            "id": change.get("id") or uuid4().hex,
+            "generation": change.get("generation", previous.get("generation", 0)),
             "supersedes": previous.get("id"),
             "previous": fingerprint(previous["row"]),
             "revision": previous.get("revision"),
@@ -225,7 +244,9 @@ def profile_update_busy(domain: dict[str, Any]) -> bool:
 def mark_change(options: dict, user: str, *, required_sample: int | None = None,
                 replace_backend: str | None = None) -> dict:
     """Write intent with the new options, even before HA starts its listener."""
-    return {**options, "profile_change": {
+    generation = options.get("profile_generation", 0) + 1
+    return {**options, "profile_generation": generation, "profile_change": {
+        "generation": generation,
         "user": user, "id": uuid4().hex, "required_sample": required_sample,
         "replace_backend": replace_backend,
     }}
