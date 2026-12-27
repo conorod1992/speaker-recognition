@@ -22,13 +22,32 @@ async def test_removed_media_root_does_not_abort_restore(hass, tmp_path):
     hass.config.media_dirs = {"local": str(tmp_path)}
     assert await async_setup_component(hass, "media_source", {})
     await hass.async_block_till_done()
+    from tests_real_ha.test_config_flow_enrollment import _write_wav
+
+    await hass.async_add_executor_job(_write_wav, tmp_path / "ok.wav")
+    good = {"media_content_id": "media-source://media_source/local/ok.wav"}
+    missing = {"media_content_id": "media-source://media_source/gone/a.wav"}
+    users = {f"user-{i}" for i in range(9)}
     r = SpeakerRecognition(hass, [
-        {"user": u, "samples": [{"media_content_id": "media-source://media_source/gone/a.wav"}]}
-        for u in ("a", "b")
+        {"user": "broken", "samples": [missing]},
+        *({"user": user, "samples": [good] * 6} for user in users),
     ])
     r.async_refresh_status = AsyncMock()
+    batches = []
+
+    async def train(path, payload):
+        assert path == "/train"
+        samples = payload["voice_samples"]
+        assert len(samples) == 6
+        user, = {sample["user"] for sample in samples}
+        batches.append(user)
+        return {"trained_users": [user], "accepted_samples": {user: 6}}
+
+    r._async_post = train
     assert await async_initialize_recognition(r)
-    assert r.restore_failures == {"a", "b"}
+    assert r.restore_failures == {"broken"}
+    assert r.enrolled_users == users
+    assert batches == sorted(users)
     assert not r.profiles.pending
 
 
@@ -85,6 +104,13 @@ async def test_proxy_provider_capabilities(hass):
             speech._async_state_changed_listener()
             assert chat.supported_languages == speech.supported_languages == [lang]
             assert chat.supported_features == feature
+        # No HA state event between capability changes.
+        agent.supported_languages = "*"
+        source.supported_languages = ["es"]
+        source.supported_channels = []
+        assert chat.supported_languages == "*"
+        assert speech.supported_languages == ["es"]
+        assert speech.supported_channels == []
         await chat.async_prepare("de")
         agent.async_prepare.assert_awaited_once_with("de")
         assert speech.audio_processing is source.audio_processing
@@ -172,3 +198,29 @@ async def test_supervisor_suggestion_is_unambiguous_and_never_uses_token(hass):
         apps.pop("local_speaker_recognition")
         info["hostname"] = "elsewhere.example"
         assert _suggest_addon_url(hass) == DEFAULT_BACKEND_URL
+
+
+@pytest.mark.parametrize("kind", ["stt", "conversation"])
+async def test_live_rename_reloads_selected_proxy_and_preserves_settings(hass, kind):
+    from homeassistant.config_entries import ConfigEntryState
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    await _setup_integration(hass)
+    assist._main_entry(hass)
+    registry = er.async_get(hass)
+    source = registry.async_get_or_create(kind, "demo", "source", suggested_object_id="before")
+    key = kind + "_entity"
+    entry = MockConfigEntry(
+        domain="speaker_recognition", data={"entry_type": kind, key: kind + ".original"},
+        options={key: source.entity_id, "speaker_wait_ms": 517}, version=2, minor_version=0,
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    registry.async_update_entity(source.entity_id, new_entity_id=kind + ".after")
+    await hass.async_block_till_done()
+    assert entry.options[key] == kind + ".after"
+    assert entry.unique_id == kind + "_" + kind + ".after"
+    assert entry.options["speaker_wait_ms"] == 517
+    assert entry.state is ConfigEntryState.LOADED
+    assert await hass.config_entries.async_unload(entry.entry_id)
