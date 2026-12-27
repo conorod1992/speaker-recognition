@@ -112,6 +112,7 @@ class DecisionHistory:
         self._privacy_lock = asyncio.Lock()
         self._cancel_expiry = None
         self._cleared_through = -1
+        self._deleted_through = -1
         self._audio_store = Store[dict[str, Any]](
             hass, _AUDIO_STORAGE_VERSION, _AUDIO_STORAGE_KEY, private=True, atomic_writes=True,
             serialize_in_event_loop=False,
@@ -281,6 +282,8 @@ class DecisionHistory:
             before = len(self._review_audio)
             was_disabled = not self._retention.enabled
             if policy is not None:
+                # An expiry callback can run late after the host resumes.
+                self._prune_audio()
                 self._retention = policy
             domain = self._hass.data.setdefault(DOMAIN, {})
             if clear or not self._retention.enabled or was_disabled:
@@ -310,6 +313,19 @@ class DecisionHistory:
                 self._schedule_audio_save()
                 raise
             return {**self.retention_settings(), "removed": removed}
+
+    async def async_delete_local_history(self) -> None:
+        """Disable playback storage and forget all turns up to the cleanup boundary."""
+        await self.async_set_retention(ReviewRetention(enabled=False), clear=True)
+        async with self._privacy_lock:
+            self._deleted_through = self._cleared_through
+            self._pending_shadow.clear()
+            self._records.clear()
+            self.revision += 1
+            await self._store.async_save({"records": []})
+            saved = await Store(self._hass, _STORAGE_VERSION, _STORAGE_KEY).async_load()
+            if saved != {"records": []}:
+                raise OSError("History deletion could not be verified")
 
     @staticmethod
     def _turn_matches(
@@ -417,6 +433,9 @@ class DecisionHistory:
     def _append(self, record: DecisionRecord) -> str:
         """Append and persist a bounded metadata record and recent review clip."""
         item = asdict(record)
+        sequence = item.get("utterance_sequence")
+        if type(sequence) is int and sequence <= self._deleted_through:
+            return record.decision_id
         self._apply_pending_shadow(item)
         self._records.append(item)
         self._records = self._records[-_MAX_DECISIONS:]
@@ -503,7 +522,7 @@ class DecisionHistory:
         """Enrich one matching decision with non-authoritative shadow scores."""
         sequence = data.get("utterance_sequence")
         stt_entity_id = data.get("entity_id")
-        if not isinstance(sequence, int):
+        if not isinstance(sequence, int) or sequence <= self._deleted_through:
             return False
         if not isinstance(stt_entity_id, str):
             stt_entity_id = None

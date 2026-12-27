@@ -28,6 +28,7 @@ from .const import (
     backend_options,
     backend_origin,
     effective_backend_url,
+    migrate_backend_token,
     effective_speaker_wait_ms,
     effective_use_basic_dsp,
 )
@@ -305,6 +306,8 @@ def websocket_update_settings(
         )
         return
 
+    if entry_type == ENTRY_TYPE_MAIN:
+        migrate_backend_token(hass, entry, options)
     hass.config_entries.async_update_entry(entry, options=options)
     connection.send_result(msg["id"], {"saved": True})
 

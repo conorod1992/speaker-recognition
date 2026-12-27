@@ -93,6 +93,18 @@ def backend_options(data: Mapping[str, Any], options: Mapping[str, Any],
     }
 
 
+def migrate_backend_token(hass, entry, options=None) -> None:
+    """Atomically replace legacy entry data with one origin-bound option."""
+    if CONF_BACKEND_TOKEN not in entry.data:
+        return
+    if options is None:
+        url = effective_backend_url(entry.data, entry.options)
+        options = backend_options(entry.data, entry.options, url)
+    data = dict(entry.data)
+    data.pop(CONF_BACKEND_TOKEN)
+    hass.config_entries.async_update_entry(entry, data=data, options=options)
+
+
 def effective_use_basic_dsp(data: Mapping[str, Any], options: Mapping[str, Any]) -> bool:
     """Return whether streaming basic DSP is enabled for an STT proxy."""
     return bool(options.get(CONF_USE_BASIC_DSP, data.get(CONF_USE_BASIC_DSP, False)))

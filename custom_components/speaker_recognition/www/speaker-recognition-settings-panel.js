@@ -190,6 +190,9 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
         <button id="saveReviewPrivacy" ${this._settingsBusy ? "disabled" : ""}>Save audio settings</button>
         <button id="clearReviewAudio" class="secondary" ${this._settingsBusy || !policy.retained ? "disabled" : ""}>Clear all review audio</button>
       </div>
+      <h3>Delete local data</h3>
+      <p class="muted">Before uninstalling, delete review audio, decisions, feedback, model comparisons, drafts, queued training clips and obsolete recovery journals. This turns off review recording. Active profiles, their training files, connection settings, backups and the backend stay unchanged. New decisions can still be logged.</p>
+      <button id="deleteLocalData" class="secondary" ${this._settingsBusy || this._busy || this._recording || this._recordingPending ? "disabled" : ""}>Delete local data…</button>
     </div>` : "";
 
     const backend = main ? `<details class="result advancedSettings" data-settings-entry="${this._escape(main.entry_id)}">
@@ -248,6 +251,31 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
       ${privacy}
       ${backend}
     </div>`;
+  }
+
+  async _deleteLocalData() {
+    if (this._settingsBusy || this._busy || this._recording || this._recordingPending) return;
+    if (!window.confirm("Permanently delete local review history, audio, comparisons, drafts, queued clips and obsolete journals for all users? Review recording will turn off. Active profiles and backend data will remain.")) return;
+    this._settingsBusy = "privacy";
+    this._settingsMessage = "Deleting local data…";
+    this._render();
+    try {
+      await this._call({ type: "speaker_recognition/delete_local_data", confirm: true });
+      this._settingsMessage = "Local history and drafts deleted. Review recording is off.";
+    } catch (err) {
+      this._settingsMessage = this._errorText(err);
+    } finally {
+      this._clearReviewPlayback();
+      this._clearLocalRecording();
+      this._replacementIndex = null;
+      for (const key of this._settingsDrafts.keys()) {
+        if (key.startsWith("privacy:")) this._settingsDrafts.delete(key);
+      }
+      this._history = this._calibration = null;
+      await Promise.allSettled([this._refresh(true), this._refreshHistory(true)]);
+      this._settingsBusy = "";
+      this._render();
+    }
   }
 
   async _saveReviewPrivacy(clear) {
@@ -661,6 +689,8 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     }
     const main = this._settings.main;
     const savePrivacy = this.shadowRoot.getElementById("saveReviewPrivacy");
+    const cleanup = this.shadowRoot.getElementById("deleteLocalData");
+    if (cleanup) cleanup.onclick = () => this._deleteLocalData();
     const clearAudio = this.shadowRoot.getElementById("clearReviewAudio");
     if (savePrivacy) savePrivacy.onclick = () => this._saveReviewPrivacy(false);
     if (clearAudio) clearAudio.onclick = () => this._saveReviewPrivacy(true);

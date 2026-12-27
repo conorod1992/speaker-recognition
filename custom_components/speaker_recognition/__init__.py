@@ -27,6 +27,7 @@ from .const import (
     ENTRY_TYPE_STT,
     effective_backend_token,
     effective_backend_url,
+    migrate_backend_token,
 )
 from .enrollment import (
     async_check_pending_recordings,
@@ -263,6 +264,7 @@ async def async_setup_main_entry(
     hass: HomeAssistant, entry: SpeakerRecognitionConfigEntry
 ) -> bool:
     """Set up main config entry."""
+    migrate_backend_token(hass, entry)
     await async_check_pending_recordings(hass)
     backend_url = effective_backend_url(entry.data, entry.options)
     backend_token = effective_backend_token(entry.data, entry.options)

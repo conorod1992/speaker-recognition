@@ -330,6 +330,18 @@ def _managed_media_path(hass: HomeAssistant, media_id: str) -> Path | None:
     return None
 
 
+async def async_clear_drafts_locked(hass: HomeAssistant) -> None:
+    """Discard every uncommitted draft under the caller's draft lock."""
+    await _load_drafts(hass)
+    for session in list(_satellite_sessions(hass).values()):
+        retire_satellite_turn(hass, session)
+    drafts = _domain_data(hass)["enrollment_staged"]
+    await _save_drafts(hass, {}, discard=[
+        item["media_content_id"] for row in drafts.values() for item in row.values()
+    ])
+    await async_retry_deletions(hass, "enrollment_draft_store")
+
+
 async def async_discard_staged_samples(hass: HomeAssistant, user_id: str, *, removing: bool = False) -> int:
     """Discard uncommitted audio for one user without touching active profiles."""
     async with enrollment_draft_lock(hass):

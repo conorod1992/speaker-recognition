@@ -1,0 +1,91 @@
+"""Explicit cleanup of local review and uncommitted training data."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+import re
+
+import voluptuous as vol
+from homeassistant.components import websocket_api
+from homeassistant.helpers.storage import Store
+
+from .const import CONF_PENDING_ENROLLMENT, DOMAIN
+from .enrollment import async_clear_drafts_locked, enrollment_draft_lock
+from .enrollment_quality import async_cancel_quality_analysis
+from .live_evaluation import get_live_model_evaluation
+from .profile_state import profile_update_busy
+from .promotions import async_clear_promotions_locked, promotion_lock
+from .telemetry import get_decision_history
+
+# Only HA-generated config entry ids (legacy UUID hex or ULID) qualify.
+_JOURNAL = re.compile(r"speaker_recognition\.profiles\.([0-9a-f]{32}|[0-9A-HJKMNP-TV-Z]{26})")
+
+
+def _journal_keys(directory: Path) -> dict[str, str]:
+    if not directory.is_dir():
+        return {}
+    return {
+        match[1]: path.name
+        for path in directory.iterdir()
+        if (match := _JOURNAL.fullmatch(path.name))
+        and not path.is_symlink() and path.is_file()
+    }
+
+
+async def _remove_obsolete_journals(hass):
+    directory = Path(hass.config.path(".storage"))
+    keys = await hass.async_add_executor_job(_journal_keys, directory)
+    for entry_id, key in keys.items():
+        if hass.config_entries.async_get_entry(entry_id) is not None:
+            continue
+        store = Store(hass, 1, key)
+        await store.async_remove()
+        if await store.async_load() is not None:
+            raise OSError("Journal removal could not be verified")
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): f"{DOMAIN}/delete_local_data",
+    vol.Required("confirm"): bool,
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def websocket_delete_local_data(hass, connection, msg):
+    """Clear local history without requesting backend changes or deleting active WAVs."""
+    if msg["confirm"] is not True:
+        connection.send_error(msg["id"], "confirmation_required", "Confirm local data deletion.")
+        return
+    domain = hass.data[DOMAIN]
+    history = get_decision_history(hass)
+    evaluation = get_live_model_evaluation(hass)
+    if not history or not evaluation or hass.is_stopping:
+        connection.send_error(msg["id"], "unavailable", "Wait for Home Assistant to be ready.")
+        return
+    main_lock = domain.setdefault("main_update_lock", asyncio.Lock())
+    if profile_update_busy(domain) or any(
+        entry.options.get("profile_change") or entry.options.get(CONF_PENDING_ENROLLMENT)
+        for entry in hass.config_entries.async_entries(DOMAIN)
+    ):
+        connection.send_error(msg["id"], "profile_busy", "Finish profile updates before cleanup.")
+        return
+    try:
+        async with main_lock, promotion_lock(hass), enrollment_draft_lock(hass):
+            await async_cancel_quality_analysis(hass)
+            await async_clear_drafts_locked(hass)
+            await async_clear_promotions_locked(hass)
+            for key in ("live_test_session", "live_test_result", "calibration_cache",
+                        "failed_satellite_captures", "unavailable_recordings"):
+                domain.pop(key, None)
+            await history.async_delete_local_history()
+            await evaluation.async_delete_local_history()
+            await _remove_obsolete_journals(hass)
+            if domain.get("promotion_store_cleanup") or domain.get("enrollment_draft_store_cleanup"):
+                raise OSError("Recordings still awaiting deletion")
+    except OSError:
+        connection.send_error(
+            msg["id"], "cleanup_incomplete",
+            "Some data may already be deleted. Check storage and media access, then retry.",
+        )
+        return
+    connection.send_result(msg["id"], {"deleted": True})

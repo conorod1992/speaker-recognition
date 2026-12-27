@@ -560,6 +560,8 @@ async def test_native_password_selector_and_origin_binding(hass):
             CONF_BACKEND_URL: address, CONF_BACKEND_TOKEN: password, "clear_backend_token": clear,
         })
         assert saved["type"] is FlowResultType.CREATE_ENTRY
+        assert CONF_BACKEND_TOKEN not in entry.data
+        assert entry.options[CONF_BACKEND_TOKEN] == expected
         assert effective_backend_token(entry.data, entry.options) == expected
 
 
