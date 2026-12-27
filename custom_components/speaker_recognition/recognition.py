@@ -301,9 +301,15 @@ class SpeakerRecognition:
 
     async def _async_read_media(self, media_content_id: str) -> bytes:
         """Resolve and read a locally selected media-source item."""
-        resolved_media = await media_source.async_resolve_media(
-            self.hass, media_content_id, None
-        )
+        from homeassistant.components.media_source.error import MediaSourceError
+
+        try:
+            resolved_media = await media_source.async_resolve_media(
+                self.hass, media_content_id, None
+            )
+        except MediaSourceError as err:
+            # Missing HA media roots fail before we get a filesystem path.
+            raise ValueError("Enrollment media is unavailable") from err
         if resolved_media.path is None:
             raise ValueError("Selected media source does not provide a local file")
         return await self.hass.async_add_executor_job(read_bounded_wav, resolved_media.path)

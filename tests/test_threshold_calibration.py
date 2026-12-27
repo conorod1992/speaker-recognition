@@ -51,7 +51,7 @@ def test_recommendation_waits_for_enough_labelled_evidence() -> None:
 
 def test_recommendation_can_lower_threshold_to_recover_confirmed_speaker() -> None:
     miss = _record(0.74, "missed_speaker", actual="user-a", identity_eligible=False)
-    guest = _record(0.60, "correct", identity_eligible=False)
+    guest = _record(0.60, "wrong_speaker", identity_eligible=False)
     records = _days([miss] * 9, [miss] * 6 + [guest] * 3)
 
     result = analyze_thresholds(records, 0.80)
@@ -74,8 +74,8 @@ def test_single_household_diagnostics_are_available_without_guest_trials():
 
 def test_validation_blocks_looser_threshold_that_accepts_an_unenrolled_voice():
     miss = _record(0.74, "missed_speaker", actual="user-a", identity_eligible=False)
-    guest = _record(0.75, "correct", identity_eligible=False)
-    other_guest = _record(0.6, "correct", identity_eligible=False)
+    guest = _record(0.75, "wrong_speaker", identity_eligible=False)
+    other_guest = _record(0.6, "wrong_speaker", identity_eligible=False)
     result = analyze_thresholds(_days([miss] * 9, [miss] * 6 + [guest] + [other_guest] * 2), 0.80)
     assert result["evidence"]["status"] == "validation_failed"
     assert result["recommended_threshold"] is None
@@ -83,7 +83,7 @@ def test_validation_blocks_looser_threshold_that_accepts_an_unenrolled_voice():
 
 def test_single_recording_day_is_insufficient_even_with_both_classes():
     miss = _record(0.74, "missed_speaker", actual="user-a", identity_eligible=False)
-    guest = _record(0.60, "correct", identity_eligible=False)
+    guest = _record(0.60, "wrong_speaker", identity_eligible=False)
     result = analyze_thresholds(_days([miss] * 12 + [guest] * 3, []), 0.80)
     assert result["evidence"]["status"] == "need_recording_days"
     assert result["recommended_threshold"] is None
@@ -137,7 +137,7 @@ def test_backend_rejected_miss_is_not_claimed_as_threshold_fixable() -> None:
 
 def test_equal_best_score_keeps_current_threshold_when_possible() -> None:
     known = _record(0.80, "correct")
-    guest = _record(0.60, "correct", identity_eligible=False)
+    guest = _record(0.60, "wrong_speaker", identity_eligible=False)
     records = _days([known] * 9, [known] * 3 + [guest] * 3)
 
     result = analyze_thresholds(records, 0.703)

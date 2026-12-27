@@ -226,8 +226,11 @@ class SpeakerRecognitionConversationEntity(
             self._attr_available = False
         else:
             self._attr_available = True
-            if self._cached_languages is None:
-                self._async_update_properties()
+            self._async_update_properties()
+            self._attr_supported_features = (
+                state.attributes.get("supported_features", 0)
+                & conversation.ConversationEntityFeature.CONTROL
+            )
 
     async def async_added_to_hass(self) -> None:
         """Handle entity added to hass."""
@@ -265,6 +268,13 @@ class SpeakerRecognitionConversationEntity(
             self.hass, self._conversation_entity_id
         )
         return getattr(source_agent, "supports_streaming", False) is True
+
+    async def async_prepare(self, language: str | None = None) -> None:
+        """Forward Assist warm-up to the agent that will handle this turn."""
+        source = conversation.async_get_agent(self.hass, self._conversation_entity_id)
+        prepare = getattr(source, "async_prepare", None)
+        if prepare is not None:
+            await prepare(language)
 
     async def async_process(self, user_input: ConversationInput) -> ConversationResult:
         """Process a conversation turn."""

@@ -191,8 +191,7 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
             self._attr_available = False
         else:
             self._attr_available = True
-            if self._cached_languages is None:
-                self._async_update_properties()
+            self._async_update_properties()
 
     async def async_added_to_hass(self) -> None:
         """Handle entity added to hass."""
@@ -217,6 +216,12 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
     def recognition(self) -> SpeakerRecognition | None:
         """Get the speaker recognition instance."""
         return getattr(self._main_entry, "runtime_data", None)
+
+    @property
+    def audio_processing(self):
+        """Preserve provider preferences on HA versions with static settings."""
+        source = async_get_speech_to_text_entity(self.hass, self._stt_entity_id)
+        return getattr(source, "audio_processing", getattr(super(), "audio_processing", None))
 
     @property
     def supported_languages(self) -> list[str]:
@@ -250,8 +255,13 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
 
     @callback
     def async_get_audio_processing(self, metadata: SpeechMetadata):
-        """Keep HA's normal input processing and bind this request to its caller."""
-        processing = super().async_get_audio_processing(metadata)
+        """Preserve provider preferences and bind this request to its caller."""
+        source = async_get_speech_to_text_entity(self.hass, self._stt_entity_id)
+        get_processing = getattr(source, "async_get_audio_processing", None)
+        if get_processing is not None:
+            processing = get_processing(metadata)
+        else:
+            processing = getattr(source, "audio_processing", getattr(super(), "audio_processing", None))
         prepare_assist_turn(self, metadata)
         return processing
 

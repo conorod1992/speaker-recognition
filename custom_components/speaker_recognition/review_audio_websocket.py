@@ -104,7 +104,7 @@ async def async_save_decision_feedback(
         return
 
     feedback = msg["feedback"]
-    actual_user_id = None if feedback == "correct" else msg.get("actual_user_id")
+    actual_user_id = msg.get("actual_user_id")
 
     if (
         feedback == "missed_speaker" and not actual_user_id
@@ -132,6 +132,13 @@ async def async_save_decision_feedback(
 
 def _save_feedback(hass, history, connection, msg, feedback, actual_user_id):
     decision = history.decision(msg["decision_id"])
+    if decision and feedback == "correct":
+        if decision.get("accepted") and decision.get("user_id") and not decision.get("identity_eligible"):
+            if actual_user_id != decision["user_id"]:
+                connection.send_error(msg["id"], "confirm_speaker", "Refresh and confirm the recognised speaker.")
+                return
+        else:
+            actual_user_id = None
     if decision and (target := promotion_target(hass, msg["decision_id"])):
         proposed = {**decision, "feedback": feedback, "actual_user_id": actual_user_id}
         if confirmed_user(proposed) != target[0]:

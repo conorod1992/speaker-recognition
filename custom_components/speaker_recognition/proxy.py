@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 
 from .const import (
@@ -96,6 +96,43 @@ def validate_proxy_source(
     ):
         return "proxy_source_already_wrapped"
     return None
+
+
+def bind_proxy_source(hass: HomeAssistant, entry: ConfigEntry, entry_type: str) -> None:
+    """Follow a registered provider across renames, including while HA was offline."""
+    registry = er.async_get(hass)
+    key = _PROXY_SOURCE_KEYS[entry_type]
+
+    @callback
+    def refresh(event=None):
+        source = effective_proxy_source(entry, entry_type)
+        if not source:
+            return
+        binding = entry.data.get("source_registry", {})
+        # A manual selection takes precedence over the old provider.
+        bound = binding.get("id") if binding.get("name") == source else None
+        if event and source not in (event.data.get("old_entity_id"), event.data.get("entity_id")):
+            return
+        provider = registry.async_get(bound or source)
+        if not provider or not provider.entity_id.startswith(_PROXY_PREFIXES[entry_type]):
+            return
+        name = provider.entity_id
+        if validate_proxy_source(hass, entry_type, name, exclude_entry_id=entry.entry_id):
+            return
+        new_binding = {"id": provider.id, "name": name}
+        if new_binding == binding and name == source:
+            return
+        data = {**entry.data, "source_registry": new_binding}
+        options = dict(entry.options)
+        if name != source:
+            if key in options:
+                options[key] = name
+            if data.get(key) == source:
+                data[key] = name
+        hass.config_entries.async_update_entry(entry, data=data, options=options)
+
+    refresh()
+    entry.async_on_unload(hass.bus.async_listen(er.EVENT_ENTITY_REGISTRY_UPDATED, refresh))
 
 
 def sync_proxy_unique_id(

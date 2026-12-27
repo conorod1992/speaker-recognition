@@ -44,6 +44,7 @@ from .lifecycle import (
 )
 from .live_evaluation import async_setup_live_model_evaluation
 from .proxy import (
+    bind_proxy_source,
     effective_proxy_source,
     proxy_unique_id,
     sync_proxy_unique_id,
@@ -97,6 +98,7 @@ def _prepare_proxy_entry(
     hass: HomeAssistant, entry: ConfigEntry, entry_type: str
 ) -> bool:
     """Validate a persisted proxy source and synchronize its unique ID."""
+    bind_proxy_source(hass, entry, entry_type)
     source = effective_proxy_source(entry, entry_type)
     if source is None:
         _LOGGER.error("Speaker Recognition proxy %s has no configured source", entry.entry_id)

@@ -127,7 +127,7 @@ async def test_observed_results_include_every_turn_and_separate_applied_identiti
 
     first = dict(satellite_id="kitchen", candidate_user_id="alice", user_id="alice",
                  accepted=True, identity_eligible=False, identity_applied=False,
-                 feedback="correct", recognition_status="evaluated", added_latency_seconds=.01,
+                 feedback="wrong_speaker", actual_user_id=None, recognition_status="evaluated", added_latency_seconds=.01,
                  all_scores={"alice": .72}, shadow_all_scores={"alice": .80}, shadow_engine_id="test")
     resident = dict(first, feedback="missed_speaker", actual_user_id="alice",
                     added_latency_seconds=.03, shadow_all_scores=None)

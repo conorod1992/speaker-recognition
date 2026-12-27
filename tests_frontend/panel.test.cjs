@@ -869,3 +869,28 @@ for (const bulk of [false, true]) {
     assert.equal(p._reviewAudioUrls.get("keep"), "blob:keep");
   });
 }
+
+test("STT-only reviews confirm a speaker separately from Assist identity", async t => {
+  const { p } = setup(t);
+  const row = { decision_id: "stt", accepted: true, user_id: "alice", identity_eligible: false };
+  p._history = { decisions: [row] };
+  p._panelSection = "calibration";
+  p._render();
+  assert.match(p.shadowRoot.textContent, /Recognised as Alice .*identity not applied/);
+  const sent = [];
+  p._call = async msg => { sent.push(msg); return {}; };
+  p._refreshHistory = async () => {};
+  const card = p.shadowRoot.querySelector('[data-feedback-card="stt"]');
+  assert.equal(card.querySelector("option[value=alice]"), null);
+  card.querySelector('[data-feedback="correct"]').click();
+  assert.equal(sent[0].actual_user_id, "alice");
+  row.feedback = "correct";
+  p._showReviewed = true;
+  p._render();
+  assert.match(p.shadowRoot.textContent, /Feedback needs correction/);
+  row.actual_user_id = "alice";
+  row.identity_applied = true;
+  row.identity_eligible = true;
+  p._render();
+  assert.match(p.shadowRoot.textContent, /Recognised as Alice .*identity applied/);
+});
