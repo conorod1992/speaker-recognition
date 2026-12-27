@@ -134,6 +134,9 @@ async def test_registry_rename(hass, offline):
     if offline:
         bind_proxy_source(hass, entry, "conversation")
     assert entry.data["conversation_entity"] == "conversation.after"
+    diagnostics = await async_get_config_entry_diagnostics(hass, entry)
+    assert provider.id not in repr(diagnostics)
+    assert "conversation.after" not in repr(diagnostics)
 
 
 async def test_wait_hint_excludes_timeouts_and_keeps_proxies_separate():
