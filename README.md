@@ -329,6 +329,9 @@ recent playable audio clips** in Home Assistant storage to support explicit
 review and optional promotion to training material. These clips are retained
 across restarts and may be included in Home Assistant backups. Older clips
 are replaced as new results arrive. Ignoring a pending review deletes its clip.
+Home Assistant confirms the dismissal after saving the decision and checking
+that the recording was removed. If interrupted between writes, it finishes
+the removal at startup. Ignoring all pending reviews keeps reviewed clips.
 Administrators can review or ignore these decisions under **Improve accuracy**.
 
 Under **Settings → Review audio**, choose whether to keep clips, a count of

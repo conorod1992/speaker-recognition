@@ -89,13 +89,25 @@ class ReviewRetention:
         )
 
 
+def _dismissed_ids(records: list) -> set[str]:
+    """Collect valid dismissal markers even if other rows are damaged."""
+    return {
+        row["decision_id"] for row in records
+        if isinstance(row, dict) and row.get("review_dismissed")
+        and isinstance(row.get("decision_id"), str)
+    }
+
+
 class DecisionHistory:
     """Bounded persistent recognition history plus a tiny playable review queue."""
 
     def __init__(self, hass: HomeAssistant) -> None:
         self._hass = hass
         self.revision = 0
-        self._store = Store[dict[str, Any]](hass, _STORAGE_VERSION, _STORAGE_KEY, private=True)
+        self._store = Store[dict[str, Any]](
+            hass, _STORAGE_VERSION, _STORAGE_KEY, private=True, atomic_writes=True,
+            serialize_in_event_loop=False,
+        )
         self._retention = ReviewRetention()
         self._privacy_lock = asyncio.Lock()
         self._cancel_expiry = None
@@ -135,6 +147,8 @@ class DecisionHistory:
             self._retention = ReviewRetention.load(audio_data.get("retention"))
         dates = {row["decision_id"]: row.get("created_at") for row in self._records
                  if isinstance(row.get("decision_id"), str)}
+        # A crash can leave audio one write behind the dismissal marker.
+        dismissed = _dismissed_ids(self._records)
         if isinstance(clips, list):
             valid: list[dict[str, Any]] = []
             for item in clips:
@@ -146,6 +160,7 @@ class DecisionHistory:
                 if (
                     isinstance(decision_id, str)
                     and decision_id
+                    and decision_id not in dismissed
                     and isinstance(pcm_base64, str)
                     and pcm_base64
                     and isinstance(sample_rate, int)
@@ -165,12 +180,14 @@ class DecisionHistory:
         self._schedule_expiry()
         self._hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, self._stop_expiry)
 
+    def _history_payload(self) -> dict:
+        """Detach mutable decision fields before off-loop serialization."""
+        return {"records": [dict(row) for row in self._records[-_MAX_DECISIONS:]]}
+
     def _schedule_save(self) -> None:
         """Coalesce persistence so ordinary Assist use does not write every turn."""
         self.revision += 1
-        self._store.async_delay_save(
-            lambda: {"records": self._records[-_MAX_DECISIONS:]}, _SAVE_DELAY
-        )
+        self._store.async_delay_save(self._history_payload, _SAVE_DELAY)
 
     def _schedule_audio_save(self) -> None:
         """Persist only the small rolling playable-audio queue."""
@@ -187,7 +204,9 @@ class DecisionHistory:
             raise OSError("Home Assistant is stopping. Check audio settings after startup.")
         payload = self._audio_payload()
         await self._audio_store.async_save(payload)
-        stored = await self._audio_store.async_load()
+        # A new turn may have queued a delayed save on the writer. Reading
+        # through it would verify that in-memory copy instead of the disk.
+        stored = await Store(self._hass, _AUDIO_STORAGE_VERSION, _AUDIO_STORAGE_KEY).async_load()
         # A new turn may have arrived while saving. Only previously removed
         # recordings and a different policy would violate this operation.
         allowed = {clip["decision_id"] for clip in payload["clips"] + self._review_audio}
@@ -610,46 +629,53 @@ class DecisionHistory:
                 break
         return result
 
-    def dismiss_review(self, decision_id: str) -> bool:
-        """Hide one unlabelled decision from the review queue."""
-        for item in reversed(self._records):
-            if item.get("decision_id") != decision_id:
-                continue
-            if item.get("feedback"):
-                return False
-            item["review_dismissed"] = True
-            self._review_audio = [
-                clip
-                for clip in self._review_audio
-                if clip.get("decision_id") != decision_id
-            ]
-            self._schedule_save()
-            self._schedule_audio_save()
-            return True
-        return False
+    async def dismiss_review(self, decision_id: str) -> bool:
+        """Hide one unlabelled decision, including its retained recording."""
+        return bool(await self._async_dismiss(decision_id))
 
-    def dismiss_pending_reviews(self) -> int:
-        """Hide all currently pending decisions from the review queue."""
-        dismissed_ids: set[str] = set()
-        for item in self._records:
-            decision_id = item.get("decision_id")
-            if (
-                isinstance(decision_id, str)
-                and not item.get("feedback")
-                and not item.get("review_dismissed")
-            ):
+    async def dismiss_pending_reviews(self) -> int:
+        """Hide pending decisions while preserving reviewed clips and labels."""
+        return await self._async_dismiss(None)
+
+    async def _async_dismiss(self, target: str | None) -> int:
+        async with self._privacy_lock:
+            if self._hass.is_stopping:
+                raise OSError("Home Assistant is stopping")
+            dismissed = set()
+            count = 0
+            for item in self._records:
+                key = item.get("decision_id")
+                if not isinstance(key, str) or item.get("feedback"):
+                    continue
+                if target is not None and key != target:
+                    continue
+                if not item.get("review_dismissed"):
+                    count += 1
                 item["review_dismissed"] = True
-                dismissed_ids.add(decision_id)
-        if not dismissed_ids:
-            return 0
-        self._review_audio = [
-            clip
-            for clip in self._review_audio
-            if clip.get("decision_id") not in dismissed_ids
-        ]
-        self._schedule_save()
-        self._schedule_audio_save()
-        return len(dismissed_ids)
+                dismissed.add(key)
+            if not dismissed:
+                return 0
+            self._review_audio = [
+                clip for clip in self._review_audio if clip["decision_id"] not in dismissed
+            ]
+            self._schedule_expiry()
+            self.revision += 1
+            # Make the dismissal durable first so restart can finish the
+            # deletion if we are interrupted before the audio write.
+            try:
+                await self._store.async_save(self._history_payload())
+                saved = await Store(self._hass, _STORAGE_VERSION, _STORAGE_KEY).async_load()
+                rows = saved.get("records") if isinstance(saved, dict) else None
+                if not isinstance(rows, list) or not dismissed.issubset(_dismissed_ids(rows)):
+                    raise OSError("Could not verify review dismissal")
+                await self._save_retention()
+            except (OSError, asyncio.CancelledError):
+                self._schedule_save()
+                self._schedule_audio_save()
+                raise
+            # A single-item retry is idempotent. Bulk responses report only
+            # newly dismissed decisions, even if a previous save was retried.
+            return count if target is None else 1
 
     def review_audio_ids(self) -> list[str]:
         """Return decision IDs whose bounded PCM clip is still retained."""

@@ -164,8 +164,8 @@ def _save_feedback(hass, history, connection, msg, feedback, actual_user_id):
     }
 )
 @websocket_api.require_admin
-@callback
-def websocket_review_dismiss(
+@websocket_api.async_response
+async def websocket_review_dismiss(
     hass: HomeAssistant,
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
@@ -175,7 +175,13 @@ def websocket_review_dismiss(
     if history is None:
         connection.send_error(msg["id"], "history_unavailable", "History is unavailable")
         return
-    if not history.dismiss_review(msg["decision_id"]):
+    try:
+        async with promotion_lock(hass):
+            dismissed = await history.dismiss_review(msg["decision_id"])
+    except OSError:
+        connection.send_error(msg["id"], "save_failed", "Could not verify removal. Check storage and retry.")
+        return
+    if not dismissed:
         connection.send_error(
             msg["id"],
             "decision_not_dismissible",
@@ -191,8 +197,8 @@ def websocket_review_dismiss(
     }
 )
 @websocket_api.require_admin
-@callback
-def websocket_review_dismiss_all(
+@websocket_api.async_response
+async def websocket_review_dismiss_all(
     hass: HomeAssistant,
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
@@ -202,9 +208,14 @@ def websocket_review_dismiss_all(
     if history is None:
         connection.send_error(msg["id"], "history_unavailable", "History is unavailable")
         return
-    connection.send_result(
-        msg["id"], {"dismissed": history.dismiss_pending_reviews()}
-    )
+    try:
+        async with promotion_lock(hass):
+            count = await history.dismiss_pending_reviews()
+    except OSError:
+        connection.send_error(msg["id"], "save_failed", "Could not verify removal. Check storage and retry.")
+        return
+    connection.send_result(msg["id"], {"dismissed": count})
+
 
 @websocket_api.websocket_command({
     vol.Required("type"): f"{DOMAIN}/configure_review_audio",

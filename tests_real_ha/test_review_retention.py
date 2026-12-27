@@ -204,3 +204,119 @@ async def test_clearing_during_a_live_preview_prevents_late_playback(
     finally:
         release.set()
     assert (await task)["error"]["code"] == "audio_unavailable"
+
+
+@pytest.mark.parametrize("command", ["review_dismiss", "review_dismiss_all"])
+async def test_ignore_is_durable_before_the_websocket_reply(hass, hass_ws_client, command):
+    """Reload both stores without giving delayed writes time to run."""
+    await _setup_integration(hass)
+    history = get_decision_history(hass)
+    client = await hass_ws_client(hass)
+    reviewed = _decision(hass, history, 1)
+    history.add_feedback(reviewed, "correct", None)
+    ignored = _decision(hass, history, 2)
+    other = _decision(hass, history, 3)
+    await history._store.async_save({"records": history.recent(10)[::-1]})
+    await history._save_retention()
+    single = command == "review_dismiss"
+    result = await _call(client, command, **({"decision_id": ignored} if single else {}))
+    assert result["success"]
+    if single:
+        assert result["result"]["dismissed"] is True
+    else:
+        assert result["result"]["dismissed"] == 2
+    restarted = DecisionHistory(hass)
+    await restarted.async_load()
+    assert restarted.review_audio_for_decision(ignored) is None
+    assert restarted.decision(ignored)["review_dismissed"]
+    assert restarted.review_audio_for_decision(reviewed)
+    assert restarted.decision(reviewed)["feedback"] == "correct"
+    assert bool(restarted.review_audio_for_decision(other)) == single
+
+
+async def test_dismissed_audio_cannot_return_from_an_older_audio_store(hass, hass_ws_client):
+    """Simulate an interruption between writing the two review stores."""
+    await _setup_integration(hass)
+    history = get_decision_history(hass)
+    ignored = _decision(hass, history, 1)
+    retained = _decision(hass, history, 2)
+    await history._save_retention()
+    records = history.recent(10)[::-1]
+    next(row for row in records if row["decision_id"] == ignored)["review_dismissed"] = True
+    await history._store.async_save({"records": records})
+    restarted = DecisionHistory(hass)
+    await restarted.async_load()
+    assert restarted.review_audio_ids() == [retained]
+    assert [row["decision_id"] for row in (await restarted._audio_store.async_load())["clips"]] == [retained]
+
+
+@pytest.mark.parametrize("failed_store", ["_store", "_audio_store"])
+@pytest.mark.parametrize("command", ["review_dismiss", "review_dismiss_all"])
+async def test_ignore_detects_silent_storage_failure_with_an_incoming_turn(
+    hass, hass_ws_client, failed_store, command,
+):
+    """A later delayed save must never be mistaken for a durable deletion."""
+    await _setup_integration(hass)
+    history = get_decision_history(hass)
+    client = await hass_ws_client(hass)
+    ignored = _decision(hass, history, 1)
+    await history._store.async_save({"records": history.recent(10)[::-1]})
+    await history._save_retention()
+    failing = getattr(history, failed_store)
+    original = type(failing).async_save
+    incoming = []
+
+    async def lose_write(store, payload):
+        if store is failing:
+            incoming.append(_decision(hass, history, 2))
+            return
+        await original(store, payload)
+
+    args = {"decision_id": ignored} if command == "review_dismiss" else {}
+    with patch.object(type(failing), "async_save", lose_write):
+        result = await _call(client, command, **args)
+    assert result["error"]["code"] == "save_failed"
+    assert not history.review_audio_for_decision(ignored)
+    assert history.review_audio_for_decision(incoming[0])
+    retry = await _call(client, "review_dismiss", decision_id=ignored)
+    assert retry["success"]
+    restarted = DecisionHistory(hass)
+    await restarted.async_load()
+    assert restarted.review_audio_ids() == incoming
+    assert restarted.decision(ignored)["review_dismissed"]
+    assert not restarted.decision(incoming[0]).get("review_dismissed")
+
+
+async def test_ignore_cannot_delete_a_reviewed_recording(hass, hass_ws_client):
+    await _setup_integration(hass)
+    history = get_decision_history(hass)
+    client = await hass_ws_client(hass)
+    reviewed = _decision(hass, history, 1)
+    history.add_feedback(reviewed, "correct", None)
+    for target in (reviewed, "not-a-decision", ""):
+        result = await _call(client, "review_dismiss", decision_id=target)
+        assert result["error"]["code"] == "decision_not_dismissible"
+    assert history.review_audio_ids() == [reviewed]
+
+
+async def test_clear_cannot_verify_a_delayed_save_from_an_incoming_turn(hass, hass_ws_client):
+    await _setup_integration(hass)
+    history = get_decision_history(hass)
+    client = await hass_ws_client(hass)
+    expired = _decision(hass, history, 1)
+    await history._save_retention()
+    incoming = []
+
+    async def lose_write(store, payload):
+        assert store is history._audio_store
+        incoming.append(_decision(hass, history, 2))
+
+    with patch.object(type(history._audio_store), "async_save", lose_write):
+        result = await _call(client, "clear_review_audio", confirm=True)
+    assert result["error"]["code"] == "save_failed"
+    assert not history.review_audio_for_decision(expired)
+    assert history.review_audio_ids() == incoming
+    assert (await _call(client, "clear_review_audio", confirm=True))["success"]
+    restarted = DecisionHistory(hass)
+    await restarted.async_load()
+    assert not restarted.review_audio_ids()

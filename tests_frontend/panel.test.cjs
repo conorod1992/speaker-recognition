@@ -840,3 +840,32 @@ test("training guidance never reports an unusable or missing take as ready", t =
   p._render();
   assert.match(status(), /train to apply/i);
 });
+
+for (const bulk of [false, true]) {
+  test("ignoring " + (bulk ? "pending reviews" : "one review") + " releases playback before a failed refresh", async t => {
+    const { p, w } = setup(t);
+    const released = [];
+    w.URL.revokeObjectURL = url => released.push(url);
+    w.confirm = () => true;
+    p._status.live_test_result = { utterance_sequence: 4, stt_entity_id: "stt.a" };
+    p._history = { decisions: [
+      { decision_id: "one", has_audio: true, utterance_sequence: 4 },
+      { decision_id: "two", has_audio: true, utterance_sequence: 5 },
+      { decision_id: "keep", has_audio: true, utterance_sequence: 6, feedback: "correct" },
+    ] };
+    for (const id of ["one", "two", "keep"]) p._reviewAudioUrls.set(id, "blob:" + id);
+    p._call = async () => comparisonClip;
+    await p._loadEnhancementPreview(4);
+    const old = p.shadowRoot.querySelector('[data-review-audio="one"]');
+    assert.ok(old.hasAttribute("src"));
+    p._call = async () => ({ dismissed: bulk ? 2 : true });
+    p._refreshHistory = async () => { throw new Error("offline"); };
+    if (bulk) await p._dismissAllReviews();
+    else await p._dismissReview("one");
+    assert.equal(old.hasAttribute("src"), false);
+    assert.deepEqual(released, bulk ? ["blob:one", "blob:two"] : ["blob:one"]);
+    assert.equal(p._enhancementPreview, null);
+    assert.equal(p._history.decisions.length, bulk ? 1 : 2);
+    assert.equal(p._reviewAudioUrls.get("keep"), "blob:keep");
+  });
+}

@@ -293,10 +293,29 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     }).join("");
   }
 
+  _forgetDismissedReviews(decisionId = null) {
+    // The following history request may fail after the server has already
+    // deleted the recordings. Release local players as soon as it confirms.
+    this._playbackGeneration++;
+    const rows = this._history?.decisions || [];
+    const keep = row => decisionId == null ? !!row.feedback : row.decision_id !== decisionId;
+    for (const row of rows) {
+      if (keep(row)) continue;
+      this._releasePlayback(row.decision_id);
+      this._feedbackSelections.delete(row.decision_id);
+      if (row.utterance_sequence != null && row.utterance_sequence === this._enhancementSequence) {
+        this._clearEnhancementPreview?.("This test recording was removed.");
+      }
+    }
+    if (this._history) this._history.decisions = rows.filter(keep);
+    this._render();
+  }
+
   async _dismissReview(decisionId) {
     try {
       await this._call({ type: "speaker_recognition/review_dismiss", decision_id: decisionId });
       this._historyMessage = "Recognition result ignored.";
+      this._forgetDismissedReviews(decisionId);
       await this._refreshHistory(true);
     } catch (err) {
       this._historyMessage = this._errorText(err);
@@ -312,6 +331,7 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
       this._historyMessage = count
         ? `${count} recognition result${count === 1 ? "" : "s"} ignored.`
         : "No pending recognition results to ignore.";
+      this._forgetDismissedReviews();
       await this._refreshHistory(true);
     } catch (err) {
       this._historyMessage = this._errorText(err);
