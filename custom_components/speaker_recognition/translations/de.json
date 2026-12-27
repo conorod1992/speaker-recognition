@@ -1,8 +1,9 @@
 {
+  "issues": {"backend_unavailable": {"title": "Sprecherkennungsdienst nicht erreichbar", "description": "Prüfen Sie, ob die App läuft und ob Backend-URL und API-Token in den Integrationseinstellungen stimmen. Home Assistant prüft die Verbindung automatisch erneut."}},
   "config": {
     "step": {
       "menu": {"title": "Sprecherkennungshelfer hinzufügen", "menu_options": {"add_stt": "STT-Proxy hinzufügen", "add_conversation": "Konversations-Proxy hinzufügen"}},
-      "main": {"title": "Sprecherkennung einrichten", "description": "Verbinden Sie Home Assistant mit der lokalen Sprecherkennungs-App. Danach können Sie eine Stimme einlernen.", "data": {"backend_url": "Backend-URL"}},
+      "main": {"title": "Sprecherkennung einrichten", "description": "Verbinden Sie Home Assistant mit der lokalen Sprecherkennungs-App. Danach können Sie eine Stimme einlernen.", "data": {"backend_url": "Backend-URL", "backend_token": "API-Token"}},
       "enrollment_menu": {"title": "Sprecher einlernen", "description": "Die geführte Einrichtung erstellt aus mehreren Aufnahmen eine robustere Referenz.", "menu_options": {"enrollment_user": "Geführte Einrichtung starten", "finish_setup": "Ohne Einrichtung abschließen"}},
       "enrollment_user": {"title": "Home-Assistant-Benutzer auswählen", "description": "Neue Proben ersetzen nur das Stimmprofil dieses Benutzers. Andere Benutzer bleiben erhalten.", "data": {"user": "Benutzer"}},
       "enrollment_sample": {"title": "Stimmprobe {sample_number} von {sample_total}", "description": "Lesen Sie natürlich vor: „{phrase}“\n\nNehmen Sie den Ton mit einem Gerät oder der Home-Assistant-Begleit-App auf und laden Sie die WAV-Datei anschließend in Home-Assistant-Medien hoch. {accepted} Proben wurden akzeptiert.", "data": {"sample": "WAV-Aufnahme", "finish_enrollment": "Nach dieser Probe abschließen"}},

@@ -894,3 +894,17 @@ test("STT-only reviews confirm a speaker separately from Assist identity", async
   p._render();
   assert.match(p.shadowRoot.textContent, /Recognised as Alice .*identity applied/);
 });
+
+test("wait guidance is per proxy and warns about censored timeouts", t => {
+  const { p } = setup(t);
+  const hint = {source: "stt.<source>", trial_ms: 250, count: 25};
+  p._calibration = {observed: { turns: 25, latency: [], recognition: {}, application: {}, wait_hints: [hint] }};
+  assert.match(p._renderObservedResults(), /250 ms speaker wait/);
+  assert.doesNotMatch(p._renderObservedResults(), /<source>/);
+  hint.trial_ms = null;
+  hint.timeouts = 2;
+  assert.match(p._renderObservedResults(), /2 timed out/);
+  p._status.backend_unavailable = true;
+  p._render();
+  assert.match(p.shadowRoot.textContent, /Recognition service unavailable/);
+});

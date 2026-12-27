@@ -108,3 +108,67 @@ async def test_registry_rename(hass, offline):
     if offline:
         bind_proxy_source(hass, entry, "conversation")
     assert entry.data["conversation_entity"] == "conversation.after"
+
+
+async def test_wait_hint_excludes_timeouts_and_keeps_proxies_separate():
+    from custom_components.speaker_recognition.assist_metrics import summarize_assist
+
+    row = dict(stt_entity_id="stt.first", recognition_status="evaluated", added_latency_seconds=.149)
+    rows = [row] * 19 + [dict(row, stt_entity_id="stt.second")]
+    assert not summarize_assist(rows)["wait_hints"]
+    rows += [row, dict(row, recognition_status="unavailable", added_latency_seconds=1.5)]
+    assert summarize_assist(rows)["wait_hints"][0]["trial_ms"] == 200
+    rows.append(dict(row, recognition_status="timeout"))
+    assert summarize_assist(rows)["wait_hints"][0]["trial_ms"] is None
+
+
+async def test_outage_and_recovery(hass):
+    from homeassistant.helpers import issue_registry as ir
+    from tests_real_ha.test_main_entry_lifecycle import BackendStub, _main_entry
+
+    backend = BackendStub()
+    await backend.start()
+    try:
+        entry = _main_entry(backend.url)
+        entry.add_to_hass(hass)
+        with patch("custom_components.speaker_recognition.async_track_time_interval") as timer:
+            assert await hass.config_entries.async_setup(entry.entry_id)
+            check = timer.call_args.args[1]
+        issues = ir.async_get(hass)
+        key = ("speaker_recognition", "backend_unavailable_" + entry.entry_id)
+        backend.health_status = 503
+        await check(None)
+        assert not issues.async_get_issue(*key)
+        await check(None)
+        assert issues.async_get_issue(*key)
+        assert entry.runtime_data.backend_unavailable
+        backend.health_status = 200
+        await check(None)
+        assert not issues.async_get_issue(*key)
+        assert not entry.runtime_data.backend_unavailable
+        await hass.config_entries.async_unload(entry.entry_id)
+        await check(None)
+        timer.return_value.assert_called_once()
+    finally:
+        await backend.stop()
+
+
+async def test_supervisor_suggestion_is_unambiguous_and_never_uses_token(hass):
+    from custom_components.speaker_recognition.config_flow import _suggest_addon_url
+    from custom_components.speaker_recognition.const import DEFAULT_BACKEND_URL
+    from types import ModuleType
+
+    supervisor = ModuleType("hassio")
+    slug = "a1234567_speaker_recognition"
+    info = {"hostname": slug.replace("_", "-"), "name": "Speaker Recognition",
+            "options": {"api_token": "must-not-appear"}}
+    apps = {slug: info}
+    supervisor.get_addons_info = lambda _: apps
+    hass.config.components.add("hassio")
+    with patch("homeassistant.components.hassio", supervisor, create=True):
+        assert _suggest_addon_url(hass) == "http://a1234567-speaker-recognition:8099"
+        apps["local_speaker_recognition"] = dict(info, hostname="local-speaker-recognition")
+        assert _suggest_addon_url(hass) == DEFAULT_BACKEND_URL
+        apps.pop("local_speaker_recognition")
+        info["hostname"] = "elsewhere.example"
+        assert _suggest_addon_url(hass) == DEFAULT_BACKEND_URL

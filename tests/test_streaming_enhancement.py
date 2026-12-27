@@ -88,3 +88,29 @@ def test_wav_container_is_passed_through_unchanged() -> None:
         return b"".join(chunks)
 
     assert asyncio.run(collect()) == payload
+
+
+def test_pcm_filter_runs_off_loop_preserving_order_and_tail(monkeypatch):
+    from threading import get_ident
+
+    chunks = [b"a" * 7, b"b" * 51, b"c" * 641, b"d" * 961]
+    expected = module.StreamingBasicDSP(16000, 1)
+    output = expected.process(b"".join(chunks)) + expected.flush()
+    original = module.StreamingBasicDSP.process
+    threads = []
+
+    def traced(self, chunk):
+        threads.append(get_ident())
+        return original(self, chunk)
+
+    monkeypatch.setattr(module.StreamingBasicDSP, "process", traced)
+
+    async def source():
+        for chunk in chunks:
+            yield chunk
+
+    async def collect():
+        return b"".join([part async for part in async_enhance_stt_stream(source(), 16000, 1)])
+
+    assert asyncio.run(collect()) == output
+    assert threads and get_ident() not in threads

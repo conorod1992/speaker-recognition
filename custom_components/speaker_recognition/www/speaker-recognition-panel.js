@@ -908,6 +908,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
         ${!s ? `<div class="card">${this._message ? `<p role="alert">${this._escape(this._message)}</p><button id="retryStatusBtn">Retry connection</button>` : "Loading…"}</div>` : !s.configured ? `<div class="card"><strong>Finish setting up the Speaker Recognition integration first.</strong></div>` : `
           <div class="card">
             <h2>Enroll or retrain a voice</h2>
+            ${s.backend_unavailable ? '<p role="alert">Recognition service unavailable. Check the app and connection settings. Your saved profiles are retained.</p>' : ""}
             <label for="userSelect">User</label>
             <select id="userSelect">${s.users.map(u => `<option value="${u.id}" ${u.id === this._userId ? "selected" : ""}>${this._escape(u.name)}</option>`).join("")}</select>
             ${blocked || restoreError || progress?.state === "failed" && (!progress.user_id || progress.user_id === this._userId) ? `

@@ -60,7 +60,7 @@ def test_rnnoise_is_dormant_and_not_user_facing() -> None:
 
     assert '"/denoise"' not in api
     assert "denoise_pcm_rnnoise" not in api
-    assert '"/denoise"' in recognition  # Capability retained in the HA client only.
+    assert '"/denoise"' not in recognition
     assert "async_denoise" not in websocket
     assert "RNNoise" not in panel
     assert "rnnoise" not in panel.lower()

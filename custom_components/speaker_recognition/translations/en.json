@@ -1,8 +1,9 @@
 {
+  "issues": {"backend_unavailable": {"title": "Speaker recognition service unavailable", "description": "Check that the app is running and verify the backend URL and API token in the integration settings. Home Assistant will check again automatically."}},
   "config": {
     "step": {
       "menu": {"title": "Add speaker recognition helper", "menu_options": {"add_stt": "Add STT proxy", "add_conversation": "Add Conversation proxy"}},
-      "main": {"title": "Set up Speaker Recognition", "description": "Connect Home Assistant to the local Speaker Recognition app. You can enroll a voice next.", "data": {"backend_url": "Backend URL"}},
+      "main": {"title": "Set up Speaker Recognition", "description": "Connect Home Assistant to the local Speaker Recognition app. You can enroll a voice next.", "data": {"backend_url": "Backend URL", "backend_token": "API token"}},
       "enrollment_menu": {"title": "Enroll a speaker", "description": "Guided enrollment builds a stronger reference from several recordings.", "menu_options": {"enrollment_user": "Start guided enrollment", "finish_setup": "Finish without enrollment"}},
       "enrollment_user": {"title": "Choose a Home Assistant user", "description": "New samples rebuild only this user's voiceprint. Other enrolled users are preserved.", "data": {"user": "User"}},
       "enrollment_sample": {"title": "Voice sample {sample_number} of {sample_total}", "description": "Read this naturally: “{phrase}”\n\nRecord audio using a device or the Home Assistant companion app, then upload or select the WAV file from Home Assistant media. {accepted} samples have been accepted.", "data": {"sample": "WAV recording", "finish_enrollment": "Finish after this sample"}, "data_description": {"finish_enrollment": "At least five samples are enough; leave off to record the final suggested phrase."}},
