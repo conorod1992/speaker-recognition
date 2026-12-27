@@ -35,9 +35,13 @@ def test_selected_user_enrollment_status_is_explicit() -> None:
     ).read_text(encoding="utf-8")
 
     assert "✓ Voice profile active" in panel
-    assert "of ${minimum} recordings ready" in panel
+    settings = (ROOT / "www" / "speaker-recognition-settings-panel.js").read_text(encoding="utf-8")
+    assert "of ${minimum} recordings ready" in settings
+    assert "Voice profile paused" in panel
+    assert "Checking voice profile status" in panel
     assert "Record at least ${minimum} of the ${total} phrases below" in panel
-    assert "existing profile keeps working until the update is ready" in panel
+    assert "Voice matching may pause during the update" in panel
+    assert "keeps working until the update" not in panel
     assert "Retraining existing profile" not in panel
 
 
@@ -75,7 +79,9 @@ def test_interactive_enrollment_reuses_transactional_profile_update() -> None:
     assert "CONF_PENDING_ENROLLMENT" not in websocket_source
     assert "async_update_entry(entry, options=options)" in websocket_source
     assert "async_apply_enrollment_update" in init_source
-    assert 'await async_consume_committed_drafts(hass, voice_samples)' in init_source
+    assert "committed = _confirmed_rows(recognition, voice_samples)" in init_source
+    assert "await async_consume_committed_drafts(hass, committed)" in init_source
+    assert "async_consume_committed_drafts(hass, voice_samples)" not in init_source
 
 
 def test_retake_cleans_the_superseded_staged_media_file() -> None:
@@ -83,9 +89,9 @@ def test_retake_cleans_the_superseded_staged_media_file() -> None:
     enrollment_source = (ROOT / "enrollment.py").read_text(encoding="utf-8")
 
     assert "previous = staged.get(sample_index)" in enrollment_source
-    assert "_managed_media_path, hass, previous_media_id" in enrollment_source
-    assert "previous_path != absolute_path" in enrollment_source
-    assert "_delete_paths, [previous_path]" in enrollment_source
+    assert 'discard=[previous["media_content_id"]]' in enrollment_source
+    assert 'await async_retry_deletions(hass, "enrollment_draft_store")' in enrollment_source
+    assert "pending - _active_media_ids(hass)" in enrollment_source
 
 
 def test_enrollment_sample_bounds_follow_the_phrase_catalogue() -> None:
@@ -115,7 +121,8 @@ def test_panel_advances_to_the_next_incomplete_phrase() -> None:
     panel = (ROOT / "www" / "speaker-recognition-panel.js").read_text(encoding="utf-8")
 
     assert "_nextIncompleteSample(afterIndex = -1)" in panel
-    assert "new Set(this._stagedIndexes())" in panel
+    assert "new Set(this._readyIndexes())" in panel
+    assert "this._stagedIndexes().filter(index => !unavailable.includes(index))" in panel
     assert "this._sampleIndex = this._nextIncompleteSample(savedIndex)" in panel
     assert "this._sampleIndex = this._nextIncompleteSample(index)" in panel
     assert "Math.min(staged.length" not in panel
@@ -146,4 +153,5 @@ def test_orphaned_media_cleanup_excludes_referenced_recordings() -> None:
     assert "_ORPHAN_GRACE_SECONDS = 24 * 60 * 60" in enrollment
     assert "pending_promotions(hass)" in enrollment
     assert "resolved not in referenced" in enrollment
-    assert "async_cleanup_orphaned_samples(hass, voice_samples)" in integration
+    assert "retained = [*voice_samples, *committed]" in integration
+    assert "async_cleanup_orphaned_samples(hass, retained)" in integration

@@ -192,3 +192,27 @@ def test_status_flag_excludes_invalid_trials_even_with_candidate() -> None:
     analysis = analyze_thresholds([failed] * 15, 0.70)
     assert analysis["labelled_count"] == 0
     assert analysis["recommended_threshold"] is None
+
+
+def test_replaying_stricter_policy_retains_original_ground_truth():
+    resident = dict(_record(.75, "correct"), similarity=.75, margin=.1)
+    guest = dict(_record(.8, "correct", accepted=False, identity_eligible=False), similarity=.8, margin=.02)
+    strict = analyze_thresholds([resident, guest], .55, {"min_similarity": .9, "min_margin": .05})
+    assert strict["current_metrics"]["missed_speakers"] == 1
+    assert strict["current_metrics"]["correct_rejection"] == 1
+    loose = analyze_thresholds([resident, guest], .55, {"min_similarity": .55, "min_margin": .01})
+    assert loose["current_metrics"]["correct_identity"] == 1
+    assert loose["current_metrics"]["guest_false_accepts"] == 1
+    assert guest["accepted"] is False and guest["user_id"] is None
+
+
+def test_replay_rejects_ties_and_excludes_incomplete_trials():
+    tie = dict(_record(.9, "correct"), similarity=.9, margin=0)
+    rows = [tie, _record(.75, "correct"), dict(tie, margin=None, all_scores={"a": .9, "b": .9})]
+    policy = {"min_similarity": .55, "min_margin": 0}
+    conversation = analyze_thresholds(rows, .55, policy)
+    assert conversation["labelled_count"] == 1
+    assert conversation["current_metrics"]["missed_speakers"] == 1
+    backend = CALIBRATION["analyze_backend_thresholds"](rows, policy)
+    assert backend["labelled_count"] == 1
+    assert backend["current_metrics"]["false_unknowns"] == 1

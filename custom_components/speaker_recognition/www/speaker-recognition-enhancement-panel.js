@@ -7,29 +7,66 @@ const originalRender = Panel.prototype._render;
 
 Panel.prototype._refresh = async function(silent = false) {
   await originalRefresh.call(this, silent);
+  if (!this.isConnected) return;
   const result = this._status && this._status.live_test_result;
   const sequence = result && result.utterance_sequence;
-  if (sequence && sequence !== this._enhancementSequence && !this._enhancementBusy) {
+  if (sequence !== this._enhancementSequence) {
+    if (!sequence) {
+      this._clearEnhancementPreview();
+      return;
+    }
     await this._loadEnhancementPreview(sequence);
   }
 };
 
-Panel.prototype._loadEnhancementPreview = async function(sequence) {
-  this._enhancementBusy = true;
-  this._enhancementError = "";
+Panel.prototype._clearEnhancementPreview = function(reason = "") {
+  this._enhancementRequest = null;
+  clearTimeout(this._enhancementExpiry);
+  this._enhancementSequence = reason ? this._status?.live_test_result?.utterance_sequence : null;
   this._enhancementPreview = null;
+  this._enhancementError = reason;
+  this._enhancementBusy = false;
+  for (const audio of this.shadowRoot.querySelectorAll(".audioCompare audio")) {
+    this._stopAudio(audio);
+  }
+};
+
+Panel.prototype._loadEnhancementPreview = async function(sequence) {
+  this._clearEnhancementPreview();
+  const request = this._enhancementRequest = {};
+  this._enhancementBusy = true;
   this._enhancementSequence = sequence;
   this._render();
   try {
-    this._enhancementPreview = await this._call({
+    const preview = await this._call({
       type: "speaker_recognition/enhancement_preview",
       utterance_sequence: sequence,
     });
+    if (request !== this._enhancementRequest || !this.isConnected ||
+        sequence !== this._status?.live_test_result?.utterance_sequence) return;
+    this._enhancementPreview = preview;
+    if (preview.expires_at) {
+      const deadline = Date.parse(preview.expires_at);
+      const expire = () => {
+        if (this._enhancementPreview !== preview) return;
+        const remaining = deadline - Date.now();
+        if (remaining > 0) {
+          this._enhancementExpiry = setTimeout(expire, Math.min(remaining, 2147483647));
+          return;
+        }
+        this._clearEnhancementPreview("This test recording has expired.");
+        this._render();
+      };
+      expire();
+    }
   } catch (err) {
-    this._enhancementError = this._errorText(err);
+    if (request === this._enhancementRequest) this._enhancementError = this._errorText(err);
   } finally {
-    this._enhancementBusy = false;
-    this._render();
+    if (request === this._enhancementRequest) {
+      this._enhancementRequest = null;
+      this._enhancementBusy = false;
+      this._render();
+    }
   }
 };
 
@@ -40,10 +77,10 @@ Panel.prototype._renderEnhancementMetric = function(label, metrics) {
 
 Panel.prototype._renderLiveResult = function(result) {
   let rendered = originalRenderLiveResult.call(this, result);
-  if (!result || !rendered) return rendered;
+  if (!result || !rendered || result.utterance_sequence !== this._enhancementSequence) return rendered;
 
   let comparison;
-  if (this._enhancementSequence !== result.utterance_sequence || this._enhancementBusy) {
+  if (this._enhancementBusy) {
     comparison = `<div class="result"><strong>Audio comparison</strong><p class="muted">Preparing original and basic DSP playback…</p></div>`;
   } else if (this._enhancementError) {
     comparison = `<div class="result"><strong>Audio comparison</strong><p class="muted">${this._escape(this._enhancementError)}</p></div>`;

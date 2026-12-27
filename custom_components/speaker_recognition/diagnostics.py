@@ -12,11 +12,29 @@ from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
-from .const import CONF_BACKEND_TOKEN, DOMAIN
+from .const import (
+    CONF_BACKEND_TOKEN,
+    CONF_BACKEND_URL,
+    CONF_CONVERSATION_ENTITY,
+    CONF_PENDING_ENROLLMENT,
+    CONF_SAMPLE,
+    CONF_SAMPLES,
+    CONF_SPEAKER_NOTE_TEMPLATE,
+    CONF_STT_ENTITY,
+    CONF_USER,
+    CONF_VOICE_SAMPLES,
+    DOMAIN,
+)
 from .correlation import CorrelatedRecognition
 from .telemetry import get_decision_history
 from .whisper import WhisperDetection, detect_whisper
 
+_PRIVATE_FIELDS = {
+    CONF_BACKEND_TOKEN, CONF_BACKEND_URL, "backend_token_url",
+    CONF_VOICE_SAMPLES, CONF_PENDING_ENROLLMENT, CONF_USER, "user_id",
+    CONF_SAMPLES, CONF_SAMPLE, "media_content_id", "profile_change",
+    CONF_SPEAKER_NOTE_TEMPLATE, CONF_CONVERSATION_ENTITY, CONF_STT_ENTITY,
+}
 _LIVE_TEST_TIMEOUT = 90.0
 _LOGGER = logging.getLogger(__name__)
 
@@ -46,10 +64,9 @@ async def async_get_config_entry_diagnostics(
     return {
         "entry": {
             "entry_id": entry.entry_id,
-            "title": entry.title,
             "state": entry.state.value,
-            "data": async_redact_data(dict(entry.data), {CONF_BACKEND_TOKEN}),
-            "options": async_redact_data(dict(entry.options), {CONF_BACKEND_TOKEN}),
+            "data": async_redact_data(dict(entry.data), _PRIVATE_FIELDS),
+            "options": async_redact_data(dict(entry.options), _PRIVATE_FIELDS),
         },
         "runtime": {
             "loaded": getattr(entry, "runtime_data", None) is not None,

@@ -14,7 +14,7 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
-include = ["speaker_recognition*"]
+include = ["speaker_recognition", "speaker_recognition.*"]
 
 [project.optional-dependencies]
 server = [

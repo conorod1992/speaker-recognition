@@ -501,15 +501,16 @@ def test_orphan_cleanup_keeps_referenced_recent_and_external_files(tmp_path) -> 
     root = tmp_path / "managed"
     speaker = root / "alice"
     speaker.mkdir(parents=True)
-    orphan = speaker / "orphan.wav"
-    retained = speaker / "retained.wav"
-    recent = speaker / "recent.wav"
+    orphan = speaker / "sample_1_123456789ab.wav"
+    personal = speaker / "family-voice-note.wav"
+    retained = speaker / "sample_3.wav"
+    recent = speaker / "sample_2_123456789ab.wav"
     external = tmp_path / "external"
     external.mkdir()
-    outside = external / "outside.wav"
-    for path in (orphan, retained, recent, outside):
+    outside = external / "sample_4.wav"
+    for path in (orphan, retained, recent, outside, personal):
         path.write_bytes(b"audio")
-    for path in (orphan, retained, outside):
+    for path in (orphan, retained, outside, personal):
         os.utime(path, (1, 1))
     (root / "linked-speaker").symlink_to(external, target_is_directory=True)
     assert _old_unreferenced_recordings([root], {retained.resolve()}, 2) == [orphan]

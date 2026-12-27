@@ -19,7 +19,7 @@ from homeassistant.components.conversation.chat_log import (
     UserContent,
     current_chat_log,
 )
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import (
     Context,
@@ -40,8 +40,9 @@ from homeassistant.helpers.intent import IntentResponse, IntentResponseErrorCode
 from homeassistant.helpers.template import Template
 from homeassistant.helpers.typing import UNDEFINED
 
+from .proxy import effective_proxy_source
 from .const import (
-    CONF_CONVERSATION_ENTITY,
+    ENTRY_TYPE_CONVERSATION,
     CONF_ENTRY_TYPE,
     CONF_MIN_CONFIDENCE,
     CONF_SPEAKER_NOTE_ENABLED,
@@ -110,9 +111,9 @@ async def async_setup_entry(
 ) -> None:
     """Set up Speaker Recognition Conversation platform via config entry."""
     registry = er.async_get(hass)
-    configured_conversation = config_entry.options.get(
-        CONF_CONVERSATION_ENTITY, config_entry.data[CONF_CONVERSATION_ENTITY]
-    )
+    configured_conversation = effective_proxy_source(config_entry, ENTRY_TYPE_CONVERSATION)
+    if not configured_conversation:
+        return
     conversation_entity_id = str(configured_conversation)
     entity_id = er.async_validate_entity_id(registry, conversation_entity_id)
 
@@ -293,6 +294,24 @@ class SpeakerRecognitionConversationEntity(
                 response=response,
                 conversation_id=user_input.conversation_id,
             )
+        if speaker_data is not None and speaker_data.enrollment_session_id:
+            try:
+                captured = await async_capture_satellite_sample(
+                    self.hass, user_input.satellite_id, speaker_data.utterance_sequence,
+                    speaker_data.enrollment_session_id,
+                )
+            except (ValueError, OSError) as exc:
+                _LOGGER.warning("Unable to stage satellite sample (%s)", type(exc).__name__)
+                captured = False
+            if captured:
+                response = IntentResponse(language=user_input.language)
+                response.async_set_speech("Voice sample recorded.")
+                return ConversationResult(
+                    response=response, conversation_id=user_input.conversation_id,
+                )
+            # Mismatched sources remain ordinary commands. Do not retain
+            # provisional enrollment material as a review decision.
+            speaker_data = None
         if speaker_data is not None:
             min_confidence = self.min_confidence
             identity_eligible = bool(
@@ -306,40 +325,26 @@ class SpeakerRecognitionConversationEntity(
                 )
                 if recognized_user is None:
                     identity_eligible = False
-                    _LOGGER.warning(
-                        "Ignoring speaker recognition for deleted Home Assistant user_id=%s",
-                        speaker_data.user_id,
-                    )
+                    _LOGGER.debug("Ignoring speaker recognition for deleted user")
                 elif recognized_user.system_generated:
                     identity_eligible = False
-                    _LOGGER.warning(
-                        "Ignoring speaker recognition for system-generated Home Assistant user_id=%s",
-                        speaker_data.user_id,
-                    )
+                    _LOGGER.debug("Ignoring speaker recognition for system-generated user")
                 elif not recognized_user.is_active:
                     identity_eligible = False
-                    _LOGGER.warning(
-                        "Ignoring speaker recognition for inactive Home Assistant user_id=%s",
-                        speaker_data.user_id,
-                    )
+                    _LOGGER.debug("Ignoring speaker recognition for inactive user")
 
-            audio_cache = self.hass.data.setdefault(DOMAIN, {}).setdefault(
-                "utterance_audio", {}
-            )
-            cached_audio = audio_cache.pop(speaker_data.utterance_sequence, None)
-            if cached_audio is not None:
-                pcm_audio, sample_rate = cached_audio
-                if await async_capture_satellite_sample(
-                    self.hass,
-                    user_input.satellite_id,
-                    pcm_audio,
-                    sample_rate,
-                ):
-                    response = IntentResponse(language=user_input.language)
-                    response.async_set_speech("Voice sample recorded.")
-                    return ConversationResult(
-                        response=response,
-                        conversation_id=user_input.conversation_id,
+            if identity_eligible and speaker_data.profile_signature:
+                runtime = getattr(self._main_entry, "runtime_data", None)
+                if (self._main_entry.state is not ConfigEntryState.LOADED
+                        or not isinstance(runtime, SpeakerRecognition)):
+                    identity_eligible = False
+                else:
+                    active = await runtime._eligible_users()
+                    identity_eligible = (
+                        runtime is getattr(self._main_entry, "runtime_data", None)
+                        and speaker_data.user_id in active
+                        and runtime.profile_signature(active & runtime.enrolled_users)
+                        == speaker_data.profile_signature
                     )
 
             history = get_decision_history(self.hass)
@@ -349,45 +354,25 @@ class SpeakerRecognitionConversationEntity(
                     user_input.satellite_id,
                     threshold=min_confidence,
                     identity_eligible=identity_eligible,
+                    conversation_entry_id=self._config_entry.entry_id,
+                    identity_applied=identity_eligible if user_input.context.user_id is None else None,
                 )
+            self.hass.data.setdefault(DOMAIN, {}).get("utterance_audio", {}).pop(
+                speaker_data.utterance_sequence, None
+            )
 
             if identity_eligible:
                 if user_input.context.user_id is None:
-                    _LOGGER.info(
-                        "Enriching correlated conversation turn: "
-                        "recognized_user_id=%s confidence=%.3f utterance=%d "
-                        "stt_entity_id=%s device_id=%s satellite_id=%s",
-                        speaker_data.user_id,
-                        speaker_data.confidence,
-                        speaker_data.utterance_sequence,
-                        speaker_data.stt_entity_id,
-                        user_input.device_id,
-                        user_input.satellite_id,
-                    )
-
+                    _LOGGER.debug("Applying speaker identity to unauthenticated turn")
                     enriched_user_id = speaker_data.user_id
                     enriched_context = Context(
                         user_id=speaker_data.user_id,
                         parent_id=user_input.context.parent_id,
                         id=user_input.context.id,
                     )
-                    user_input = ConversationInput(
-                        text=user_input.text,
-                        context=enriched_context,
-                        conversation_id=user_input.conversation_id,
-                        device_id=user_input.device_id,
-                        satellite_id=user_input.satellite_id,
-                        language=user_input.language,
-                        agent_id=user_input.agent_id,
-                        extra_system_prompt=user_input.extra_system_prompt,
-                    )
+                    user_input = replace(user_input, context=enriched_context)
                 elif user_input.context.user_id != speaker_data.user_id:
-                    _LOGGER.debug(
-                        "Keeping existing Home Assistant user_id=%s instead of "
-                        "correlated speaker recognition user_id=%s",
-                        user_input.context.user_id,
-                        speaker_data.user_id,
-                    )
+                    _LOGGER.debug("Keeping existing Home Assistant user context")
             else:
                 _LOGGER.debug(
                     "Correlated speaker decision not eligible for identity: "
@@ -441,7 +426,7 @@ class SpeakerRecognitionConversationEntity(
             )
         except TemplateError as err:
             # The turn matters more than the note.
-            _LOGGER.warning("Could not render the speaker note: %s", err)
+            _LOGGER.warning("Could not render the speaker note (%s)", type(err).__name__)
             return user_input
 
         if not (note := note.strip()):

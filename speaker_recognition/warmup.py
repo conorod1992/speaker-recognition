@@ -49,7 +49,12 @@ def warm_engine(engine: Any) -> WarmupStatus:
                 raise AttributeError("embedding engine does not expose an embedding method")
             raw_embedding = encoder.embed_utterance(waveform)
         embedding = np.asarray(raw_embedding, dtype=np.float32)
-        if embedding.ndim != 1 or embedding.size == 0 or not np.isfinite(embedding).all():
+        dimension = getattr(engine, "embedding_dimension", None)
+        if (
+            embedding.ndim != 1 or embedding.size == 0
+            or not np.isfinite(embedding).all() or not np.any(embedding)
+            or (dimension is not None and embedding.size != dimension)
+        ):
             raise ValueError("encoder returned an invalid warm-up embedding")
     except Exception as error:  # Warm-up failure must not make the service unusable.
         elapsed = perf_counter() - started

@@ -14,7 +14,7 @@ def test_review_audio_is_separate_bounded_and_does_not_pollute_decision_schema()
     assert '_AUDIO_STORAGE_KEY = f"{DOMAIN}.decision_review_audio"' in source
     assert "_MAX_REVIEW_AUDIO = 10" in source
     assert "_MAX_REVIEW_AUDIO_SECONDS = 30" in source
-    assert "self._review_audio = self._review_audio[-_MAX_REVIEW_AUDIO:]" in source
+    assert "self._review_audio = self._review_audio[-self._retention.max_clips:]" in source
     assert "def review_recent" in source
     assert 'copy["has_audio"]' in source
     assert "pcm_base64" not in record_schema
@@ -64,7 +64,8 @@ def test_calibration_ui_defaults_to_listen_decide_and_hides_diagnostics() -> Non
     assert "speaker_recognition/review_dismiss" in source
     assert "speaker_recognition/review_dismiss_all" in source
     assert "Review the latest recognition results" in source
-    assert "newest 10 recordings can be played back" in source
+    assert "retention?.max_clips ?? 10" in source
+    assert "Audio retention is off" in source
 
 
 def test_review_header_actions_are_bound_after_the_header_is_rendered() -> None:

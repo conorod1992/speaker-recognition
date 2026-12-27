@@ -11,11 +11,29 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     this._calibrationBusy = false;
     this._showReviewed = false;
     this._reviewAudioUrls = new Map();
+    this._playbackExpiry = new Map();
+    this._playbackGeneration = 0;
+  }
+
+  _releasePlayback(id) {
+    for (const audio of this.shadowRoot.querySelectorAll("audio[data-review-audio]")) {
+      if (audio.dataset.reviewAudio === id) this._stopAudio(audio);
+    }
+    const url = this._reviewAudioUrls.get(id);
+    if (url) URL.revokeObjectURL(url);
+    this._reviewAudioUrls.delete(id);
+    clearTimeout(this._playbackExpiry.get(id));
+    this._playbackExpiry.delete(id);
+  }
+
+  _clearReviewPlayback() {
+    this._playbackGeneration++;
+    for (const id of this._reviewAudioUrls.keys()) this._releasePlayback(id);
+    this._clearEnhancementPreview?.();
   }
 
   disconnectedCallback() {
-    for (const url of this._reviewAudioUrls.values()) URL.revokeObjectURL(url);
-    this._reviewAudioUrls.clear();
+    this._clearReviewPlayback();
     super.disconnectedCallback();
   }
 
@@ -24,12 +42,14 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     try {
       this._history = await this._call({ type: "speaker_recognition/review_decisions" });
       if (!silent) this._historyMessage = "";
-      const activeIds = new Set((this._history.decisions || []).map(item => item.decision_id));
-      for (const [decisionId, url] of this._reviewAudioUrls.entries()) {
-        if (!activeIds.has(decisionId)) {
-          URL.revokeObjectURL(url);
-          this._reviewAudioUrls.delete(decisionId);
-        }
+      const activeIds = new Set((this._history.decisions || []).filter(item => item.has_audio).map(item => item.decision_id));
+      for (const decisionId of this._reviewAudioUrls.keys()) {
+        if (!activeIds.has(decisionId)) this._releasePlayback(decisionId);
+      }
+      if ((this._enhancementPreview || this._enhancementBusy) &&
+          !this._history.decisions?.some(row => row.has_audio &&
+            row.utterance_sequence === this._enhancementSequence)) {
+        this._clearEnhancementPreview?.("This test recording is no longer available.");
       }
     } catch (err) {
       this._historyMessage = this._errorText(err);
@@ -154,14 +174,30 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     let url = this._reviewAudioUrls.get(decisionId);
     if (!url) {
       try {
+        const generation = this._playbackGeneration;
         const clip = await this._call({
           type: "speaker_recognition/decision_audio",
           decision_id: decisionId,
         });
+        if (generation !== this._playbackGeneration || !this.isConnected) return;
+        const item = this._history?.decisions?.find(row => row.decision_id === decisionId);
+        if (!item?.has_audio) return;
+        const remaining = clip.expires_at ? Date.parse(clip.expires_at) - Date.now() : 60000;
+        if (!(remaining > 0)) {
+          item.has_audio = false;
+          this._render();
+          return;
+        }
         const sampleRate = Number(clip.sample_rate || 0);
         if (!sampleRate || !clip.pcm_base64) throw new Error("The saved clip is invalid");
         url = this._reviewWavUrl(this._base64ToBytes(clip.pcm_base64), sampleRate);
+        this._releasePlayback(decisionId);
         this._reviewAudioUrls.set(decisionId, url);
+        this._playbackExpiry.set(decisionId, setTimeout(() => {
+          this._releasePlayback(decisionId);
+          if (remaining <= 60000 && clip.expires_at) item.has_audio = false;
+          this._render();
+        }, Math.max(0, Math.min(60000, remaining))));
         this._render();
       } catch (err) {
         this._historyMessage = this._errorText(err);
@@ -257,10 +293,29 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     }).join("");
   }
 
+  _forgetDismissedReviews(decisionId = null) {
+    // The following history request may fail after the server has already
+    // deleted the recordings. Release local players as soon as it confirms.
+    this._playbackGeneration++;
+    const rows = this._history?.decisions || [];
+    const keep = row => decisionId == null ? !!row.feedback : row.decision_id !== decisionId;
+    for (const row of rows) {
+      if (keep(row)) continue;
+      this._releasePlayback(row.decision_id);
+      this._feedbackSelections.delete(row.decision_id);
+      if (row.utterance_sequence != null && row.utterance_sequence === this._enhancementSequence) {
+        this._clearEnhancementPreview?.("This test recording was removed.");
+      }
+    }
+    if (this._history) this._history.decisions = rows.filter(keep);
+    this._render();
+  }
+
   async _dismissReview(decisionId) {
     try {
       await this._call({ type: "speaker_recognition/review_dismiss", decision_id: decisionId });
       this._historyMessage = "Recognition result ignored.";
+      this._forgetDismissedReviews(decisionId);
       await this._refreshHistory(true);
     } catch (err) {
       this._historyMessage = this._errorText(err);
@@ -276,6 +331,7 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
       this._historyMessage = count
         ? `${count} recognition result${count === 1 ? "" : "s"} ignored.`
         : "No pending recognition results to ignore.";
+      this._forgetDismissedReviews();
       await this._refreshHistory(true);
     } catch (err) {
       this._historyMessage = this._errorText(err);
@@ -307,26 +363,55 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
 
   _renderEnrollmentStatus() {
     if (!this._status || !this._userId) return "";
-    const enrolled = (this._status.enrolled_users || []).includes(this._userId);
-    const staged = this._stagedIndexes();
+    const configured = (this._status.enrolled_users || []).includes(this._userId);
+    const enrolled = configured && this._status.backend_loaded !== false &&
+      (this._status.backend_profiles || this._status.enrolled_users || []).includes(this._userId) &&
+      !this._status.profile_conflicts?.[this._userId];
+    const updating = this._trainingBlocked() &&
+      (!this._status.training_status?.user_id || this._status.training_status.user_id === this._userId);
+    const label = updating ? "Checking voice profile status" : enrolled ? "✓ Voice profile active" :
+      configured ? "Voice profile paused" : "No voice profile yet";
+    const title = `<strong class="profileChip${enrolled && !updating ? " ready" : ""}">${label}</strong>`;
+    const staged = this._readyIndexes();
+    const unavailable = this._unavailableIndexes().length > 0;
+    const needsRetake = this._stagedIndexes().length > staged.length;
+    if (this._replacementIndex != null) {
+      const replacement = unavailable ? "The replacement recording is unavailable." :
+        needsRetake ? "Retake the replacement with clearer speech." :
+        staged.includes(0) ? "Replacement saved as a draft. Train to apply this one change." :
+        "Record or import one replacement.";
+      return `<div class="result" id="selectedEnrollmentStatus">
+        ${title}
+        <p>Recording ${Number(this._replacementIndex) + 1} · ${replacement}</p>
+      </div>`;
+    }
     const minimum = Number(this._status.minimum_samples || 5);
     const total = (this._status.phrases || []).length;
     const remaining = Math.max(0, minimum - staged.length);
     const ready = staged.length >= minimum;
     let guidance;
-    if (ready) {
-      guidance = `Ready to ${enrolled ? "update" : "create"} this voice profile.`;
+    if (updating) {
+      guidance = "Your draft can be resumed once the backend confirms the result.";
+    } else if (unavailable || this._status.unavailable_promotions?.includes(this._userId)) {
+      guidance = "Some saved recordings are unavailable. Check the message below.";
+    } else if (needsRetake) {
+      guidance = "Retake the marked phrases with clearer speech before training.";
+    } else if (this._trainingBlocked()) {
+      guidance = "Wait for the other profile update to finish.";
+    } else if (ready) {
+      guidance = `Ready to ${configured ? "update" : "create"} this voice profile.`;
     } else if (staged.length) {
       guidance = `${remaining} more recording${remaining === 1 ? "" : "s"} needed.`;
+    } else if (configured && !enrolled) {
+      guidance = "Check the profile and backend status below before retraining.";
     } else {
       guidance = enrolled
-        ? `Your voice profile is active. Record at least ${minimum} of the ${total} phrases below if you want to replace it.`
+        ? `${this._status.versioned_profiles && this._status.profile_clips?.[this._userId]?.length ? "Replace one recording or record" : "Record"} at least ${minimum} of the ${total} phrases to retrain.`
         : `Record at least ${minimum} of the ${total} phrases below to create a voice profile.`;
     }
     return `<div class="result" id="selectedEnrollmentStatus">
-      <strong>${enrolled ? "✓ Voice profile active" : "No voice profile yet"}</strong>
-      <p>${staged.length} of ${minimum} recordings ready</p>
-      <p class="muted">${guidance}${enrolled && staged.length ? " Your existing profile keeps working until the update is ready." : ""}</p>
+      ${title}
+      <p class="muted">${guidance}${enrolled && staged.length ? " Keep these recordings until training is confirmed. Voice matching may pause during the update." : ""}</p>
     </div>`;
   }
 
@@ -342,6 +427,8 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     };
     const recoveries = analysis.potential_recoveries;
     return `<p>${analysis.labelled_count} usable reviews · ${evidence.unenrolled_count} unenrolled-speaker trials</p>
+      ${analysis.backend_policy ? `<p class="muted">Scored with current similarity ${Number(analysis.backend_policy.min_similarity).toFixed(2)} and margin ${Number(analysis.backend_policy.min_margin).toFixed(2)}.</p>` : ""}
+      ${analysis.excluded_count ? `<p class="muted">${Number(analysis.excluded_count)} reviews excluded because the scores, profiles, engine or proxy are no longer comparable.</p>` : ""}
       ${evidence.validation_count ? `<p class="muted">Validation: ${evidence.validation_known} enrolled and ${evidence.validation_unenrolled} unenrolled trials from later recording days.</p>` : ""}
       ${guidance[evidence.status] ? `<p class="muted">${guidance[evidence.status]}</p>` : ""}
       ${evidence.unenrolled_count === 0 ? '<p>False accepts are unmeasured. Reviewing your own commands is enough to diagnose missed matches.</p>' : ""}
@@ -386,7 +473,7 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     this._calibrationBusy = true;
     this._render();
     try {
-      await this._call({ type: "speaker_recognition/apply_recommended_backend_thresholds", entry_id: backend.entry_id });
+      await this._call({ type: "speaker_recognition/apply_recommended_backend_thresholds", entry_id: backend.entry_id, analysis_id: this._calibration.analysis_id });
       this._calibrationMessage = "Recognition settings updated using your reviewed results.";
       await this._refreshHistory(true);
     } catch (err) {
@@ -395,6 +482,41 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
       this._calibrationBusy = false;
       this._render();
     }
+  }
+
+  _renderObservedResults() {
+    const data = this._calibration?.observed;
+    if (!data?.turns) return "";
+    const rate = value => {
+      if (!value?.total) return "No examples";
+      const percent = n => (100 * Number(n)).toFixed(1) + "%";
+      return `${Number(value.events)} of ${Number(value.total)} <span class="muted">(${percent(value.lower)}–${percent(value.upper)})</span>`;
+    };
+    const rows = [
+      ["Unenrolled speakers accepted", "guest_accepts"],
+      ["Wrong resident", "wrong_residents"],
+      ["Resident missed", "resident_misses"],
+    ].map(([label, key]) => `<tr><th scope="row">${label}</th><td data-label="Backend recognition">${rate(data.recognition[key])}</td><td data-label="Voice identity applied in Assist">${rate(data.application[key])}</td></tr>`).join("");
+    const delays = data.latency.map(item => {
+      const name = this._hass?.states?.[item.source]?.attributes?.friendly_name || item.source;
+      return `<tr><th scope="row">${this._escape(name)}</th><td data-label="Turns">${Number(item.count)}</td><td data-label="Median">${Number(item.p50_ms)} ms</td><td data-label="95th percentile">${Number(item.p95_ms)} ms</td></tr>`;
+    }).join("");
+    return `<details id="observedAssist">
+      <summary>Observed performance over ${Number(data.turns)} Assist turns</summary>
+      <p>Timeouts ${rate(data.timeouts)} · Insufficient speech ${rate(data.insufficient_speech)} · Other unavailable results ${rate(data.unavailable)}</p>
+      <p>Paired shadow results ${rate(data.shadow_coverage)}. The total includes skipped turns and periods when the experimental engine was off.</p>
+      <div style="overflow-x:auto">
+        <table><caption>Reviewed, evaluated turns</caption>
+          <thead><tr><th scope="col">Outcome</th><th scope="col">Backend recognition</th><th scope="col">Voice identity applied in Assist</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+      <p class="muted">Assist counts anonymous conversations with a recorded outcome. These are past results across settings and profiles. The 95% Wilson intervals describe this sample. Selected reviews may not represent everyday use.</p>
+      ${delays ? `<div style="overflow-x:auto"><table><caption>Added Assist delay</caption>
+        <thead><tr><th scope="col">Satellite or STT source</th><th scope="col">Turns</th><th scope="col">Median</th><th scope="col">95th percentile</th></tr></thead>
+        <tbody>${delays}</tbody>
+      </table></div>` : ""}
+    </details>`;
   }
 
   _renderCalibrationCard() {
@@ -407,10 +529,11 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
       return `<div class="card" id="calibrationGuidanceCard">
         <h2>Improve accuracy</h2>
         <p class="muted">Review real recognition results and Speaker Recognition can suggest settings based on how it performs in your home.</p>
+        ${this._renderObservedResults()}
         ${this._renderBackendCalibration()}
         ${this._calibrationMessage ? `<div class="message">${this._escape(this._calibrationMessage)}</div>` : ""}
         <p><strong>${labelled} recent result${labelled === 1 ? "" : "s"} reviewed</strong></p>
-        <p class="muted">The latest 10 recordings can be played back. Your earlier answers can still help future recommendations.</p>
+        <p class="muted">Playback follows your review audio settings. Earlier answers can still inform recommendations.</p>
       </div>`;
     }
 
@@ -449,6 +572,7 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     return `<div class="card" id="calibrationGuidanceCard">
       <h2>Improve accuracy</h2>
       <p class="muted">Review real recognition results and apply recommendations only when you want to.</p>
+      ${this._renderObservedResults()}
       ${this._renderBackendCalibration()}
       ${entries.length > 1 ? `<label for="calibrationEntrySelect">Conversation setup</label><select id="calibrationEntrySelect">${options}</select>` : ""}
       ${this._calibrationMessage ? `<div class="message">${this._escape(this._calibrationMessage)}</div>` : ""}
@@ -466,6 +590,7 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
       await this._call({
         type: "speaker_recognition/apply_recommended_threshold",
         entry_id: entry.entry_id,
+        analysis_id: this._calibration.analysis_id,
       });
       this._calibrationMessage = `Identity setting updated.`;
       await this._refreshCalibration(true);
@@ -482,6 +607,20 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     const style = document.createElement("style");
     style.id = "calibration-review-style";
     style.textContent = `
+      #observedAssist { margin-block:14px; }
+      #observedAssist summary { cursor:pointer; }
+      #observedAssist table { width:100%; text-align:start; border-collapse:collapse; }
+      #observedAssist th, #observedAssist td { padding:8px; text-align:start; border-bottom:1px solid var(--divider-color); }
+      #observedAssist caption { font-weight:600; text-align:start; padding-block:8px; }
+      #observedAssist th { overflow-wrap:anywhere; }
+      @media (max-width: 580px) {
+        #observedAssist :is(table, caption, tbody, tr, th, td) { display:block; }
+        #observedAssist thead { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+        #observedAssist tr { margin-bottom:12px; }
+        #observedAssist th { background:var(--secondary-background-color); }
+        #observedAssist td { padding-block:6px; }
+        #observedAssist td::before { content:attr(data-label); display:block; font-size:.875rem; color:var(--secondary-text-color); }
+      }
       .reviewDecision { padding:14px 0; }
       .reviewDecisionTop { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; }
       .decisionTime { margin-left:9px; color:var(--secondary-text-color); font-size:.88rem; font-weight:400; }
@@ -519,7 +658,12 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
         heading.insertAdjacentElement("afterend", actions);
       }
       const intro = reviewCard.querySelector("h2 + p.muted");
-      if (intro) intro.textContent = "Review the latest recognition results. The newest 10 recordings can be played back; older answers can still help recommendations.";
+      if (intro) {
+        const retention = this._history?.retention;
+        intro.textContent = retention?.enabled === false
+          ? "Review the latest recognition results. Audio retention is off. You can still label decisions."
+          : `Review the latest recognition results. Up to ${Number(retention?.max_clips ?? 10)} recordings can be played back. Older labels still help recommendations.`;
+      }
 
     }
 

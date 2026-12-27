@@ -37,6 +37,8 @@ class StatefulBackend:
         self.port = 0
         self.enrolled_users = set(enrolled_users or set())
         self.fail_training = False
+        self.versioned = False
+        self.revisions = {user: "a" * 32 for user in self.enrolled_users}
         self.requests: list[tuple[str, dict[str, Any] | None]] = []
         self._runner: web.AppRunner | None = None
 
@@ -45,10 +47,18 @@ class StatefulBackend:
         return f"http://127.0.0.1:{self.port}"
 
     async def start(self) -> None:
-        app = web.Application()
+        @web.middleware
+        async def close_connection(request, handler):
+            # Do not keep an idle test-server socket alive past fixture teardown.
+            response = await handler(request)
+            response.force_close()
+            return response
+
+        app = web.Application(middlewares=[close_connection])
         app.router.add_get("/health", self._health)
         app.router.add_post("/train", self._train)
         app.router.add_post("/profiles/sync", self._sync)
+        app.router.add_post("/enrollment/quality", self._unsupported_preview)
         self._runner = web.AppRunner(app)
         await self._runner.setup()
         site = web.TCPSite(self._runner, "127.0.0.1", 0)
@@ -62,6 +72,12 @@ class StatefulBackend:
             await self._runner.cleanup()
             self._runner = None
 
+    async def _unsupported_preview(self, request: web.Request) -> web.Response:
+        # Model a server without previews. Drain its PCM request here so
+        # aiohttp never has to finish reading it after fixture teardown.
+        await request.release()
+        return web.json_response({}, status=404)
+
     async def _health(self, request: web.Request) -> web.Response:
         self.requests.append(("GET /health", None))
         return web.json_response(
@@ -70,6 +86,7 @@ class StatefulBackend:
                 "trained": bool(self.enrolled_users),
                 "enrolled_users": sorted(self.enrolled_users),
                 "encoder_ready": True,
+                **({"profile_protocol": 1, "profile_revisions": self.revisions} if self.versioned else {}),
                 "warmup_error": None,
             }
         )
@@ -78,7 +95,7 @@ class StatefulBackend:
         payload = await request.json()
         self.requests.append(("POST /train", payload))
         if self.fail_training:
-            return web.json_response({"error": "training failed"}, status=500)
+            return web.json_response({"error": "training failed"}, status=400 if self.versioned else 500)
 
         models = payload.get("voice_samples", [])
         counts = Counter(
@@ -87,11 +104,19 @@ class StatefulBackend:
             if isinstance(item, dict) and isinstance(item.get("user"), str)
         )
         trained_users = sorted(counts)
+        if self.versioned:
+            assert len(trained_users) == 1
+            user = trained_users[0]
+            transaction = payload["transaction"]
+            if transaction["expected_revision"] != self.revisions.get(user):
+                return web.json_response({}, status=409)
+            self.revisions[user] = transaction["operation_id"]
         self.enrolled_users.update(trained_users)
         return web.json_response(
             {
                 "trained_users": trained_users,
                 "accepted_samples": dict(counts),
+                "profile_revisions": {u: self.revisions[u] for u in trained_users} if self.versioned else {},
             }
         )
 
@@ -100,6 +125,10 @@ class StatefulBackend:
         self.requests.append(("POST /profiles/sync", payload))
         desired = set(payload.get("desired_users", []))
         removed = sorted(self.enrolled_users - desired)
+        if self.versioned:
+            assert all(payload["remove_revisions"].get(u) == self.revisions[u] for u in removed)
+            for user in removed:
+                self.revisions.pop(user)
         self.enrolled_users.intersection_update(desired)
         return web.json_response(
             {
@@ -419,7 +448,7 @@ async def test_successful_retraining_deletes_superseded_managed_media(
     user = await hass.auth.async_create_user("Alice")
     media_root = tmp_path / "media"
     hass.config.media_dirs = {"local": str(media_root)}
-    old_path = media_root / "speaker_recognition_enrollment" / user.id / "old.wav"
+    old_path = media_root / "speaker_recognition_enrollment" / user.id / "sample_1.wav"
     _write_wav(old_path)
     old = {
         CONF_USER: user.id,
@@ -427,7 +456,7 @@ async def test_successful_retraining_deletes_superseded_managed_media(
             {
                 "media_content_id": (
                     f"media-source://media_source/local/"
-                    f"speaker_recognition_enrollment/{user.id}/old.wav"
+                    f"speaker_recognition_enrollment/{user.id}/sample_1.wav"
                 )
             }
         ],
@@ -505,3 +534,68 @@ async def test_retraining_never_deletes_unrelated_media(
         assert unrelated_path.exists()
     finally:
         await backend.stop()
+
+
+@pytest.mark.asyncio
+async def test_native_password_selector_and_origin_binding(hass):
+    from custom_components.speaker_recognition.const import effective_backend_token
+
+    entry = _main_entry("https://voice.invalid", [], token="private-token")
+    entry.add_to_hass(hass)
+    for address, password, clear, expected in (
+        ("https://voice.invalid:443", "", False, "private-token"),
+        ("http://voice.invalid", "", False, ""),
+        ("http://new.invalid", "replacement", False, "replacement"),
+        ("http://new.invalid", "", True, ""),
+    ):
+        result = await _start_options_flow(hass, entry)
+        form = await hass.config_entries.options.async_configure(
+            result["flow_id"], {"next_step_id": "main_options"}
+        )
+        key, field = next((key, selector) for key, selector in form["data_schema"].schema.items()
+                          if key.schema == CONF_BACKEND_TOKEN)
+        assert key.default() == ""
+        assert field.config["type"] == "password"
+        saved = await hass.config_entries.options.async_configure(form["flow_id"], {
+            CONF_BACKEND_URL: address, CONF_BACKEND_TOKEN: password, "clear_backend_token": clear,
+        })
+        assert saved["type"] is FlowResultType.CREATE_ENTRY
+        assert effective_backend_token(entry.data, entry.options) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step", ["main_options", "enrollment_complete"])
+async def test_native_options_keep_the_form_open_during_a_profile_commit(
+    hass, tmp_path, step,
+):
+    """The user can retry the same form after the other transaction completes."""
+    alice = await hass.auth.async_create_user("Alice")
+    entry = _main_entry("http://backend.invalid", [_enrollment(alice.id, "old")])
+    entry.add_to_hass(hass)
+    initial = entry.options
+    waiter = hass.loop.create_future()
+    hass.data.setdefault(DOMAIN, {})["enrollment_commit_waiters"] = {alice.id: waiter}
+    try:
+        if step == "main_options":
+            flow = await _start_options_flow(hass, entry)
+            flow = await hass.config_entries.options.async_configure(
+                flow["flow_id"], {"next_step_id": "main_options"}
+            )
+            submit = {CONF_BACKEND_URL: "http://new.invalid"}
+            result = await hass.config_entries.options.async_configure(flow["flow_id"], submit)
+        else:
+            wav = tmp_path / "new.wav"
+            _write_wav(wav)
+            submit = {}
+            result = await _complete_five_sample_enrollment(
+                hass, await _open_options_enrollment(hass, entry), alice.id, wav, "new"
+            )
+        assert result["type"] is FlowResultType.FORM
+        assert result["step_id"] == step
+        assert result["errors"]["base"] == "profile_busy"
+        assert entry.options == initial
+    finally:
+        waiter.cancel()
+    saved = await hass.config_entries.options.async_configure(result["flow_id"], submit)
+    assert saved["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options != initial

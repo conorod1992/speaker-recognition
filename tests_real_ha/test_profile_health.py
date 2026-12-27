@@ -3,7 +3,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from tests_real_ha.test_promoted_samples import promotion_environment  # noqa: F401
+from tests_real_ha.test_promoted_samples import _promotion_environment  # noqa: F401
 
 
 @pytest.mark.asyncio

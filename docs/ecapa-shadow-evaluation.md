@@ -13,14 +13,20 @@ For Docker Compose, set `SHADOW_ENGINE=ecapa_tdnn` before starting the service.
 - Resemblyzer remains the authoritative `/recognize` engine.
 - ECAPA uses separate persisted profiles under `embeddings/shadow/ecapa_tdnn`.
 - Existing enrollment WAVs are reused to build shadow profiles; users do not need to re-enroll.
-- Missing/outdated shadow profiles are rebuilt in a background Home Assistant task.
+- HA rebuilds missing or outdated paired profiles in the background. Versioned training checks the authoritative revision before using the recordings. A different unpaired copy is left untouched.
+- Removing a paired voice also schedules cleanup of its experimental profile. If the shadow engine was disabled, enable the same engine and reload HA to finish cleanup.
 - ECAPA scoring runs after the normal Assist recognition event in a separate task and does not delay the Assist response.
 - Shadow download/training/scoring failures are best-effort and do not make `/health` unhealthy or remove authoritative profiles.
 - No audio or transcript is added to decision history. Only engine ID, per-user scores, margins, and timing are persisted alongside the existing labelled turn.
 
 ## Evaluate results
 
-Open **Speaker Recognition → Evaluation** in the Home Assistant sidebar panel. The page shows whether ECAPA is disabled, preparing profiles, collecting evidence, or has sufficient evidence; how many labelled decisions have paired Resemblyzer/ECAPA scores; paired-data coverage; and the two engines side by side.
+The standard sidebar shows observed Assist latency and shadow coverage under
+**Improve accuracy**. The optional maintainer evaluation panel adds live
+paired trials. It is not loaded by the regular sidebar. The admin
+`speaker_recognition/shadow_comparison` command evaluates historical labels.
+Unpaired turns, unavailable results and mismatched rosters reduce coverage.
+Only matching pairs from a single profile revision set can be compared.
 
 The comparison reports correct decisions, wrong-speaker/false accepts, false unknowns, a weighted error score, independently optimized similarity and margin thresholds, and median backend processing time. Results are shown as preliminary until at least 15 paired labelled decisions have been collected. False identifications retain a 5x penalty relative to returning Unknown.
 

@@ -388,7 +388,8 @@ async def test_satellite_enrollment_on_early_return(
             "custom_components.speaker_recognition.enrollment_quality.schedule_quality_analysis"
         ),
     ):
-        result = await entity.async_process_audio_stream(_metadata(), incoming_stream())
+        with patch.object(enrollment, "_satellite_pipeline_task", return_value=asyncio.current_task()):
+            result = await entity.async_process_audio_stream(_metadata(), incoming_stream())
 
     assert result.result == state
     correlated = take_correlated_recognition()

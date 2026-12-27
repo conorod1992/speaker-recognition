@@ -246,3 +246,50 @@ def test_effective_backend_url_prefers_current_options() -> None:
         )
         == "http://current:8099"
     )
+
+
+@pytest.mark.parametrize("destination", [
+    "https://example.net", "https://server:8080", "http://server",
+    "https://user:pass@server", "file:///tmp", "https://server:70000",
+    "https://server?next=1", "http://server#fragment", "https://server:0",
+])
+def test_moved_or_invalid_backend_never_inherits_a_token(destination):
+    const = _load_integration_module("const.py")
+    old = {"backend_url": "https://server", "backend_token": "saved"}
+    assert not const.effective_backend_token(old, {"backend_url": destination})
+    options = const.backend_options(old, {}, destination)
+    assert not options["backend_token"]
+    assert not const.effective_backend_token(old, options)
+
+
+def test_same_origin_and_explicit_password_replacement():
+    const = _load_integration_module("const.py")
+    old = {"backend_url": "https://SERVER:443", "backend_token": "saved"}
+    options = const.backend_options(old, {}, "https://server/path")
+    assert const.effective_backend_token(old, options) == "saved"
+    options = const.backend_options(old, options, "http://[::1]:8099", "new")
+    assert const.effective_backend_token(old, options) == "new"
+    assert not const.effective_backend_token(old, {**options, "backend_url": "https://server"})
+    options = const.backend_options(old, options, "http://[::1]:8099", clear=True)
+    assert not const.effective_backend_token(old, options)
+
+
+@pytest.mark.asyncio
+async def test_second_profile_rejection_preserves_the_first_commit_and_defers_cleanup():
+    lifecycle = _load_integration_module("lifecycle.py")
+    original = [_sample(user, "old") for user in ("alice", "bob", "chris")]
+    updated = [_sample(user, "new") for user in ("alice", "bob", "david")]
+    recognition = _FakeRecognition(original, enrolled_users={"alice", "bob", "chris"})
+
+    async def train(users):
+        recognition.training_calls.append(users)
+        return users == {"alice"}
+
+    recognition.async_train = train
+    with pytest.raises(lifecycle.EnrollmentUpdateFailed) as raised:
+        await lifecycle.async_apply_enrollment_update(recognition, updated)
+    assert recognition.training_calls == [{"alice"}, {"bob"}]
+    assert raised.value.changed_users == {"bob", "david"}
+    assert raised.value.committed_users == {"alice"}
+    assert recognition.voice_samples == [updated[0], original[1], original[2]]
+    assert recognition.sync_calls == 0

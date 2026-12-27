@@ -172,15 +172,20 @@ Browser recording uses the normal browser microphone permission. Most browsers
 only expose microphone APIs in a secure context, normally **HTTPS** or
 `localhost`.
 
-If microphone access is unavailable, the panel explains this and you can use a
-compatible Assist satellite instead. The older local WAV selection flow in the
-integration options remains available as another fallback.
+**Import WAV** also works when the browser cannot access a microphone. You can
+play, use or test the imported recording. The integration options still support
+selecting existing local WAVs.
 
 ### Satellite enrollment
 
-Compatible Assist satellites can be prompted directly from the panel. The
-integration binds the capture to the selected satellite and exact Assist turn,
-so unrelated speech from another satellite is ignored.
+Wait for the selected Assist satellite to be idle, then prompt it from the
+panel. The integration checks the satellite and exact Assist turn. If transcription
+cannot establish the source, the Conversation proxy must confirm the same turn
+before HA saves any recording. Use both proxies on that satellite. On a failed,
+short or cancelled turn, select the same phrase and start a fresh capture. Use
+**Cancel capture** to stop waiting. A prompt expires after 90 seconds. It also
+ends if the satellite goes offline or stops listening before the proxy receives
+the turn.
 
 For useful training data, speak naturally rather than deliberately changing
 your voice. Recording conditions reasonably similar to normal Assist use are
@@ -190,10 +195,57 @@ usually preferable.
 
 In **Voices**, select the person and use **Replace one profile recording** to
 choose a recording to retake. Record or import a replacement, then select
-**Train with replacement**. You can also repeat the full enrollment.
+**Train with replacement**. The browser and satellite use the original
+guided phrase when it is available. You can also repeat the full enrollment.
 
-Retraining one Home Assistant user replaces only that user's voice profile.
-Other enrolled users are left unchanged.
+Retraining updates only the selected person. A duplicate warning means at least
+two clips have the same decoded audio. Use different takes for better coverage.
+After training, check how many recordings were used. Excluded numbers refer to
+the original list, including any unusable clips before them. If a single
+replacement fails the checks, the backend leaves the previous recording in
+place. Retake the replacement or discard its draft.
+
+### Recovering an interrupted update
+
+While **Checking training status** is visible, keep the recordings and let HA
+reconcile the operation. Matching may pause for that person. Closing the sidebar
+does not cancel training. Reopen **Voices** or select **Check status**. HA checks
+the committed revision after a lost response or interruption. It resumes
+unfinished work on reload or restart. Wait for the update to finish before
+changing backend settings or submitting another enrollment. If the native
+form reports a busy profile, resubmit the same form once training finishes.
+A rejected draft stays available for correction. If HA cannot read a WAV,
+restore access or capture a fresh set.
+
+After changing backend, review **Confirm the backend profile** before selecting
+**Rebuild from saved recordings**. Only confirm a service you intend to receive
+the WAVs. A newer or unpaired remote copy is excluded until you approve the
+replacement. Use a separate backend for each installation.
+
+### Removing a profile
+
+In **Voices**, choose **Remove selected voice** or find a former user under
+**Inactive or deleted accounts**. Review the counts and confirm. HA removes the
+local profile, its managed WAVs, unfinished recordings and pending training
+copies. The integration requests removal of the paired embedding and its
+matching experimental copy. It leaves external WAVs, other installations'
+profiles, existing backups, decision history and the HA account alone.
+Reserve the media folder `speaker_recognition_enrollment` for panel recordings.
+Only the generated sample filenames in that folder, including those from
+older releases, are eligible for automatic deletion.
+
+Inactive accounts are excluded from matching. If someone left before finishing
+enrollment, use **Discard recordings** under **Inactive or deleted accounts** to
+remove their draft. Profile removal remains an explicit administrator action.
+If an engine is offline, check the panel for cleanup status. A disabled shadow
+engine must be enabled again to reconcile its stored copies. An independently
+changed copy is preserved. Use **Clear all review audio** separately to
+remove retained review clips.
+
+If a managed WAV is locked or storage is unavailable, the panel reports
+pending cleanup. Restore media access and reload the integration to retry.
+Pending deletion survives a restart and does not include recordings still
+referenced by an active profile.
 
 ---
 
@@ -204,8 +256,8 @@ Other enrolled users are left unchanged.
 After recording a sample in the sidebar panel, select **Test profile** to run it
 against the trained profiles without changing enrollment.
 
-The result shows the best candidate, similarity, runner-up margin and whether
-the backend accepted the match.
+The result shows the accepted person or reports that no confident match was
+found. Testing a file leaves live Assist evaluation trials untouched.
 
 The first recognition after the backend starts can be slower while the
 recognition engine becomes warm. Later recognitions are normally faster.
@@ -276,13 +328,36 @@ timing, and feedback), without transcripts. **Separately, it retains up to ten
 recent playable audio clips** in Home Assistant storage to support explicit
 review and optional promotion to training material. These clips are retained
 across restarts and may be included in Home Assistant backups. Older clips
-are replaced as new results arrive; ignoring a pending review also deletes its
-clip. Administrators can review or ignore these decisions under
-**Improve accuracy**.
+are replaced as new results arrive. Ignoring a pending review deletes its clip.
+Home Assistant confirms the dismissal after saving the decision and checking
+that the recording was removed. If interrupted between writes, it finishes
+the removal at startup. Ignoring all pending reviews keeps reviewed clips.
+Administrators can review or ignore these decisions under **Improve accuracy**.
+
+Under **Settings → Review audio**, choose whether to keep clips, a count of
+1–10 and a maximum age of 0–3650 days. Each clip contains at most 30 seconds.
+The existing default is ten clips and no age limit (0 days). The first limit
+reached applies. Age expiry runs even when no new commands arrive and is checked
+again at startup. Turning retention off clears review audio and prevents new
+review clips. **Clear all review audio** clears pending and reviewed recordings
+without changing future retention. Neither action removes metadata, labels,
+training copies or recordings in backups. HA still processes live speech for
+recognition and any enabled diagnostics. Live audio comparisons use the same
+retained review clip and become unavailable when it is cleared or expires.
+Failed or empty transcriptions do not save a review clip.
+
+Config entry diagnostics redact backend addresses, credentials, proxy sources,
+voice sample references, enrollment details and the speaker note template.
+Normal recognition logs omit user IDs and score maps. HA events and the
+administrator panel still carry identity information for their intended uses.
+Protect access to events, diagnostics, media, storage and backups.
 
 Unfinished browser, satellite, or imported enrollment samples are saved as WAV
 files within Home Assistant's managed media directory. Reopen **Voices** and
 select the same person to resume the draft after a Home Assistant restart.
+If media was unavailable at startup, restore access and reload the integration.
+Unavailable recordings stay in the draft and are marked in **Voices**. You can
+record the affected phrases again or discard the draft.
 You can select **Discard unfinished recordings** without deleting an existing
 voice profile. Files abandoned by interrupted enrollment are cleaned during
 later integration startup after a 24-hour grace period; files still referenced
@@ -321,8 +396,144 @@ Assistant threshold cannot rescue those cases.
 
 A suggested threshold is **never applied automatically**. If the evidence
 supports a different value, an administrator can explicitly select **Apply
-suggested threshold**. The recommendation is recalculated server-side before the
-setting is changed.
+suggested threshold**. HA rechecks the evidence and policy before applying it. If they
+changed while the panel was open, refresh the analysis. The calculation runs in
+HA's executor and concurrent requests share the same result. It replays the
+current backend gates before testing each Conversation threshold. Scores from
+other engine or profile revisions and unrelated proxies are excluded.
+
+**Observed performance** summarizes the last 200 retained turns across settings.
+It separates backend results from voice identity applied to anonymous Assist
+conversations. Existing authenticated contexts are preserved and excluded from
+that second metric. Guest accepts use reviewed guest examples. Wrong identities
+and misses use reviewed residents. Timeouts, insufficient speech, unavailable
+results and paired shadow coverage use all retained turns. Skipped shadow work
+therefore lowers coverage. Delay is the measured wait after transcription,
+grouped by satellite or STT source. The panel reports the median and the
+nearest-rank 95th percentile.
+
+The 95% Wilson intervals describe the reviewed examples. A handful of selected
+commands cannot establish household accuracy. For a separate evaluation, reserve
+new days, rooms, microphones and consenting unenrolled speakers. Keep this final
+set out of training and routine tuning. Include distance, background noise and
+short requests. Compare the same turns and keep the default thresholds until
+there is enough evidence to change them.
+
+### Advanced recognition thresholds
+
+In the panel's **Settings → Advanced recognition thresholds**, administrators can
+set minimum accepted similarity (default **0.55**) and minimum accepted margin
+(default **0.05**). Both accept values from 0 to 1. With margin set to zero, any
+positive gap is sufficient. Exact ties remain unknown. A single profile has no
+competing margin. Lowering either threshold can increase incorrect identities.
+These backend gates are separate from the Conversation proxy's minimum identity
+confidence, which continues to govern whether an accepted identity is applied.
+
+The existing HA config entry persists the policy. HA sends it with each
+recognition request and the authoritative backend applies and echoes it. This
+avoids separate settings files, shared-backend global mutations, extra round trips,
+and restart windows with stale defaults. The `/health` response includes the backend
+default policy and capability. Responses to recognition requests identify the
+applied policy. Entries without an override retain the defaults. If a service
+cannot acknowledge the requested policy, Assist continues without a speaker
+identity.
+
+### Joint backend calibration
+
+Threshold guidance also evaluates the backend's similarity and margin gates
+against the existing bounded labelled history, including rejected decisions.
+It uses the same earlier-day tuning and later-day validation as the conversation
+recommendation, with usable raw similarity, margin, and candidate evidence.
+Records with missing raw scores are omitted.
+A fixed grid at 0.05 increments (plus the exact current policy) has at most 484
+pairs. It counts correct identities, wrong identities, enrolled-speaker misses
+and correctly rejected unknowns, with wrong identities costing five times a miss.
+Ties favour fewer wrong identities, then proximity to the current policy, then
+stricter gates. This is guidance from your labels, not a guarantee of future accuracy.
+
+**Apply recommended backend thresholds** is an explicit administrator action.
+The server checks the analysis ID, history revision, engine, roster, proxy and
+policy before saving. Changed inputs invalidate the cached calculation.
+Both threshold recommendations require administrator approval. The analysis uses
+saved scores and labels from the existing decision history.
+
+### Improve a profile with reviewed Assist clips
+
+After explicitly labelling a retained calibration clip for an active enrolled HA
+user, choose **Add to voice profile**. A confirmed "Correct" identity is an explicit
+label; a prediction alone is never sufficient. Unknown/not-enrolled speakers and
+expired audio cannot be promoted. The target comes from the label, even when the
+predicted candidate was someone else. Each decision can be promoted only once.
+
+Promotion copies audio to integration-managed enrollment media. It does not
+train immediately. In **Voices**, select the user and choose **Update with
+confirmed recordings** to append clips to the existing recordings, or finish a
+full set of replacement phrases to train them together. An uncertain update
+keeps the recordings until the server confirms the revision. A rejected update
+leaves the draft available for a retake.
+
+To correct a conflicting label, first choose **Discard recordings** for the
+pending copy. A decision can only be promoted once. For a clip already in a
+trained profile, replace that recording or rebuild the set before changing
+its label. Removing a profile also removes its pending managed copies.
+
+The staged media index uses a small versioned Home Assistant Store so pending clips
+survive restart without entering the live voice-sample configuration prematurely.
+It holds at most 24 pending clips overall, with at most six promoted clips per user
+across pending and current training material. Only explicit promotions gain this
+managed training lifetime. Review audio follows the separate retention settings
+and metadata is limited to 200 decisions. No automatic self-training is performed.
+
+### Advisory enrollment embedding checks
+
+Each staged enrollment recording is saved first, then analysed asynchronously by
+the authoritative local embedding engine. A clip with no usable signal is marked
+**Insufficient speech** so you can replace it before training. Once three usable
+staged samples exist, the panel shows **Good sample**, **Inconsistent sample — retake
+recommended**, or **Insufficient evidence yet**. Details show internal consistency
+and, when available, similarity to that user's existing profile. Preview never
+writes a trained profile. Failure or an older backend without the preview endpoint
+leaves the recording usable and shows analysis unavailable.
+
+The preview reuses training's normalization and outlier diagnostics. An additional
+average-consistency cutoff of 0.5 is only a conservative advisory heuristic, not a
+universal speaker-quality boundary or a new training rejection rule. Final training
+still performs its existing minimum-sample, outlier and transactional checks.
+Successful preview embeddings are cached only in backend memory, keyed by engine,
+sample rate and audio hash, for up to 15 minutes and at most 48 samples. Training
+can reuse those embeddings while rerunning all profile checks. No cache is used on
+normal Assist recognition and no audio is retained in this cache.
+
+Analysis is on capture only, coalesces rapid retakes, ignores stale results, and is
+cancelled on integration unload. Each request handles at most six phrase samples plus six explicitly promoted clips.
+Promoted Assist clips are labelled separately and analysed when promoted, too.
+It uses the backend's existing authoritative lock; busy analysis degrades gracefully
+and Assist never queues behind it. There are no continuous background ML jobs.
+
+### Cross-speaker profile health
+
+The panel's **Diagnostics → Profiles → Profile health** compares already stored
+embeddings. Refresh it after profile changes to see internal consistency, the
+nearest other enrolled HA user, and separation (`1 - cosine similarity`, from
+0 to 2; higher means farther apart). One-user installations show “No other
+enrolled speakers to compare”. Missing legacy sample embeddings leave centroid
+comparisons available and mark sample diagnostics incomplete.
+
+A separation below 0.10 prompts a cautious review warning. Stored samples are
+flagged when another profile's similarity is at least 0.80 and the sample's
+own-versus-other similarity gap is at most 0.05. These are conservative review
+heuristics, not scientifically universal cutoffs or additional recognition gates.
+For newly trained profiles, sample numbers identify the original one-based
+recording positions even when another recording was excluded. Older archives
+without stored numbers can only show positions in their retained set. A
+centroid-only file cannot identify individual recordings.
+
+Diagnostics use a short, consistent snapshot of existing profile/sample embeddings;
+there is no additional model inference, background ML job, or persisted derived
+state. Retraining and removing profiles are reflected on the next refresh. The
+admin-only HA endpoint resolves active eligible users to their display names.
+An older or temporarily unavailable backend leaves profile health unavailable
+without affecting recognition or enrollment.
 
 ---
 
@@ -534,6 +745,32 @@ Home Assistant conversation threshold will not fix it.
 
 # Updating
 
+Back up HA configuration and enrollment media together with the backend
+embeddings. Pause the old integration during the upgrade, especially when
+moving to an existing backend. Old releases can request full-roster deletion.
+Update the backend and check `GET /health` for `profile_protocol: 1`. Then
+update and re-enable the HA integration. The tracked release
+version stays unchanged until the Release workflow runs.
+
+On an in-place upgrade, matching configured users can keep their existing
+profiles. Empty setup never clears an existing backend. Missing profiles are
+restored one person per request. HA retries incomplete updates after a restart.
+When the backend reports a changed roster during Assist, the affected turn
+continues without voice identity. HA checks the current revisions in the
+background, restores missing profiles, and pauses independently changed
+profiles for administrator review.
+
+A private, per-entry HA Store records intended media references and operation
+receipts. The backend journals staged archive changes before replacing files.
+Run a single writer per embeddings directory. Older backends lack revision
+checks. Single-recording replacement requires the updated backend, and legacy
+cleanup cannot detect a concurrent change made by another client.
+
+Changing the URL scheme, host or effective port clears the saved credential
+for the new address. Set a new token in the integration's connection settings.
+A blank password keeps it on the same origin. The clear option removes it from
+use. Enter the final URL directly because HA does not follow backend redirects.
+
 ## Updating the integration
 
 Updates to the Home Assistant integration are delivered through HACS.
@@ -608,31 +845,63 @@ Example:
 }
 ```
 
+The example shows a subset of the response. A versioned service also returns
+`profile_protocol`, `profile_revisions`, `shadow_profile_revisions`,
+`profiles_busy` and `invalid_profile_count`. A busy snapshot cannot confirm a
+commit. A damaged archive is isolated from other profiles. Inspect storage and
+restore a backup if an archive is unreadable.
+
 Home Assistant uses this persisted status during setup. A normal Home Assistant
 restart or integration reload does not retrain every enrolled user.
 
 ## `POST /train`
 
-Creates or replaces voice profiles from supplied audio samples.
-
-Example request:
+Provide at least three usable recordings per speaker. The sidebar asks for five.
+Replace each placeholder with a distinct Base64 encoding of mono, signed
+little-endian PCM16 samples, without a WAV header. A request can contain up to
+48 samples and 64 MiB of decoded audio in total, up to 12 MiB per sample.
 
 ```json
 {
+  "transaction": {
+    "operation_id": "74bff298927c46e09ff834c14b11d3b9",
+    "expected_revision": null
+  },
   "voice_samples": [
-    {
-      "user": "Alice",
-      "audio": {
-        "audio_data": "base64-string",
-        "sample_rate": 16000
-      }
-    }
+    {"user": "Alice", "audio": {"audio_data": "<pcm-1>", "sample_rate": 16000}},
+    {"user": "Alice", "audio": {"audio_data": "<pcm-2>", "sample_rate": 16000}},
+    {"user": "Alice", "audio": {"audio_data": "<pcm-3>", "sample_rate": 16000}}
   ]
 }
 ```
 
-Training an existing user replaces that user's recognition profile while
-preserving profiles belonging to other users.
+For a versioned update, submit one speaker and generate a fresh 32-character
+lowercase hex operation ID. Use `null` only to create a missing profile. To
+replace an existing profile, supply its exact current revision. An optional
+one-based `required_sample` makes rejection of that recording reject the whole
+update. The response includes `profile_revisions`, `accepted_samples`,
+`failed_samples`, `outlier_samples` and `rejected_samples`. The operation ID is
+the new revision. Repeat the identical request after a lost response to recover
+the current receipt. A stale revision or conflicting reuse returns HTTP 409.
+Unversioned multi-user requests still work and lack the conflict check.
+
+## `POST /profiles/sync`
+
+Supply an explicit `desired_users` list and `remove_revisions` map. For example,
+to keep Alice and remove a specific revision of Bob, send
+
+```json
+{
+  "desired_users": ["Alice"],
+  "remove_revisions": {"Bob": "79a499d0a6b9403abfa3930a67afd007"}
+}
+```
+
+Use `"remove_revisions": {}` for a read-only check. If a targeted revision
+has changed, refresh before confirming removal. **Omitting the map retains
+legacy full-roster deletion semantics.** An empty list without a scope removes
+every loaded profile. Missing lists, unexpected fields and blank user IDs are
+invalid. The shadow sync endpoint uses the same contract.
 
 ## `POST /recognize`
 
@@ -651,7 +920,9 @@ Example request:
 
 A recognition result includes the candidate and decision information used by
 the Home Assistant integration, including similarity, margin and whether the
-backend accepted the match.
+backend accepted the match. To restrict competition to specific current
+profiles, include a `profile_revisions` map of speaker IDs to observed revisions.
+A stale scope returns HTTP 409. An exact tie always yields an unknown speaker.
 
 ---
 
@@ -683,26 +954,33 @@ GitHub Release for advanced users who prefer a packaged artifact.
 Example recognition request against an authenticated remote backend:
 
 ```python
+import asyncio
+import base64
+from pathlib import Path
+
 from speaker_recognition import SpeakerRecognitionClient
 from speaker_recognition.models import AudioInput, RecognitionRequest
 
-async with SpeakerRecognitionClient(
-    "http://192.168.1.50:8099",
-    api_token="replace-with-the-backend-token",
-) as client:
-    result = await client.recognize(
-        RecognitionRequest(
+
+async def main():
+    pcm = Path("query.pcm").read_bytes()  # mono signed PCM16 at 16 kHz
+    async with SpeakerRecognitionClient(
+        "https://voice.example.org",
+        api_token="replace-with-the-backend-token",
+    ) as client:
+        result = await client.recognize(RecognitionRequest(
             audio=AudioInput(
-                audio_data="<base64-encoded-audio>",
+                audio_data=base64.b64encode(pcm).decode("ascii"),
                 sample_rate=16000,
             )
-        )
-    )
+        ))
 
-    print(
-        f"Speaker: {result.user_id or result.candidate_user_id} "
-        f"(confidence: {result.confidence:.2%})"
-    )
+    print("Speaker", result.user_id if result.accepted else "Unknown")
+    print("Diagnostic candidate", result.candidate_user_id)
+    print(f"Cosine similarity score {result.similarity:.3f}")
+
+
+asyncio.run(main())
 ```
 
 ---
@@ -789,6 +1067,21 @@ Run type checking:
 ```bash
 uv run mypy --strict speaker_recognition
 ```
+
+## Home Assistant compatibility and releases
+
+Use a separate HA environment. CI resolves the Python version for the harness
+and each additional compatibility probe. Harness 0.13.375 needs
+`tests_real_ha/constraints-0.13.375.txt` for **every** pip install in the HA
+test environment. The stable lane verifies dependency consistency. The newer
+Core lanes deliberately override the harness's Core pin. They are separate
+compatibility probes. Production installations do not use the test constraint.
+
+The manual release runs the backend and frontend checks, stable HA suite,
+container acceptance and HA bridge on the dispatch commit. Master must still
+match that commit before building release artifacts. Both add-on architectures
+are checked before the version bump. Keep tracked versions unchanged in feature
+branches.
 
 ## Running the server locally
 
@@ -888,117 +1181,3 @@ Speaker Recognition makes use of:
 ---
 
 Made with ❤️ for the Home Assistant community
-
-### Advanced recognition thresholds
-
-In the panel's **Settings → Advanced recognition thresholds**, administrators can
-set minimum accepted similarity (default **0.55**) and minimum accepted margin
-(default **0.05**). Both accept values from 0 to 1. A margin of 0 disables the
-ambiguity gate; similarity is still required. A single enrolled profile has no
-competing margin. Lowering either threshold can increase incorrect identities.
-These backend gates are separate from the Conversation proxy's minimum identity
-confidence, which continues to govern whether an accepted identity is applied.
-
-The existing HA config entry persists the policy. HA sends it with each
-recognition request and the authoritative backend applies and echoes it. This
-avoids separate settings files, shared-backend global mutations, extra round trips,
-and restart windows with stale defaults. Settings show the policy used by this HA
-entry; `/health` exposes the backend default policy and capability, and recognition
-responses expose the applied policy. Existing entries without a policy keep their
-original requests and exact defaults. After explicitly changing thresholds, upgrade
-the backend too: if it cannot acknowledge the policy, Assist continues without
-speaker identity rather than silently using a different policy. No shadow-engine,
-DSP, profile learning, enrollment or correlation behaviour changes.
-
-### Joint backend calibration
-
-Threshold guidance also evaluates the backend's similarity and margin gates
-against the existing bounded labelled history, including rejected decisions.
-It uses the same earlier-day tuning and later-day validation as the conversation
-recommendation, with usable raw similarity, margin, and candidate evidence.
-Records with missing raw scores are omitted.
-A fixed grid at 0.05 increments (plus the exact current policy) has at most 484
-pairs. It counts correct identities, wrong identities, enrolled-speaker misses
-and correctly rejected unknowns, with wrong identities costing five times a miss.
-Ties favour fewer wrong identities, then proximity to the current policy, then
-stricter gates. This is guidance from your labels, not a guarantee of future accuracy.
-
-**Apply recommended backend thresholds** is an explicit administrator action.
-The server recalculates from the latest history immediately before saving to the
-existing config entry; the browser cannot submit a cached threshold recommendation.
-Both threshold recommendations require administrator approval. The analysis uses
-saved scores and labels from the existing decision history.
-
-### Improve a profile with reviewed Assist clips
-
-After explicitly labelling a retained calibration clip for an active enrolled HA
-user, choose **Add to voice profile**. A confirmed "Correct" identity is an explicit
-label; a prediction alone is never sufficient. Unknown/not-enrolled speakers and
-expired audio cannot be promoted. The target comes from the label, even when the
-predicted candidate was someone else. Each decision can be promoted only once.
-
-Promotion copies audio to integration-managed enrollment media and stages it;
-it does not train immediately. In Enrollment, select the user and choose
-**Train with promoted clips** to append the clips to existing training recordings,
-or finish a full set of replacement phrases to train those together with the clips.
-The old profile stays active until transactional training succeeds. Failed training
-preserves the previous profile and the staged clips for retry. **Discard promoted
-clips** removes pending managed audio. Removing a profile cleans its pending media;
-replacement cleanup preserves any recordings still referenced by the new profile.
-
-The staged media index uses a small versioned Home Assistant Store so pending clips
-survive restart without entering the live voice-sample configuration prematurely.
-It holds at most 24 pending clips overall, with at most six promoted clips per user
-across pending and current training material. Only explicit promotions gain this
-managed training lifetime; the ten-clip rolling review-audio queue and 200-record
-history limits remain unchanged. No automatic self-training is performed.
-
-### Advisory enrollment embedding checks
-
-Each staged enrollment recording is saved first, then analysed asynchronously by
-the authoritative local embedding engine. A clip with no usable signal is marked
-**Insufficient speech** so you can replace it before training. Once three usable
-staged samples exist, the panel shows **Good sample**, **Inconsistent sample — retake
-recommended**, or **Insufficient evidence yet**. Details show internal consistency
-and, when available, similarity to that user's existing profile. Preview never
-writes a trained profile. Failure or an older backend without the preview endpoint
-leaves the recording usable and shows analysis unavailable.
-
-The preview reuses training's normalization and outlier diagnostics. An additional
-average-consistency cutoff of 0.5 is only a conservative advisory heuristic, not a
-universal speaker-quality boundary or a new training rejection rule. Final training
-still performs its existing minimum-sample, outlier and transactional checks.
-Successful preview embeddings are cached only in backend memory, keyed by engine,
-sample rate and audio hash, for up to 15 minutes and at most 48 samples. Training
-can reuse those embeddings while rerunning all profile checks. No cache is used on
-normal Assist recognition and no audio is retained in this cache.
-
-Analysis is on capture only, coalesces rapid retakes, ignores stale results, and is
-cancelled on integration unload. Each request handles at most six phrase samples plus six explicitly promoted clips.
-Promoted Assist clips are labelled separately and analysed when promoted, too.
-It uses the backend's existing authoritative lock; busy analysis degrades gracefully
-and Assist never queues behind it. There are no continuous background ML jobs.
-
-### Cross-speaker profile health
-
-The panel's **Diagnostics → Profiles → Profile health** compares already stored
-embeddings. Refresh it after profile changes to see internal consistency, the
-nearest other enrolled HA user, and separation (`1 - cosine similarity`, from
-0 to 2; higher means farther apart). One-user installations show “No other
-enrolled speakers to compare”. Missing legacy sample embeddings leave centroid
-comparisons available and mark sample diagnostics incomplete.
-
-A separation below 0.10 prompts a cautious review warning. Stored samples are
-flagged when another profile's similarity is at least 0.80 and the sample's
-own-versus-other similarity gap is at most 0.05. These are conservative review
-heuristics, not scientifically universal cutoffs or additional recognition gates.
-Sample numbers refer to retained backend embeddings, not original phrase slots
-(which can differ after training removes outliers). Review recordings before
-choosing whether to retrain; nothing is changed automatically.
-
-Diagnostics use a short, consistent snapshot of existing profile/sample embeddings;
-there is no additional model inference, background ML job, or persisted derived
-state. Retraining and removing profiles are reflected on the next refresh. The
-admin-only HA endpoint resolves active eligible users to their display names.
-An older or temporarily unavailable backend leaves profile health unavailable
-without affecting recognition or enrollment.

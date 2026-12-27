@@ -13,7 +13,7 @@ def _source(name: str) -> str:
 def test_conversation_proxy_uses_effective_options() -> None:
     """Conversation source and threshold must honor saved options after reload."""
     source = _source("conversation.py")
-    assert "config_entry.options.get(\n        CONF_CONVERSATION_ENTITY" in source
+    assert "effective_proxy_source(config_entry, ENTRY_TYPE_CONVERSATION)" in source
     assert "def min_confidence" in source
     assert "self._config_entry.options.get(\n                CONF_MIN_CONFIDENCE" in source
     assert "min_confidence = self.min_confidence" in source

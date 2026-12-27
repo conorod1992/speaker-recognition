@@ -22,32 +22,6 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     this.shadowRoot.addEventListener("change", rememberDraft);
   }
 
-  _pollForSatelliteCapture(index, sessionId) {
-    if (this._pollTimer) clearTimeout(this._pollTimer);
-    const started = Date.now();
-    const poll = async () => {
-      if (!this.isConnected) return;
-      await this._refresh(true);
-      if (!this.isConnected || !this._status) return;
-      const completed = this._status.completed_satellite_captures || [];
-      if (completed.includes(sessionId)) {
-        this._busy = false;
-        this._message = `Sample ${index + 1} captured from the satellite.`;
-        if (this._replacementIndex == null) this._sampleIndex = this._nextIncompleteSample(index);
-        this._render();
-        return;
-      }
-      if (Date.now() - started > 90000) {
-        this._busy = false;
-        this._message = "No matching satellite utterance was captured. Please try again.";
-        this._render();
-        return;
-      }
-      if (this.isConnected) this._pollTimer = setTimeout(poll, 1000);
-    };
-    if (this.isConnected) this._pollTimer = setTimeout(poll, 1000);
-  }
-
   async _refreshHistory(silent = false) {
     await super._refreshHistory(silent);
     await this._refreshSettings(true);
@@ -108,7 +82,7 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
 
   _userName(userId) {
     if (!userId || !this._status) return userId || "Unknown";
-    const user = this._status.users.find(item => item.id === userId);
+    const user = this._status.users.find(item => item.id === userId) || this._status.inactive_profiles?.find(item => item.id === userId);
     if (user) return user.name;
     const value = String(userId);
     if (value.length <= 12) return `Unknown HA user (${value})`;
@@ -116,6 +90,7 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
   }
 
   async _testProfile() {
+    if (this._busy || this._recordingPending || this._recording || this._trainingBlocked()) return;
     if (!this._lastWav) {
       this._message = "Record a phrase first, then choose Test profile.";
       this._render();
@@ -197,11 +172,32 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     </div>`;
     const fieldStyle = "width:100%;max-width:620px;padding:9px;border-radius:6px;background:var(--card-background-color);color:var(--primary-text-color);border:1px solid var(--divider-color);font:inherit";
 
+    const policy = settings.review_audio;
+    const privacy = policy ? `<div class="result" data-settings-entry="privacy">
+      <h3>Review audio</h3>
+      <label><input id="keepReviewAudio" type="checkbox" ${policy.enabled ? "checked" : ""}> Keep recent recordings for playback</label>
+      <p class="muted">Each clip contains up to 30 seconds. Turning this off clears all review audio. Decision history, feedback and separate copies added to training remain.</p>
+      <div class="row">
+        <label for="reviewLimit">Maximum clips
+          <input required id="reviewLimit" type="number" step="1" min="1" max="10" value="${Number(policy.max_clips)}">
+        </label>
+        <label for="reviewDays">Maximum days
+          <input required id="reviewDays" type="number" step="1" min="0" max="3650" value="${Number(policy.max_days)}">
+        </label>
+      </div>
+      <p class="muted">Choose 0 days to use only the clip limit. ${Number(policy.retained)} review recordings stored.</p>
+      <div class="row">
+        <button id="saveReviewPrivacy" ${this._settingsBusy ? "disabled" : ""}>Save audio settings</button>
+        <button id="clearReviewAudio" class="secondary" ${this._settingsBusy || !policy.retained ? "disabled" : ""}>Clear all review audio</button>
+      </div>
+    </div>` : "";
+
     const backend = main ? `<details class="result advancedSettings" data-settings-entry="${this._escape(main.entry_id)}">
       <summary><strong>Advanced recognition settings</strong></summary>
       <p class="muted">These controls are mainly for troubleshooting or manual tuning. Automatic recommendations are available under Improve accuracy.</p>
       <label for="backendUrl">Recognition service address</label>
       <input id="backendUrl" style="${fieldStyle}" value="${this._escape(main.backend_url || "")}">
+      <p class="muted">Changing the scheme, host or port clears the saved API token. Set a new token in the integration’s connection settings.</p>
       <label for="backendSimilarity">Recognition strictness <span class="muted">(similarity threshold)</span></label>
       <input id="backendSimilarity" type="number" min="0" max="1" step="0.01" value="${main.acceptance_thresholds?.min_similarity ?? 0.55}">
       <p class="muted">How closely a voice must match an enrolled profile.</p>
@@ -249,8 +245,46 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
       ${stt}
       <h3>Conversation</h3>
       ${conversation}
+      ${privacy}
       ${backend}
     </div>`;
+  }
+
+  async _saveReviewPrivacy(clear) {
+    if (this._settingsBusy) return;
+    const current = this._settings.review_audio;
+    const count = this.shadowRoot.getElementById("reviewLimit");
+    const days = this.shadowRoot.getElementById("reviewDays");
+    const enabled = this.shadowRoot.getElementById("keepReviewAudio").checked;
+    if (!clear && (!count.reportValidity() || !days.reportValidity())) return;
+    const max_clips = Number(count.value), max_days = Number(days.value);
+    const shorter = max_clips < current.retained || (max_days && (!current.max_days || max_days < current.max_days));
+    if (clear || (current.retained && (!enabled || shorter))) {
+      const action = clear || !enabled ? "Delete all review recordings, including reviewed clips?" : "Delete recordings outside the new limits?";
+      if (!window.confirm(`${action} Training copies and labels will remain.`)) return;
+    }
+    this._settingsBusy = "privacy";
+    this._settingsMessage = "Updating audio settings…";
+    this._render();
+    try {
+      const result = await this._call(clear
+        ? { type: "speaker_recognition/clear_review_audio", confirm: true }
+        : { type: "speaker_recognition/configure_review_audio", enabled, max_days, max_clips });
+      this._clearReviewPlayback();
+      this._settings.review_audio = result;
+      if (!clear) {
+        for (const key of this._settingsDrafts.keys()) {
+          if (key.startsWith("privacy:")) this._settingsDrafts.delete(key);
+        }
+      }
+      this._settingsMessage = `Audio settings updated. ${Number(result.removed)} review recordings removed.`;
+      await this._refreshHistory(true);
+    } catch (err) {
+      this._settingsMessage = this._errorText(err);
+    } finally {
+      this._settingsBusy = "";
+      this._render();
+    }
   }
 
   async _saveSettings(message, busyKey) {
@@ -273,7 +307,8 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
   }
 
   _cardByHeading(wrap, heading) {
-    return [...wrap.querySelectorAll(":scope > .card")].find(card => {
+    return Array.from(wrap.children).find(card => {
+      if (!card.classList.contains("card")) return false;
       const title = card.querySelector("h2");
       return title && title.textContent.trim() === heading;
     }) || null;
@@ -329,7 +364,6 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
         border-radius:10px;
         background:var(--secondary-background-color);
       }
-      .profileSummaryChips { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
       .profileChip {
         display:inline-flex;
         align-items:center;
@@ -346,9 +380,8 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
       .sampleProgress { display:flex; justify-content:space-between; gap:12px; margin:18px 0 5px; align-items:baseline; }
       .sampleProgress span { color:var(--secondary-text-color); }
       .samples { margin-top:8px !important; }
-      .sample { min-width:34px; transition:background .12s ease, outline-color .12s ease; }
+      .sample { min-width:34px; transition:outline-color .12s ease; }
       .sample.active { outline:2px solid var(--primary-color); outline-offset:2px; }
-      .sample.done { background:var(--card-background-color); }
       .sample.done:not(.active) { outline:1px solid var(--primary-color); }
       .phrase { margin-top:14px; }
       .phrase strong { display:block; margin-bottom:4px; font-size:.82rem; text-transform:uppercase; letter-spacing:.04em; color:var(--secondary-text-color); }
@@ -387,8 +420,9 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
         :host { padding:12px !important; }
         .wrap { max-width:none !important; }
         .card { padding:16px !important; }
-        .panelTabs { margin-left:-2px; margin-right:-2px; }
-        .panelTab { min-width:105px; }
+        .panelTabs { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); }
+        .panelTab { min-width:0; min-height:44px; padding:8px; white-space:normal; overflow-wrap:anywhere; }
+        .panelTab:last-child:nth-child(odd) { grid-column:1 / -1; }
         select { width:100%; min-width:0 !important; max-width:100% !important; }
         .row { align-items:stretch !important; }
         .row > button { flex:0 0 auto; }
@@ -406,43 +440,39 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     const heading = card.querySelector("h2");
     if (heading) heading.textContent = "Voice enrollment";
 
-    const staged = this._stagedIndexes();
+    const staged = this._readyIndexes();
+    const unavailable = this._unavailableIndexes();
+    const saved = this._stagedIndexes();
     const minimum = Number(this._status.minimum_samples || 5);
     const total = (this._status.phrases || []).length;
     const configured = (this._status.enrolled_users || []).includes(this._userId);
-    const enrolled = (this._status.backend_profiles || []).includes(this._userId);
     const replacing = this._replacementIndex != null;
-    const remaining = Math.max(0, (replacing ? 1 : minimum) - staged.length);
+    const remaining = Math.max(0, minimum - staged.length);
 
+    // Keep the shared status, including pending receipts and paused profiles.
     const existingStatus = card.querySelector("#selectedEnrollmentStatus");
-    if (existingStatus) {
-      existingStatus.className = "profileSummary";
-      existingStatus.innerHTML = `
-        <div class="profileSummaryChips">
-          <span class="profileChip ${enrolled ? "ready" : ""}">${enrolled ? "✓ Voice profile active" : configured ? "Voice profile pending or unavailable" : "No voice profile yet"}</span>
-          ${staged.length ? `<span class="profileChip">Updating profile</span>` : ""}
-          <span class="profileChip ${remaining === 0 ? "ready" : ""}">${replacing ? (remaining ? "Replacement needed" : "Replacement staged") : `${staged.length} of ${minimum} needed`}</span>
-        </div>
-        <p class="muted">${enrolled
-          ? (staged.length
-            ? "Your existing voice profile keeps working until the updated profile is ready."
-            : `To replace this profile, record at least ${minimum} of the ${total} phrases below.`)
-          : (staged.length >= minimum ? "Enough recordings are ready to create this voice profile." : `Record at least ${minimum} of the ${total} phrases below.`)}</p>`;
-    }
+    if (existingStatus) existingStatus.className = "profileSummary";
 
     const samples = card.querySelector(".samples");
     if (samples) {
       const progress = document.createElement("div");
       progress.className = "sampleProgress";
-      progress.innerHTML = `<strong>Training phrases</strong><span>${staged.length} of ${minimum} needed</span>`;
+      const count = configured && !saved.length ? "Optional full retraining" :
+        remaining ? `${staged.length} of ${minimum} recordings ready` : `${staged.length} recordings ready`;
+      progress.innerHTML = `<strong>Training phrases</strong><span>${count}</span>`;
       samples.insertAdjacentElement("beforebegin", progress);
       for (const button of samples.querySelectorAll("[data-sample]")) {
         const index = Number(button.dataset.sample);
         button.classList.toggle("active", index === this._sampleIndex);
         button.setAttribute("aria-current", index === this._sampleIndex ? "step" : "false");
-        button.title = staged.includes(index)
+        button.title = unavailable.includes(index)
+          ? `Phrase ${index + 1}: recording unavailable`
+          : staged.includes(index)
           ? `Phrase ${index + 1}: recording ready`
+          : saved.includes(index)
+          ? `Phrase ${index + 1}: retake needed`
           : `Phrase ${index + 1}: not recorded`;
+        button.setAttribute("aria-label", button.title);
       }
     }
 
@@ -456,10 +486,14 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     if (commit) {
       const actionRow = commit.closest(".row");
       if (actionRow) actionRow.classList.add("trainingAction");
-      commit.textContent = replacing ? "Train with replacement" : enrolled ? "Update voice profile" : "Create voice profile";
+      commit.textContent = replacing ? "Train with replacement" : configured ? "Update voice profile" : "Create voice profile";
       const guidance = commit.nextElementSibling;
       if (guidance && !replacing) {
-        guidance.textContent = remaining
+        guidance.textContent = saved.length !== staged.length
+          ? "Resolve the marked recordings before training."
+          : configured && !saved.length
+          ? `For a full update, record at least ${minimum} phrases.`
+          : remaining
           ? `${remaining} more recording${remaining === 1 ? "" : "s"} needed.`
           : `${staged.length} recording${staged.length === 1 ? "" : "s"} ready.`;
       }
@@ -626,6 +660,10 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
       };
     }
     const main = this._settings.main;
+    const savePrivacy = this.shadowRoot.getElementById("saveReviewPrivacy");
+    const clearAudio = this.shadowRoot.getElementById("clearReviewAudio");
+    if (savePrivacy) savePrivacy.onclick = () => this._saveReviewPrivacy(false);
+    if (clearAudio) clearAudio.onclick = () => this._saveReviewPrivacy(true);
     const saveMain = this.shadowRoot.getElementById("saveMainSettings");
     if (main && saveMain) {
       saveMain.onclick = () => {

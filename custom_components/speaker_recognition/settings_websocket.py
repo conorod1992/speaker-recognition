@@ -25,11 +25,15 @@ from .const import (
     ENTRY_TYPE_MAIN,
     ENTRY_TYPE_STT,
     MAX_SPEAKER_WAIT_MS,
+    backend_options,
+    backend_origin,
     effective_backend_url,
     effective_speaker_wait_ms,
     effective_use_basic_dsp,
 )
+from .profile_state import profile_update_busy
 from .proxy import validate_proxy_source
+from .telemetry import get_decision_history
 
 
 def _entries(hass: HomeAssistant) -> list[ConfigEntry]:
@@ -192,10 +196,12 @@ def websocket_settings(
                 }
             )
 
+    history = get_decision_history(hass)
     connection.send_result(
         msg["id"],
         {
             "main": main,
+            "review_audio": history.retention_settings() if history else None,
             "stt_entries": stt_entries,
             "conversation_entries": conversation_entries,
         },
@@ -237,13 +243,18 @@ def websocket_update_settings(
     options = dict(entry.options)
 
     if entry_type == ENTRY_TYPE_MAIN:
-        backend_url = msg.get("backend_url")
-        if not isinstance(backend_url, str) or not backend_url.strip():
+        if profile_update_busy(hass.data.get(DOMAIN, {})):
             connection.send_error(
-                msg["id"], "invalid_backend_url", "Backend URL cannot be empty"
+                msg["id"], "commit_in_progress", "Wait for the profile update before changing backend settings."
             )
             return
-        options[CONF_BACKEND_URL] = backend_url.strip()
+        backend_url = msg.get(CONF_BACKEND_URL)
+        if not isinstance(backend_url, str) or backend_origin(backend_url.strip()) is None:
+            connection.send_error(
+                msg["id"], "invalid_backend_url", "Enter an HTTP or HTTPS base URL without credentials, query or fragment."
+            )
+            return
+        options = backend_options(entry.data, options, backend_url.strip())
         policy = msg.get("acceptance_thresholds")
         if policy is not None:
             if not all(math.isfinite(value) for value in policy.values()):
@@ -263,7 +274,8 @@ def websocket_update_settings(
         if stt_entity is None:
             return
         options[CONF_STT_ENTITY] = stt_entity
-        options[CONF_USE_BASIC_DSP] = bool(msg.get("use_basic_dsp", False))
+        if CONF_USE_BASIC_DSP in msg:
+            options[CONF_USE_BASIC_DSP] = msg[CONF_USE_BASIC_DSP]
         if CONF_SPEAKER_WAIT_MS in msg:
             options[CONF_SPEAKER_WAIT_MS] = msg[CONF_SPEAKER_WAIT_MS]
 

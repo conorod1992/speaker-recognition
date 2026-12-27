@@ -2,7 +2,7 @@
 
 from typing import Optional
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from speaker_recognition.const import (
     DEFAULT_ACCESS_LOG,
@@ -71,10 +71,30 @@ class VoiceSample(BaseModel):
     user: str = Field(..., min_length=1, max_length=256, description="User identifier")
     audio: AudioInput = Field(..., description="Audio input for voice sample")
 
+    @field_validator("user")
+    @classmethod
+    def validate_profile_id(cls, user: str) -> str:
+        """A trainable identity must also be addressable by profile sync."""
+        if not user.strip() or user != user.strip():
+            raise ValueError("Invalid profile ID")
+        return user
+
+
+class ProfileTransaction(BaseModel):
+    """Compare-and-set for a single profile. Null means create only."""
+
+    model_config = ConfigDict(extra="forbid")
+    operation_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    expected_revision: Optional[str] = Field(..., min_length=1, max_length=128)
+    required_sample: Optional[int] = Field(None, strict=True, ge=1, le=MAX_TRAINING_SAMPLES)
+
 
 class TrainingRequest(BaseModel):
     """Training request data model."""
 
+    # A misspelled precondition must never become an unconditional write.
+    model_config = ConfigDict(extra="forbid")
+    transaction: Optional[ProfileTransaction] = None
     voice_samples: list[VoiceSample] = Field(
         ...,
         min_length=1,
@@ -85,6 +105,11 @@ class TrainingRequest(BaseModel):
     @model_validator(mode="after")
     def validate_total_audio_budget(self) -> "TrainingRequest":
         """Reject requests whose combined decoded audio can exhaust memory."""
+        if self.transaction:
+            if len({item.user for item in self.voice_samples}) != 1:
+                raise ValueError("A versioned transaction requires exactly one speaker")
+            if (self.transaction.required_sample or 0) > len(self.voice_samples):
+                raise ValueError("Replacement sample is missing")
         estimated_bytes = sum(
             (len(sample.audio.audio_data) * 3 + 3) // 4
             for sample in self.voice_samples
@@ -93,6 +118,18 @@ class TrainingRequest(BaseModel):
             raise ValueError(
                 "Combined training audio exceeds the 64 MiB request budget"
             )
+        return self
+
+
+class ShadowTrainingRequest(TrainingRequest):
+    """Optional link to the authoritative revision these recordings came from."""
+
+    source_revision: Optional[str] = Field(None, min_length=1, max_length=128)
+
+    @model_validator(mode="after")
+    def validate_source(self) -> "ShadowTrainingRequest":
+        if self.source_revision and not self.transaction:
+            raise ValueError("A source revision requires a single-profile transaction")
         return self
 
 
@@ -107,6 +144,8 @@ class TrainingResult(BaseModel):
     rejected_samples: dict[str, int] = Field(default_factory=dict)
     profile_consistency: dict[str, float] = Field(default_factory=dict)
     outlier_samples: dict[str, list[int]] = Field(default_factory=dict)
+    failed_samples: dict[str, list[int]] = Field(default_factory=dict)
+    profile_revisions: dict[str, str] = Field(default_factory=dict)
 
 
 class EnrollmentSampleQuality(BaseModel):
@@ -159,7 +198,25 @@ class ProfileHealthResult(BaseModel):
 class ProfileSyncRequest(BaseModel):
     """Desired set of persisted speaker profiles."""
 
-    desired_users: list[str] = Field(default_factory=list, max_length=256)
+    model_config = ConfigDict(extra="forbid")
+    desired_users: list[str] = Field(..., max_length=256)
+    # Scoped clients may only delete these exact revisions. An empty map
+    # explicitly requests a read-only reconciliation.
+    remove_revisions: Optional[dict[str, str]] = Field(None, max_length=256)
+
+    @model_validator(mode="after")
+    def validate_roster(self) -> "ProfileSyncRequest":
+        ids = self.desired_users
+        remove = self.remove_revisions or {}
+        if "remove_revisions" in self.model_fields_set and self.remove_revisions is None:
+            raise ValueError("Removal scope must be a mapping")
+        if any(not user.strip() or user != user.strip() or len(user) > 256 for user in [*ids, *remove]):
+            raise ValueError("Invalid profile ID")
+        if len(set(ids)) != len(ids) or set(ids).intersection(remove):
+            raise ValueError("Conflicting profile IDs")
+        if any(not revision.strip() for revision in remove.values()):
+            raise ValueError("Invalid profile revision")
+        return self
 
 
 class ProfileSyncResult(BaseModel):
@@ -172,7 +229,9 @@ class ProfileSyncResult(BaseModel):
 class RecognitionRequest(BaseModel):
     """Recognition request data model."""
 
+    model_config = ConfigDict(extra="forbid")
     acceptance_thresholds: Optional[AcceptanceThresholds] = None
+    profile_revisions: Optional[dict[str, str]] = Field(None, max_length=256)
 
     audio: AudioInput = Field(..., description="Audio input for recognition")
 
@@ -225,6 +284,11 @@ class HealthResponse(BaseModel):
     status: str
     acceptance_thresholds: AcceptanceThresholds = AcceptanceThresholds(min_similarity=0.55, min_margin=0.05)
     supports_acceptance_thresholds: bool = True
+    profile_protocol: int = 0
+    profiles_busy: bool = False
+    profile_revisions: dict[str, str] = Field(default_factory=dict)
+    shadow_profile_revisions: dict[str, str] = Field(default_factory=dict)
+    invalid_profile_count: int = 0
     trained: bool = False
     enrolled_users: list[str] = Field(default_factory=list)
     encoder_ready: bool = False

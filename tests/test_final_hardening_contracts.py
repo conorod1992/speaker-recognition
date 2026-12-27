@@ -36,11 +36,7 @@ def test_standalone_backend_python_support_matches_ml_dependencies() -> None:
 
 
 def test_frontend_polling_does_not_reschedule_while_detached() -> None:
-    panel = (
-        INTEGRATION / "www" / "speaker-recognition-settings-panel.js"
-    ).read_text(encoding="utf-8")
-
-    assert "if (!this.isConnected || !this._status) return;" in panel
-    assert "if (this.isConnected) this._pollTimer = setTimeout" in panel
     base = (INTEGRATION / "www" / "speaker-recognition-panel.js").read_text(encoding="utf-8")
+    assert "if (!this.isConnected || !this._status || capture !== this._satelliteCapture) return;" in base
+    assert "if (this.isConnected) this._pollTimer = setTimeout" in base
     assert "if (!this.isConnected || this._liveTestSessionId !== sessionId) return;" in base

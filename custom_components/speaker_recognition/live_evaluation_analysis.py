@@ -69,7 +69,7 @@ def _decision(
     margin = similarity - ranked[1][1] if len(ranked) > 1 else None
     if similarity < similarity_threshold:
         return None
-    if margin is not None and margin < margin_threshold:
+    if margin is not None and (margin <= 0 or margin < margin_threshold):
         return None
     return candidate
 

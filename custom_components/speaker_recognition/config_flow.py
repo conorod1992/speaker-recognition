@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from typing import Any
-from urllib.parse import urlsplit
 
 import voluptuous as vol
 
@@ -44,11 +43,14 @@ from .const import (
     ENTRY_TYPE_CONVERSATION,
     ENTRY_TYPE_MAIN,
     ENTRY_TYPE_STT,
+    backend_options,
+    backend_origin,
     effective_backend_token,
     effective_backend_url,
     effective_use_basic_dsp,
 )
 from .proxy import proxy_unique_id, validate_proxy_source
+from .profile_state import mark_change, profile_update_busy
 from .recognition import SpeakerRecognition
 
 from .audio import decode_wav, read_bounded_wav
@@ -299,12 +301,7 @@ class SpeakerRecognitionConfigFlow(EnrollmentFlowMixin, ConfigFlow, domain=DOMAI
             self._abort_if_unique_id_configured()
             address = user_input[CONF_BACKEND_URL].strip()
             token = user_input.get(CONF_BACKEND_TOKEN, "").strip()
-            try:
-                url = urlsplit(address)
-                valid_address = url.scheme in ("http", "https") and url.hostname
-            except ValueError:
-                valid_address = False
-            if not valid_address:
+            if backend_origin(address) is None:
                 errors[CONF_BACKEND_URL] = "invalid_backend_url"
             else:
                 backend = SpeakerRecognition(self.hass, [], address, token)
@@ -358,6 +355,7 @@ class SpeakerRecognitionConfigFlow(EnrollmentFlowMixin, ConfigFlow, domain=DOMAI
     ) -> ConfigFlowResult:
         options: dict[str, Any] = {CONF_VOICE_SAMPLES: voice_samples}
         if voice_samples:
+            options = mark_change(options, voice_samples[0][CONF_USER])
             options[CONF_PENDING_ENROLLMENT] = voice_samples[0][CONF_USER]
         return self.async_create_entry(
             title="Speaker Recognition",
@@ -507,41 +505,43 @@ class SpeakerRecognitionOptionsFlow(EnrollmentFlowMixin, OptionsFlow):
     async def async_step_main_options(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Manage main config options."""
+        """Manage main config options without returning stored tokens to a form."""
+        entry = self.config_entry
+        current_url = effective_backend_url(entry.data, entry.options)
+        errors = {}
         if user_input is not None:
-            return self.async_create_entry(
-                title="",
-                data={
-                    **self.config_entry.options,
-                    CONF_BACKEND_URL: user_input[CONF_BACKEND_URL],
-                    CONF_BACKEND_TOKEN: user_input.get(CONF_BACKEND_TOKEN, ""),
-                    CONF_VOICE_SAMPLES: self.config_entry.options.get(
-                        CONF_VOICE_SAMPLES, []
-                    ),
-                },
-            )
-
-        current_url = effective_backend_url(
-            self.config_entry.data, self.config_entry.options
-        )
-        current_token = effective_backend_token(
-            self.config_entry.data, self.config_entry.options
-        )
+            current_url = user_input[CONF_BACKEND_URL].strip()
+            if profile_update_busy(self.hass.data.get(DOMAIN, {})):
+                errors["base"] = "profile_busy"
+            elif backend_origin(current_url) is None:
+                errors[CONF_BACKEND_URL] = "invalid_backend_url"
+            else:
+                options = backend_options(
+                    entry.data, entry.options, current_url,
+                    user_input.get(CONF_BACKEND_TOKEN, "").strip(),
+                    clear=user_input.get("clear_backend_token", False),
+                )
+                return self.async_create_entry(title="", data=options)
         return self.async_show_form(
             step_id="main_options",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(
-                        CONF_BACKEND_URL, default=current_url
-                    ): selector.TextSelector(),
-                    vol.Optional(
-                        CONF_BACKEND_TOKEN, default=current_token
-                    ): selector.TextSelector(),
-                }
-            ),
+            data_schema=vol.Schema({
+                vol.Required(CONF_BACKEND_URL, default=current_url): selector.TextSelector(),
+                vol.Optional(CONF_BACKEND_TOKEN, default=""): selector.TextSelector(
+                    selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
+                ),
+                vol.Optional("clear_backend_token", default=False): bool,
+            }),
+            errors=errors,
         )
 
     async def _async_save_enrollment(self) -> ConfigFlowResult:
+        if profile_update_busy(self.hass.data.get(DOMAIN, {})):
+            return self.async_show_form(
+                step_id="enrollment_complete",
+                data_schema=vol.Schema({}),
+                description_placeholders={"accepted": str(len(self._enrollment_samples))},
+                errors={"base": "profile_busy"},
+            )
         current_voice_samples = self.config_entry.options.get(CONF_VOICE_SAMPLES, [])
         current_url = effective_backend_url(
             self.config_entry.data, self.config_entry.options
@@ -551,7 +551,7 @@ class SpeakerRecognitionOptionsFlow(EnrollmentFlowMixin, OptionsFlow):
         )
         return self.async_create_entry(
             title="",
-            data={
+            data=mark_change({
                 **self.config_entry.options,
                 CONF_BACKEND_URL: current_url,
                 CONF_BACKEND_TOKEN: current_token,
@@ -560,7 +560,7 @@ class SpeakerRecognitionOptionsFlow(EnrollmentFlowMixin, OptionsFlow):
                     self._enrollment_user_id,
                     self._enrollment_samples,
                 ),
-            },
+            }, self._enrollment_user_id),
         )
 
     async def async_step_stt_options(
@@ -583,6 +583,7 @@ class SpeakerRecognitionOptionsFlow(EnrollmentFlowMixin, OptionsFlow):
                 return self.async_create_entry(
                     title="",
                     data={
+                        **self.config_entry.options,
                         CONF_STT_ENTITY: stt_entity,
                         CONF_USE_BASIC_DSP: user_input.get(
                             CONF_USE_BASIC_DSP, DEFAULT_USE_BASIC_DSP

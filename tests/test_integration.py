@@ -1,13 +1,14 @@
 """Integration tests for speaker recognition API and client."""
 
 import base64
+import os
 import socket
+import sys
 import wave
 from multiprocessing import get_context
 from pathlib import Path
 
 import pytest
-import uvicorn
 
 from speaker_recognition import SpeakerRecognitionClient
 from speaker_recognition.models import (
@@ -21,11 +22,17 @@ EXAMPLE_DATA_DIR = Path(__file__).parent.parent / "example_data"
 API_HOST = "127.0.0.1"
 
 
-def start_api_server(port: int) -> None:
-    """Start the API server in a subprocess."""
-    from speaker_recognition.api import app
+def start_api_server(port: int, workspace: Path) -> None:
+    """Exercise the CLI in an isolated process and working directory."""
+    os.chdir(workspace)
+    os.environ["EMBEDDINGS_DIR"] = str(workspace / "profiles")
+    os.environ["SHADOW_ENGINE"] = "none"
+    os.environ["API_TOKEN"] = ""
+    sys.argv = ["speaker_recognition", "--host", API_HOST, "--port", str(port),
+                "--log-level", "error", "--no-access-log"]
+    from speaker_recognition.__main__ import main
 
-    uvicorn.run(app, host=API_HOST, port=port, log_level="error")
+    main()
 
 
 def read_audio_file_as_base64(file_path: Path) -> tuple[str, int]:
@@ -37,7 +44,7 @@ def read_audio_file_as_base64(file_path: Path) -> tuple[str, int]:
 
 
 @pytest.fixture(scope="module")
-def api_server() -> str:
+def api_server(tmp_path_factory: pytest.TempPathFactory) -> str:
     """Start API server for testing."""
     import time
 
@@ -50,7 +57,12 @@ def api_server() -> str:
     api_base_url = f"http://{API_HOST}:{port}"
     # The suite can initialize Torch in the parent before the API subprocess.
     # A fresh interpreter avoids inheriting its worker threads/locks on Linux.
-    server_process = get_context("spawn").Process(target=start_api_server, args=(port,))
+    workspace = tmp_path_factory.mktemp("speaker-service")
+    scratch_name = "a" * 64 + "_profile.txn"
+    for folder in ("embeddings", "profiles"):
+        (workspace / folder).mkdir()
+        (workspace / folder / scratch_name).write_bytes(b"unfinished transaction")
+    server_process = get_context("spawn").Process(target=start_api_server, args=(port, workspace))
     server_process.start()
 
     try:
@@ -65,6 +77,8 @@ def api_server() -> str:
             time.sleep(0.5)
         else:
             raise RuntimeError(f"API server did not become ready (exit code {server_process.exitcode})")
+        assert (workspace / "embeddings" / scratch_name).is_file()
+        assert not (workspace / "profiles" / scratch_name).exists()
         yield api_base_url
     finally:
         if server_process.is_alive():

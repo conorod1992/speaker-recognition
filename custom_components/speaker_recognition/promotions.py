@@ -10,7 +10,11 @@ from homeassistant.helpers.storage import Store
 
 from .calibration import _actual_user_for_engine_trial, contradictory_feedback
 from .const import DOMAIN
-from .enrollment import _delete_paths, _managed_media_path, _sample_location, _write_wav
+from .enrollment import (
+    _delete_paths, _sample_location, _write_wav,
+    async_retry_deletions, async_save_recordings, pending_deletions,
+)
+from .profile_state import managed_reference
 from .telemetry import get_decision_history
 
 MAX_PROMOTED_PER_USER = 6
@@ -44,15 +48,54 @@ def pending_promotions(hass, user_id: str | None = None) -> list[dict]:
     ]
 
 
+def promotion_target(hass, decision_id: str) -> tuple[str, int | None] | None:
+    """Find the still-referenced copy, even while a commit is in progress."""
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        # The options can already contain a replacement even though the
+        # backend still has the original, which a rejection would restore.
+        runtime = getattr(entry, "runtime_data", None)
+        state = getattr(runtime, "profiles", None)
+        profiles = list(entry.options.get("voice_samples", []))
+        if state is not None:
+            profiles.extend(item["row"] for item in state.confirmed.values())
+            profiles.extend(item["row"] for item in state.pending.values())
+        for profile in profiles:
+            for index, item in enumerate(_items(profile)):
+                if isinstance(item, dict) and item.get("decision_id") == decision_id:
+                    return profile["user"], index
+    for row in pending_promotions(hass):
+        if row["decision_id"] == decision_id:
+            return row["user"], None
+    return None
+
+
+def validate_promoted_labels(hass, promoted: list[dict], user: str) -> bool:
+    """A pending copy cannot override a corrected or missing label."""
+    history = get_decision_history(hass)
+    return all(
+        history is not None
+        and (record := history.decision(item["decision_id"])) is not None
+        and confirmed_user(record) == user
+        for item in promoted
+    )
+
+
 async def async_setup_promotions(hass) -> None:
     data = hass.data.setdefault(DOMAIN, {})
     if "promotion_store" in data:
         return
-    store = Store(hass, 1, f"{DOMAIN}.promoted_samples")
+    store = Store(hass, 1, f"{DOMAIN}.promoted_samples", private=True, atomic_writes=True)
     saved = await store.async_load()
     rows = saved.get("samples", []) if isinstance(saved, dict) else []
     rows = rows if isinstance(rows, list) else []
-    data["promoted_samples"] = [
+    data["promoted_samples"] = _valid_promotions(rows)
+    data["promotion_store"] = store
+    data["promotion_store_cleanup"] = pending_deletions(saved)
+
+
+def _valid_promotions(rows):
+    """Keep well-formed references across a temporary media outage."""
+    return [
         row
         for row in rows
         if isinstance(row, dict)
@@ -60,15 +103,19 @@ async def async_setup_promotions(hass) -> None:
             isinstance(row.get(key), str) and row[key]
             for key in ("user", "decision_id", "media_content_id")
         )
-        and _managed_media_path(hass, row["media_content_id"]) is not None
+        and managed_reference(row["media_content_id"])
     ][:MAX_PENDING_PROMOTIONS]
-    data["promotion_store"] = store
 
 
-async def _save(hass, rows) -> None:
+async def _save(hass, rows, *, discard=(), new_path=None) -> None:
     data = hass.data[DOMAIN]
-    await data["promotion_store"].async_save({"samples": rows})
+    store = data["promotion_store"]
+    retained = {row["media_content_id"] for row in rows}
+    pending = (data.get("promotion_store_cleanup", set()) | set(discard)) - retained
+    payload = {"samples": rows, "pending_delete": sorted(pending)}
+    await async_save_recordings(hass, store, payload, "training queue", new_path)
     data["promoted_samples"] = rows
+    data["promotion_store_cleanup"] = pending
 
 
 def _items(row):
@@ -98,16 +145,13 @@ async def async_reconcile_promotions(hass, samples) -> None:
             for row in rows
             if row["user"] in users and row["decision_id"] not in committed
         ]
-        if retained != rows:
-            await _save(hass, retained)
-        paths = [
-            _managed_media_path(hass, row["media_content_id"])
-            for row in rows
+        removed = {
+            row["media_content_id"] for row in rows
             if row["user"] not in users and row["decision_id"] not in committed
-        ]
-        await hass.async_add_executor_job(
-            _delete_paths, [path for path in paths if path is not None]
-        )
+        }
+        if retained != rows:
+            await _save(hass, retained, discard=removed)
+        await async_retry_deletions(hass, "promotion_store")
 
 
 async def async_promote_decision(hass, entry, decision_id: str) -> dict:
@@ -141,6 +185,7 @@ async def async_promote_decision(hass, entry, decision_id: str) -> dict:
             or user.system_generated
             or not user.is_active
             or runtime is None
+            or target in getattr(runtime, "conflicts", set())
             or target not in runtime.enrolled_users
             or target not in runtime.configured_users
         ):
@@ -178,8 +223,8 @@ async def async_promote_decision(hass, entry, decision_id: str) -> dict:
         ):
             raise ValueError("Invalid retained PCM audio")
         path, media_id = _sample_location(hass, target, 6 + total)
+        await hass.async_add_executor_job(_write_wav, path, pcm, rate)
         try:
-            await hass.async_add_executor_job(_write_wav, path, pcm, rate)
             # Recheck after disk I/O: a simultaneous user/profile removal must not
             # leave a new staged recording assigned to an ineligible profile.
             user = await hass.auth.async_get_user(target)
@@ -209,10 +254,10 @@ async def async_promote_decision(hass, entry, decision_id: str) -> dict:
                 "media_content_id": media_id,
                 "source": "assist",
             }
-            await _save(hass, pending + [item])
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             await hass.async_add_executor_job(_delete_paths, [path])
             raise
+        await _save(hass, pending + [item], new_path=path)
         history.mark_promoted(decision_id, target)
         from .enrollment_quality import schedule_quality_analysis
 
@@ -231,13 +276,11 @@ async def async_discard_promotions(hass, user_id: str) -> None:
             raise ValueError("Training is in progress")
         rows = pending_promotions(hass)
         discarded = [row for row in rows if row["user"] == user_id]
-        await _save(hass, [row for row in rows if row["user"] != user_id])
-        paths = [
-            _managed_media_path(hass, row["media_content_id"]) for row in discarded
-        ]
-        await hass.async_add_executor_job(
-            _delete_paths, [path for path in paths if path is not None]
+        await _save(
+            hass, [row for row in rows if row["user"] != user_id],
+            discard=[row["media_content_id"] for row in discarded],
         )
+        await async_retry_deletions(hass, "promotion_store")
         from .enrollment_quality import schedule_quality_analysis
 
         schedule_quality_analysis(hass, user_id)

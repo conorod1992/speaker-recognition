@@ -293,7 +293,8 @@ def test_failed_training_logs_error_and_leaves_model_untrained(
             TrainingRequest(voice_samples=[VoiceSample(user="alice", audio=invalid)])
         )
     assert not recognizer.is_trained
-    assert "Error processing voice sample 1 for user alice" in caplog.text
+    assert "Error processing voice sample 1" in caplog.text
+    assert "alice" not in caplog.text
 
 
 def test_restart_recovers_profile_stranded_in_backup(recognizer_factory) -> None:

@@ -64,6 +64,12 @@ class ResemblyzerEngine:
         self._encoder: Any = resemblyzer.VoiceEncoder()
 
     @property
+    def embedding_dimension(self) -> int | None:
+        """Use the actual output layer when the encoder exposes one."""
+        size = getattr(getattr(self._encoder, "linear", None), "out_features", None)
+        return size if isinstance(size, int) else None
+
+    @property
     def encoder(self) -> Any:
         """Return the underlying encoder for transitional compatibility/tests."""
         return self._encoder
@@ -101,6 +107,7 @@ class EcapaTdnnEngine:
         display_name="ECAPA-TDNN (SpeechBrain)",
         experimental=True,
     )
+    embedding_dimension = 192
 
     def __init__(self, model_cache_directory: str = DEFAULT_MODEL_CACHE_DIR) -> None:
         self._model_cache_directory = Path(model_cache_directory) / ECAPA_ENGINE_ID

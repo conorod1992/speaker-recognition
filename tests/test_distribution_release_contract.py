@@ -129,3 +129,72 @@ def test_python39_release_packaging_uses_a_supported_runner() -> None:
         package = source.split("\n  package:\n", 1)[1].split("\n  docker:\n", 1)[0]
         assert "runs-on: ubuntu-24.04" in package
         assert 'python-version: "3.9"' in package
+
+
+def test_release_requires_all_source_checks_before_publishing() -> None:
+    workflows = ROOT / ".github/workflows"
+    release = (workflows / "release.yml").read_text(encoding="utf-8")
+    gates = {
+        "check-code": "quality",
+        "check-ui": "integration-quality",
+        "check-ha": "real-ha",
+        "check-addon": "addon-acceptance",
+        "check-bridge": "real-ha-addon-bridge",
+    }
+    for job, workflow in gates.items():
+        gate = release.split(f"  {job}:\n", 1)[1].split("\n\n", 1)[0]
+        assert f"uses: ./.github/workflows/{workflow}.yml" in gate
+        assert "continue-on-error" not in gate
+        source = (workflows / f"{workflow}.yml").read_text(encoding="utf-8")
+        assert "  workflow_call:" in source
+    assert "release_gate: true" in release
+    assert f"  prepare:\n    needs: [{', '.join(gates)}]" in release
+    assert 'if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]]' in release
+    for job in ("package", "docker", "build-addon"):
+        assert f"  {job}:\n    needs: prepare" in release
+
+
+def test_harness_compatibility_constraint_is_scoped_to_affected_version() -> None:
+    file = "tests_real_ha/constraints-0.13.375.txt"
+    assert "habluetooth==9.0.0" in (ROOT / file).read_text(encoding="utf-8")
+    workflows = ROOT / ".github/workflows"
+    for job in ("real-ha", "real-ha-addon-bridge"):
+        text = (workflows / f"{job}.yml").read_text(encoding="utf-8")
+        assert "outputs.harness-version == '0.13.375'" in text
+        setting = f'PIP_CONSTRAINT=$GITHUB_WORKSPACE/{file}" >> "$GITHUB_ENV"'
+        assert text.index(setting) < text.index("python -m pip install")
+    probe = (workflows / "real-ha.yml").read_text(encoding="utf-8")
+    assert """inputs.release_gate && '["stable"]'""" in probe
+
+
+def test_readme_profile_api_examples_follow_the_request_schema() -> None:
+    import json
+    from speaker_recognition.models import ProfileSyncRequest, TrainingRequest
+
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    def example(section: str, language: str) -> str:
+        return readme.split(section, 1)[1].split(f"```{language}\n", 1)[1].split("```", 1)[0]
+
+    training = TrainingRequest.model_validate_json(example("## `POST /train`", "json"))
+    assert training.transaction and training.transaction.expected_revision is None
+    assert len({row.audio.audio_data for row in training.voice_samples}) >= 3
+    sync = ProfileSyncRequest.model_validate(json.loads(example("## `POST /profiles/sync`", "json")))
+    assert sync.desired_users == ["Alice"] and "Bob" in (sync.remove_revisions or {})
+    client = example("# Python client", "python")
+    compile(client, "README.md", "exec")
+    assert 'result.user_id if result.accepted else "Unknown"' in client
+    assert "result.confidence:.2%" not in client
+
+
+def test_wheel_discovers_only_the_public_package():
+    """The separate Supervisor copy is an image build input."""
+    import json
+    from setuptools import find_namespace_packages
+
+    config = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    find = config.split("[tool.setuptools.packages.find]", 1)[1]
+    include = json.loads(next(line.split("=", 1)[1] for line in find.splitlines()
+                              if line.startswith("include = ")))
+    packages = find_namespace_packages(where=str(ROOT), include=include)
+    assert "speaker_recognition" in packages
+    assert all(package.split(".")[0] == "speaker_recognition" for package in packages)

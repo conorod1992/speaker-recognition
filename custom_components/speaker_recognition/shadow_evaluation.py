@@ -105,16 +105,8 @@ def async_setup_shadow_evaluation(
         if recognition is None:
             return
 
-        # Register the authoritative result before the ordinary history listener runs.
-        # This preserves backend engine/latency metadata without changing the STT event
-        # schema or putting ordinary experimental work on the Assist critical path.
-        enriched = dict(event.data)
-        diagnostics = recognition.pop_authoritative_diagnostics(pcm_audio)
-        if diagnostics is not None:
-            enriched["engine_id"] = diagnostics[0]
-            enriched["backend_processing_seconds"] = diagnostics[1]
-        history.record_event(enriched)
-
+        # The STT event itself carries the engine and latency of this turn.
+        # Leave history to its listener even if another turn has identical PCM.
         # A dedicated live evaluation timestamps the real Resemblyzer/STT race first,
         # then measures ECAPA immediately after the Assist turn on the identical PCM.
         # Projecting that call duration onto the same model-start point avoids making

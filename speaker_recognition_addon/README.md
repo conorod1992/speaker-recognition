@@ -14,15 +14,15 @@ Arm (`aarch64`) Home Assistant systems.
 1. In Home Assistant, open **Settings > Apps > Install app**.
 2. Open the three-dot menu, choose **Repositories**, and add
    `https://github.com/conorod1992/speaker-recognition`.
-3. Find **Speaker Recognition**, select **Install**, and wait for the local image
-   build to finish.
+3. Find **Speaker Recognition**, select **Install**, and wait for Home Assistant
+   to download the image for your architecture.
 4. Keep the default configuration for the first start, then select **Start**.
 5. Open **Logs**. A healthy start reports the selected configuration, the
    Supervisor-discovered trusted local host addresses, loads the Resemblyzer
    voice encoder, and starts Uvicorn on `0.0.0.0:8099`.
 
-The first installation can take several minutes because Supervisor builds the
-CPU-only machine-learning runtime locally.
+The release image includes the CPU runtime. The first download and model
+warm-up can take several minutes.
 
 ## About
 
@@ -92,6 +92,17 @@ with the token as username or password is also supported).
 The `/health` response includes `status`, `trained`, `enrolled_users`, and encoder
 warm-up information. The profile fields let the integration restore recognition
 availability without retraining on each Home Assistant restart.
+
+Update the app before the integration and verify `profile_protocol` is 1.
+The `profile_revisions` map identifies committed profile versions. A busy
+snapshot cannot confirm whether training finished. HA retries from its saved
+media references after an interrupted request. Keep the embeddings and
+enrollment media together when backing up.
+
+To remove a paired voice use **Voices → Remove selected voice** in HA. Direct
+API clients should always pass `remove_revisions` with `desired_users` to
+`/profiles/sync`. An empty map preserves everything. Omitting the map requests
+legacy full-roster synchronization and can erase other profiles.
 
 ## Data persistence
 

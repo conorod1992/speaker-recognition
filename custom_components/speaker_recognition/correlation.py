@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextvars import ContextVar
 from dataclasses import dataclass
+from weakref import ReferenceType, ref
 
 
 @dataclass(frozen=True)
@@ -32,6 +34,8 @@ class CorrelatedRecognition:
     timed_out: bool = False
     insufficient_speech: bool = False
     whisper_pending: bool = False
+    enrollment_session_id: str | None = None
+    profile_signature: str | None = None
 
     @property
     def recognition_status(self) -> str:
@@ -43,9 +47,45 @@ class CorrelatedRecognition:
         return "evaluated" if self.candidate_user_id else "unavailable"
 
 
-_current_recognition: ContextVar[CorrelatedRecognition | None] = ContextVar(
+@dataclass
+class AssistTurn:
+    """A single STT invocation prepared by one Assist pipeline task."""
+
+    owner: ReferenceType[asyncio.Task]
+    provider: object
+    metadata: object
+    claimed: bool = False
+    decision: CorrelatedRecognition | None = None
+
+
+_current_recognition: ContextVar[CorrelatedRecognition | AssistTurn | None] = ContextVar(
     "speaker_recognition_current_turn", default=None
 )
+
+
+def prepare_assist_turn(provider: object, metadata: object) -> None:
+    """HA asks for audio processing in the pipeline before it dispatches STT.
+
+    Some Core versions run transcription in a child task, which inherits
+    context values but cannot set a ContextVar in its parent. Share one
+    request-specific object. No global, transcript or time-based lookup.
+    """
+    if (owner := asyncio.current_task()) is not None:
+        _current_recognition.set(AssistTurn(ref(owner), provider, metadata))
+
+
+def begin_stt_turn(provider: object, metadata: object) -> AssistTurn | None:
+    """Claim the exact preparation once, or use ordinary task-local handoff."""
+    turn = _current_recognition.get()
+    clear_correlated_recognition()
+    if (not isinstance(turn, AssistTurn) or turn.claimed or turn.provider is not provider
+            or turn.metadata is not metadata):
+        return None
+    owner = turn.owner()
+    if owner is None or owner.done():
+        return None
+    turn.claimed = True
+    return turn
 
 
 def clear_correlated_recognition() -> None:
@@ -53,13 +93,25 @@ def clear_correlated_recognition() -> None:
     _current_recognition.set(None)
 
 
-def set_correlated_recognition(result: CorrelatedRecognition) -> None:
-    """Attach a recognition decision to the current Assist pipeline task."""
-    _current_recognition.set(result)
+def set_correlated_recognition(
+    result: CorrelatedRecognition, turn: AssistTurn | None = None
+) -> None:
+    """Return one decision to the originating pipeline, including from child STT."""
+    if turn is None:
+        _current_recognition.set(result)
+        return
+    turn.decision = result
+    if turn.owner() is asyncio.current_task():
+        _current_recognition.set(turn)
 
 
 def take_correlated_recognition() -> CorrelatedRecognition | None:
-    """Consume the recognition decision attached to the current Assist task."""
+    """Only the calling pipeline can consume its decision, exactly once."""
     result = _current_recognition.get()
-    _current_recognition.set(None)
+    clear_correlated_recognition()
+    if isinstance(result, AssistTurn):
+        if result.owner() is not asyncio.current_task():
+            return None
+        decision, result.decision = result.decision, None
+        return decision
     return result

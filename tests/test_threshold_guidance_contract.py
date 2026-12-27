@@ -10,7 +10,10 @@ def test_websocket_exposes_analysis_and_manual_apply() -> None:
 
     assert 'f"{DOMAIN}/calibration_analysis"' in source
     assert 'f"{DOMAIN}/apply_recommended_threshold"' in source
-    assert "analyze_thresholds(history.labelled(), current_threshold)" in source
+    worker = (ROOT / "calibration_runtime.py").read_text(encoding="utf-8")
+    assert "await hass.async_add_executor_job(_calculate, inputs, records)" in worker
+    assert "analyze_thresholds(scoped, threshold, policy)" in worker
+    assert source.count("await async_calibration(hass, applying=True") == 2
     assert "options[CONF_MIN_CONFIDENCE] = float(recommendation)" in source
     assert '"insufficient_evidence"' in source
     assert "vol.Required(\"entry_id\")" in source

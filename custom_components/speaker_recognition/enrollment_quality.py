@@ -8,6 +8,7 @@ import base64
 from .audio import decode_persisted_training_wav, read_bounded_wav
 from .const import DOMAIN
 from .enrollment import _managed_media_path
+from .recognition import duplicate_positions
 
 
 def _snapshot(hass, user_id):
@@ -36,13 +37,24 @@ def schedule_quality_analysis(hass, user_id):
         None,
     )
     quality = data.setdefault("enrollment_quality", {})
-    if runtime is None:
+    if (runtime is None or user_id in getattr(runtime, "conflicts", set())
+            or (user_id in getattr(runtime, "enrolled_users", set())
+                and user_id not in getattr(runtime, "configured_users", set()))):
         quality[user_id] = {"state": "unavailable"}
         return
     quality[user_id] = {"state": "analyzing"}
     tasks = data.setdefault("enrollment_quality_tasks", {})
     if user_id not in tasks or tasks[user_id].done():
         tasks[user_id] = hass.async_create_task(_analyze(hass, runtime, user_id))
+
+
+def _quality_audio(hass, media_id):
+    """Keep path checks, disk access and audio conversion off the HA loop."""
+    path = _managed_media_path(hass, media_id)
+    if path is None:
+        raise ValueError("Sample is not managed enrollment audio")
+    pcm, rate = decode_persisted_training_wav(read_bounded_wav(path))
+    return {"audio_data": base64.b64encode(pcm).decode("ascii"), "sample_rate": rate}
 
 
 async def _analyze(hass, runtime, user_id):
@@ -55,22 +67,9 @@ async def _analyze(hass, runtime, user_id):
                     raise ValueError("Invalid enrollment user")
                 samples = []
                 for _, media_id in snapshot:
-                    path = _managed_media_path(hass, media_id)
-                    if path is None:
-                        raise ValueError("Sample is not managed enrollment audio")
-                    wav = await hass.async_add_executor_job(read_bounded_wav, path)
-                    pcm, rate = await hass.async_add_executor_job(
-                        decode_persisted_training_wav, wav
-                    )
-                    samples.append(
-                        {
-                            "user": user_id,
-                            "audio": {
-                                "audio_data": base64.b64encode(pcm).decode("ascii"),
-                                "sample_rate": rate,
-                            },
-                        }
-                    )
+                    audio = await hass.async_add_executor_job(_quality_audio, hass, media_id)
+                    samples.append({"user": user_id, "audio": audio})
+                duplicates = await hass.async_add_executor_job(duplicate_positions, samples)
                 result = await runtime._async_post(
                     "/enrollment/quality",
                     {"voice_samples": samples},
@@ -92,7 +91,7 @@ async def _analyze(hass, runtime, user_id):
                         not in ("good", "inconsistent", "insufficient_evidence", "insufficient_speech")
                     ):
                         raise ValueError("Invalid sample assessment")
-                    mapped[index] = dict(item)
+                    mapped[index] = {**item, "duplicate": position in duplicates}
                 quality = {
                     "state": "ready",
                     "samples": mapped,

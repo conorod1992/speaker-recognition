@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from collections import OrderedDict, defaultdict
 import hashlib
+from uuid import uuid4
+from zipfile import BadZipFile
+from zlib import error as ZlibError
 import logging
 from pathlib import Path
 from time import monotonic
@@ -12,6 +15,7 @@ from typing import Any, BinaryIO, Optional
 import numpy as np
 from numpy.typing import NDArray
 
+from speaker_recognition import profile_storage
 from speaker_recognition.const import DEFAULT_ENGINE_ID
 from speaker_recognition.engines import InsufficientSpeechError, SpeakerEmbeddingEngine, create_engine
 from speaker_recognition.models import (
@@ -38,6 +42,13 @@ PROFILE_SAMPLE_WEIGHT = 0.5
 OUTLIER_MIN_GAP = 0.10
 PROFILE_SCHEMA_VERSION = 2
 LEGACY_PROFILE_SCHEMA_VERSION = 1
+
+
+_INVALID_ARCHIVE = (OSError, EOFError, AttributeError, RuntimeError, BadZipFile, ZlibError, ValueError, KeyError, TypeError, OverflowError, IndexError)
+
+
+class RevisionConflict(ValueError):
+    """A saved profile changed since the caller observed it."""
 
 
 class SpeakerRecognizer:
@@ -120,89 +131,98 @@ class SpeakerRecognizer:
             raise ValueError("profile contains no embedding engine ID")
         return engine_id
 
+    @property
+    def profile_revisions(self) -> dict[str, str]:
+        """Opaque committed IDs, never derived from HA user names alone."""
+        return dict(self._revisions)
+
+    def _load_profile(self, path: Path, dimension: Optional[int]) -> Optional[int]:
+        with np.load(path, allow_pickle=False) as profile:
+            version = int(profile["schema_version"].item())
+            if self._profile_engine_id(profile, version) != self.engine_id:
+                return dimension
+            user_id = str(profile["user_id"].item())
+            if not user_id or self._profile_path(user_id) != path.with_suffix(".npz"):
+                raise ValueError("Invalid profile identity")
+            embedding = self._normalize_embedding(profile["centroid"])
+            if dimension is not None and embedding.size != dimension:
+                raise ValueError("Incompatible embedding dimension")
+            samples = np.asarray(profile["sample_embeddings"])
+            if samples.ndim != 2 or not samples.shape[0] or samples.shape[1] != embedding.size:
+                raise ValueError("Invalid sample shape")
+            normalized = np.stack([self._normalize_embedding(row) for row in samples])
+            if "sample_numbers" in profile:
+                stored = profile["sample_numbers"]
+                if (stored.shape != (len(normalized),) or stored.dtype.kind not in "iu"
+                        or np.any(stored < 1) or np.any(stored[1:] <= stored[:-1])):
+                    raise ValueError("Invalid sample numbering")
+                numbers = tuple(int(index) for index in stored)
+            else:
+                numbers = tuple(range(1, len(normalized) + 1))
+            revision = (str(profile["revision"].item()) if "revision" in profile
+                        else hashlib.sha256(path.read_bytes()).hexdigest())
+            if not revision:
+                raise ValueError("Missing profile revision")
+            digest = str(profile["request_digest"].item()) if "request_digest" in profile else ""
+            receipt = TrainingResult.model_validate_json(str(profile["receipt"].item())) if digest else None
+            if receipt and receipt.profile_revisions != {user_id: revision}:
+                raise ValueError("Invalid transaction receipt")
+        if path.suffix == ".bak":
+            path.replace(path.with_suffix(".npz"))
+            _LOGGER.warning("Recovered speaker profile from backup")
+        self._reference_embeddings[user_id] = embedding
+        self._sample_embeddings[user_id] = normalized
+        self._sample_numbers[user_id] = numbers
+        self._revisions[user_id] = revision
+        if receipt is not None:
+            self._receipts[user_id] = (digest, receipt)
+        return int(embedding.size)
+
     def _load_embeddings(self) -> None:
-        """Load persisted profiles compatible with the active embedding engine."""
+        """Recover interrupted updates, then validate each archive independently."""
         self._reference_embeddings = {}
         self._sample_embeddings = {}
-        if not self._embeddings_directory.is_dir():
-            self._is_trained = False
+        self._sample_numbers: dict[str, tuple[int, ...]] = {}
+        self._revisions: dict[str, str] = {}
+        self._receipts: dict[str, tuple[str, TrainingResult]] = {}
+        self.invalid_profile_count = 0
+        self._is_trained = False
+        directory = self._embeddings_directory
+        if not directory.is_dir():
             return
-
-        # A process crash may occur after the old profile was moved to .bak
-        # but before its replacement was installed. Restore only a missing
-        # target; never overwrite a profile that completed replacement.
-        for backup in self._embeddings_directory.glob("*_profile.bak"):
-            target = backup.with_suffix(".npz")
-            if target.exists():
-                continue
-            try:
-                with np.load(backup, allow_pickle=False) as profile:
-                    schema_version = int(profile["schema_version"].item())
-                    if self._profile_engine_id(profile, schema_version) != self.engine_id:
-                        continue
-                    user_id = str(profile["user_id"].item())
-                    if self._profile_path(user_id) != target:
-                        continue
-                    centroid = self._normalize_embedding(profile["centroid"])
-                    samples = np.asarray(profile["sample_embeddings"])
-                    if (
-                        samples.ndim != 2
-                        or samples.shape[0] == 0
-                        or samples.shape[1] != centroid.size
-                        or not np.isfinite(samples).all()
-                    ):
-                        continue
-                backup.replace(target)
-                _LOGGER.warning("Recovered interrupted speaker profile update: %s", target)
-            except (OSError, ValueError, KeyError):
-                _LOGGER.warning("Unable to recover interrupted profile backup: %s", backup)
-
-        expected_dimension: Optional[int] = None
-        for profile_path in self._embeddings_directory.glob("*_profile.npz"):
-            try:
-                with np.load(profile_path, allow_pickle=False) as profile:
-                    schema_version = int(profile["schema_version"].item())
-                    if self._profile_engine_id(profile, schema_version) != self.engine_id:
-                        continue
-                    user_id = str(profile["user_id"].item())
-                    embedding = self._normalize_embedding(profile["centroid"])
-                    sample_embeddings = np.asarray(profile["sample_embeddings"])
-                    if (
-                        not user_id
-                        or sample_embeddings.ndim != 2
-                        or sample_embeddings.shape[0] == 0
-                        or sample_embeddings.shape[1] != embedding.size
-                        or not np.isfinite(sample_embeddings).all()
-                    ):
-                        raise ValueError("profile contains invalid sample embeddings")
-                    if expected_dimension is not None and embedding.size != expected_dimension:
-                        raise ValueError("profile embedding dimension is incompatible")
-                    expected_dimension = embedding.size
-                    normalized_samples = np.stack(
-                        [self._normalize_embedding(sample) for sample in sample_embeddings]
-                    ).astype(np.float32, copy=False)
-                    self._reference_embeddings[user_id] = embedding
-                    self._sample_embeddings[user_id] = normalized_samples
-            except (KeyError, OSError, ValueError):
-                _LOGGER.warning("Ignoring invalid saved profile: %s", profile_path)
+        profile_storage.recover(directory)
+        profile_storage.discard_staging(directory)
+        dimension = getattr(self._engine, "embedding_dimension", None)
+        targets = set(directory.glob("*_profile.npz"))
+        targets.update(path.with_suffix(".npz") for path in directory.glob("*_profile.bak"))
+        for target in sorted(targets):
+            for path in (target, target.with_suffix(".bak")):
+                if not path.exists():
+                    continue
+                try:
+                    dimension = self._load_profile(path, dimension)
+                    break
+                except _INVALID_ARCHIVE as error:
+                    _LOGGER.warning("Unreadable speaker profile (%s)", type(error).__name__)
+            else:
+                self.invalid_profile_count += 1
 
         if self.engine_id == DEFAULT_ENGINE_ID:
-            for embedding_path in self._embeddings_directory.glob("*_embedding.npy"):
-                user_id = embedding_path.name[: -len("_embedding.npy")]
+            for path in directory.glob("*_embedding.npy"):
+                user_id = path.name[: -len("_embedding.npy")]
                 if not user_id or user_id in self._reference_embeddings:
                     continue
                 try:
-                    embedding = self._normalize_embedding(
-                        np.load(embedding_path, allow_pickle=False)
-                    )
-                    if expected_dimension is not None and embedding.size != expected_dimension:
-                        raise ValueError("legacy embedding dimension is incompatible")
-                    expected_dimension = embedding.size
+                    embedding = self._normalize_embedding(np.load(path, allow_pickle=False))
+                    if dimension is not None and embedding.size != dimension:
+                        raise ValueError("Incompatible legacy embedding dimension")
+                    revision = hashlib.sha256(path.read_bytes()).hexdigest()
                     self._reference_embeddings[user_id] = embedding
-                    self._sample_embeddings[user_id] = embedding.reshape(1, -1)
-                except (OSError, ValueError):
-                    _LOGGER.warning("Ignoring invalid saved embedding: %s", embedding_path)
-
+                    self._revisions[user_id] = revision
+                    dimension = embedding.size
+                except _INVALID_ARCHIVE as error:
+                    self.invalid_profile_count += 1
+                    _LOGGER.warning("Unreadable legacy speaker profile (%s)", type(error).__name__)
         self._is_trained = bool(self._reference_embeddings)
         if self._is_trained:
             _LOGGER.info(
@@ -277,24 +297,25 @@ class SpeakerRecognizer:
         )
 
     def profile_snapshot(self) -> tuple[
-        dict[str, NDArray[np.float32]], dict[str, NDArray[np.float32]]
+        dict[str, NDArray[np.float32]], dict[str, NDArray[np.float32]], dict[str, tuple[int, ...]]
     ]:
         """Copy immutable diagnostic inputs while the API holds its short lock."""
         return (
             {user: value.copy() for user, value in self._reference_embeddings.items()},
             {user: value.copy() for user, value in self._sample_embeddings.items()
              if isinstance(value, np.ndarray)},
+            dict(self._sample_numbers),
         )
 
     def profile_health(
-        self, snapshot: tuple[dict[str, NDArray[np.float32]], dict[str, NDArray[np.float32]]]
+        self, snapshot: tuple[dict[str, NDArray[np.float32]], dict[str, NDArray[np.float32]], dict[str, tuple[int, ...]]]
     ) -> ProfileHealthResult:
         """Compute cross-profile diagnostics without inference or derived persistence.
 
         Distance <0.10 and sample competitor similarity >=0.80 with an own-vs-other
         gap <=0.05 are conservative review heuristics, never recognition gates.
         """
-        references, samples = snapshot
+        references, samples, sample_numbers = snapshot
         normalized: dict[str, NDArray[np.float32]] = {}
         dimension: Optional[int] = None
         for user in sorted(references):
@@ -321,7 +342,8 @@ class SpeakerRecognizer:
                 for index, sample in enumerate(raw, 1):
                     try:
                         valid.append(self._normalize_embedding(sample))
-                        indexes.append(index)
+                        positions = sample_numbers.get(user, ())
+                        indexes.append(positions[index - 1] if index <= len(positions) else index)
                     except ValueError:
                         incomplete = True
             consistency = self._profile_diagnostics(np.stack(valid))[0] if len(valid) >= 2 else None
@@ -359,72 +381,43 @@ class SpeakerRecognizer:
         digest = hashlib.sha256(user_id.encode("utf-8")).hexdigest()
         return self._embeddings_directory / f"{digest}_profile.npz"
 
-    def _write_profile(
-        self,
-        profile_file: BinaryIO,
-        user_id: str,
-        centroid: NDArray[np.float32],
-        sample_embeddings: NDArray[np.float32],
-    ) -> None:
-        """Write a versioned profile archive with its embedding engine identity."""
-        np.savez(
-            profile_file,
-            schema_version=np.array(PROFILE_SCHEMA_VERSION, dtype=np.int16),
-            engine_id=np.array(self.engine_id),
-            user_id=np.array(user_id),
-            centroid=centroid,
-            sample_embeddings=sample_embeddings,
-        )
-
     def _persist_profiles_transactionally(
         self,
         profiles: dict[str, tuple[NDArray[np.float32], NDArray[np.float32]]],
+        result: Optional[TrainingResult] = None,
+        request_digest: str = "",
     ) -> None:
-        """Stage and commit all requested profile files, rolling back on failure."""
-        staged: dict[str, Path] = {}
-        backups: dict[str, Path] = {}
-        committed: list[str] = []
-        try:
-            for user_id, (centroid, samples) in profiles.items():
-                target = self._profile_path(user_id)
-                temporary = target.with_suffix(".txn")
-                with temporary.open("wb") as profile_file:
-                    self._write_profile(profile_file, user_id, centroid, samples)
-                staged[user_id] = temporary
+        targets = {self._profile_path(user): user for user in profiles}
+        revisions = result.profile_revisions if result else {user: uuid4().hex for user in profiles}
 
-            for user_id in profiles:
-                target = self._profile_path(user_id)
-                backup = target.with_suffix(".bak")
-                if target.exists():
-                    if backup.exists():
-                        backup.unlink()
-                    target.replace(backup)
-                    backups[user_id] = backup
-                staged[user_id].replace(target)
-                committed.append(user_id)
-        except Exception:
-            for user_id in reversed(committed):
-                target = self._profile_path(user_id)
-                if target.exists():
-                    target.unlink()
-                restored_backup = backups.get(user_id)
-                if restored_backup is not None and restored_backup.exists():
-                    restored_backup.replace(target)
-            for user_id, backup in backups.items():
-                target = self._profile_path(user_id)
-                if user_id not in committed and backup.exists() and not target.exists():
-                    backup.replace(target)
-            raise
-        finally:
-            for temporary in staged.values():
-                if temporary.exists():
-                    temporary.unlink()
+        numbers: dict[str, tuple[int, ...]] = {}
+        for user, (_, samples) in profiles.items():
+            omitted = set(result.outlier_samples.get(user, []) + result.failed_samples.get(user, [])) if result else set()
+            numbers[user] = tuple(i for i in range(1, len(samples) + len(omitted) + 1) if i not in omitted)
 
-        for backup in backups.values():
-            try:
-                backup.unlink(missing_ok=True)
-            except OSError:
-                _LOGGER.warning("Committed profile backup cleanup deferred: %s", backup)
+        def write(stream: BinaryIO, path: Path) -> None:
+            user = targets[path]
+            centroid, samples = profiles[user]
+            np.savez(
+                stream,
+                schema_version=np.array(PROFILE_SCHEMA_VERSION, dtype=np.int16),
+                engine_id=np.array(self.engine_id),
+                user_id=np.array(user),
+                centroid=centroid,
+                sample_embeddings=samples,
+                sample_numbers=np.array(numbers[user], dtype=np.int32),
+                revision=np.array(revisions[user]),
+                request_digest=np.array(request_digest),
+                receipt=np.array(result.model_dump_json() if request_digest and result else ""),
+            )
+
+        profile_storage.install(self._embeddings_directory, list(targets), write)
+        self._revisions.update(revisions)
+        self._sample_numbers.update(numbers)
+        for user in profiles:
+            self._receipts.pop(user, None)
+            if result and request_digest:
+                self._receipts[user] = (request_digest, result.model_copy(deep=True))
         if self.engine_id == DEFAULT_ENGINE_ID:
             for user_id in profiles:
                 legacy_name = f"{user_id}_embedding.npy"
@@ -433,26 +426,31 @@ class SpeakerRecognizer:
                     try:
                         legacy.unlink(missing_ok=True)
                     except OSError:
-                        _LOGGER.warning("Committed legacy profile cleanup deferred: %s", legacy)
+                        _LOGGER.warning("Committed legacy profile cleanup deferred")
 
-    def sync_profiles(self, desired_users: set[str]) -> list[str]:
-        """Remove persisted profiles that are no longer configured."""
+    def sync_profiles(
+        self, desired_users: set[str], remove_revisions: Optional[dict[str, str]] = None
+    ) -> list[str]:
+        """Optionally scope deletion to explicitly named, unchanged revisions."""
+        obsolete = set(self._reference_embeddings) - desired_users
+        if remove_revisions is not None:
+            obsolete.intersection_update(remove_revisions)
+            if any(self._revisions[user] != remove_revisions[user] for user in obsolete):
+                raise RevisionConflict("Profile changed before removal")
         removed: list[str] = []
-        for user_id in sorted(set(self._reference_embeddings) - desired_users):
+        for user_id in sorted(obsolete):
             path = self._profile_path(user_id)
-            # Remove recovery state first so a restart cannot resurrect a
-            # deliberately deleted profile after an interrupted replacement.
-            path.with_suffix(".bak").unlink(missing_ok=True)
-            if path.exists():
-                path.unlink()
-            if self.engine_id == DEFAULT_ENGINE_ID:
-                legacy_name = f"{user_id}_embedding.npy"
-                if Path(legacy_name).name == legacy_name:
-                    legacy = self._embeddings_directory / legacy_name
-                    if legacy.exists():
-                        legacy.unlink()
+            legacy_name = f"{user_id}_embedding.npy"
+            legacy = None
+            if self.engine_id == DEFAULT_ENGINE_ID and Path(legacy_name).name == legacy_name:
+                legacy = self._embeddings_directory / legacy_name
+            profile_storage.remove(path, legacy)
             self._reference_embeddings.pop(user_id, None)
             self._sample_embeddings.pop(user_id, None)
+            self._sample_numbers.pop(user_id, None)
+            self._revisions.pop(user_id, None)
+            self._receipts.pop(user_id, None)
+            self._preview_embeddings.clear()
             removed.append(user_id)
         self._is_trained = bool(self._reference_embeddings)
         return removed
@@ -541,6 +539,21 @@ class SpeakerRecognizer:
         for sample in request.voice_samples:
             samples_by_user[sample.user].append(sample.audio)
 
+        transaction = request.transaction
+        digest = ""
+        if transaction:
+            user = next(iter(samples_by_user))
+            digest = hashlib.sha256(request.model_dump_json().encode()).hexdigest()
+            current = self._revisions.get(user)
+            if current == transaction.operation_id:
+                receipt = self._receipts.get(user)
+                if receipt and receipt[0] == digest:
+                    return receipt[1].model_copy(deep=True)
+                raise RevisionConflict("Operation ID already used for different training data")
+            if current != transaction.expected_revision:
+                raise RevisionConflict("The speaker profile has changed. Refresh before retraining.")
+
+        failed_samples: dict[str, list[int]] = {}
         accepted_samples: dict[str, int] = {}
         rejected_samples: dict[str, int] = {}
         profile_consistency: dict[str, float] = {}
@@ -549,12 +562,14 @@ class SpeakerRecognizer:
         existing_dimension = (
             next(iter(self._reference_embeddings.values())).size
             if self._reference_embeddings
-            else None
+            else getattr(self._engine, "embedding_dimension", None)
         )
         request_dimension: Optional[int] = existing_dimension
 
         for user_id, audio_inputs in samples_by_user.items():
             embeddings: list[NDArray[np.float32]] = []
+            numbers: list[int] = []
+            failed_samples[user_id] = []
             for sample_number, audio_input in enumerate(audio_inputs, start=1):
                 try:
                     embedding = self._staged_embedding(audio_input)
@@ -562,12 +577,13 @@ class SpeakerRecognizer:
                         raise ValueError("sample embedding dimensions do not match profiles")
                     request_dimension = embedding.size
                     embeddings.append(embedding)
+                    numbers.append(sample_number)
                 except Exception as error:
+                    failed_samples[user_id].append(sample_number)
                     _LOGGER.error(
-                        "Error processing voice sample %d for user %s: %s",
+                        "Error processing voice sample %d (%s)",
                         sample_number,
-                        user_id,
-                        error,
+                        type(error).__name__,
                     )
 
             if embeddings:
@@ -586,7 +602,11 @@ class SpeakerRecognizer:
             accepted_samples[user_id] = len(retained)
             rejected_samples[user_id] = len(audio_inputs) - len(retained)
             profile_consistency[user_id] = consistency
-            outlier_samples[user_id] = outliers
+            outlier_samples[user_id] = [numbers[index - 1] for index in outliers]
+            if transaction and transaction.required_sample in (
+                failed_samples[user_id] + outlier_samples[user_id]
+            ):
+                raise ValueError("Replacement recording was rejected. Record it again.")
 
             if len(retained) < MIN_PROFILE_SAMPLES:
                 raise ValueError(
@@ -601,26 +621,36 @@ class SpeakerRecognizer:
             centroid = self._normalize_embedding(normalized_samples.mean(axis=0))
             proposed[user_id] = (centroid, normalized_samples)
 
-        self._persist_profiles_transactionally(proposed)
-        for user_id, (centroid, normalized_samples) in proposed.items():
-            self._reference_embeddings[user_id] = centroid
-            self._sample_embeddings[user_id] = normalized_samples
-        self._is_trained = bool(self._reference_embeddings)
-
-        updated_users = sorted(proposed)
-        return TrainingResult(
+        result = TrainingResult(
             status="success",
-            trained_users=updated_users,
-            count=len(self._reference_embeddings),
+            trained_users=sorted(proposed),
+            count=len(set(self._reference_embeddings).union(proposed)),
+            failed_samples=failed_samples,
+            profile_revisions={
+                user: transaction.operation_id if transaction else uuid4().hex for user in proposed
+            },
             engine_id=self.engine_id,
             accepted_samples=accepted_samples,
             rejected_samples=rejected_samples,
             profile_consistency=profile_consistency,
             outlier_samples=outlier_samples,
         )
+        self._persist_profiles_transactionally(proposed, result, digest)
+        for user_id, (centroid, normalized_samples) in proposed.items():
+            self._reference_embeddings[user_id] = centroid
+            self._sample_embeddings[user_id] = normalized_samples
+        self._is_trained = bool(self._reference_embeddings)
+        return result
 
     def score(self, request: RecognitionRequest) -> RecognitionScores:
         """Return raw speaker scores before applying acceptance thresholds."""
+        # A scoped caller needs a specific signal even when a service
+        # restart lost every profile. HA can then reconcile in the background.
+        scope = request.profile_revisions
+        if scope is not None and (
+            not scope or any(self._revisions.get(user) != revision for user, revision in scope.items())
+        ):
+            raise RevisionConflict("Recognition roster has changed")
         if not self._is_trained or not self._reference_embeddings:
             raise RuntimeError("Model not trained")
         chunk_embedding = self._normalize_embedding(self._embed_audio(request.audio))
@@ -630,12 +660,13 @@ class SpeakerRecognizer:
 
         scores: dict[str, float] = {}
         for user_id, reference_embedding in self._reference_embeddings.items():
+            if scope is not None and user_id not in scope:
+                continue
             samples = self._sample_embeddings.get(user_id)
             if samples is None:
                 samples = reference_embedding.reshape(1, -1)
-            scores[user_id] = self._profile_score(
-                reference_embedding, samples, chunk_embedding
-            )
+            score = self._profile_score(reference_embedding, samples, chunk_embedding)
+            scores[user_id] = min(1.0, max(-1.0, score))
         if not scores:
             raise RuntimeError("No scores calculated")
 
@@ -655,7 +686,7 @@ class SpeakerRecognizer:
         scores = self.score(request)
         policy = request.acceptance_thresholds or self._config.acceptance_thresholds
         accepted = scores.similarity >= policy.min_similarity and (
-            scores.margin is None or scores.margin >= policy.min_margin
+            scores.margin is None or (scores.margin > 0 and scores.margin >= policy.min_margin)
         )
         return RecognitionResult(
             acceptance_thresholds=policy,

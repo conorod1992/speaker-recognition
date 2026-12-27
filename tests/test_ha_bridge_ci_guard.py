@@ -26,7 +26,7 @@ def _write_report(tmp_path: Path, statuses: dict[str, str] | None = None) -> Pat
     return path
 
 
-def test_accepts_two_executed_successful_cases(tmp_path: Path) -> None:
+def test_accepts_all_executed_successful_cases(tmp_path: Path) -> None:
     verify_results(_write_report(tmp_path))
 
 
