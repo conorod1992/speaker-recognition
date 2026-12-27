@@ -687,6 +687,19 @@ class SpeakerRecognitionPanel extends HTMLElement {
     this._livePollTimer = setTimeout(poll, 1000);
   }
 
+  _confirmedSpeaker(decisionId) {
+    const row = this._history?.decisions?.find(item => item.decision_id === decisionId);
+    return row?.accepted && row.user_id && !row.identity_eligible ? { actual_user_id: row.user_id } : {};
+  }
+
+  _recognitionOutcome(item) {
+    if (!(item.accepted || item.identity_eligible) || !item.user_id) return "Not recognised";
+    const name = this._escape(this._userName(item.user_id));
+    return item.identity_applied === true ? `Recognised as ${name} (identity applied)`
+      : item.identity_applied === false || !item.identity_eligible
+        ? `Recognised as ${name} (identity not applied)` : `Recognised as ${name}`;
+  }
+
   async _submitFeedback(decisionId, feedback, actualUserId) {
     const message = {
       type: "speaker_recognition/decision_feedback",
@@ -694,6 +707,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
       feedback,
     };
     if (feedback !== "correct") message.actual_user_id = actualUserId;
+    else Object.assign(message, this._confirmedSpeaker(decisionId));
     try {
       await this._call(message);
       this._feedbackSelections.delete(decisionId);
@@ -760,7 +774,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
 
   _renderFeedbackActions(item, allowIgnore = false) {
     const decisionId = this._escape(item.decision_id);
-    const applied = Boolean(item.identity_eligible && item.user_id);
+    const applied = Boolean((item.accepted || item.identity_eligible) && item.user_id);
     const users = this._status?.users || [];
     const enrolled = (this._status?.enrolled_users || []).filter(id => users.some(u => u.id === id));
     const choices = enrolled.filter(id => !applied || id !== item.user_id)
@@ -784,9 +798,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
     if (!decisions.length) return `<p class="muted">No recognition results have been recorded yet.</p>`;
     return decisions.slice(0, 10).map(item => {
       const candidate = this._escape(this._userName(item.candidate_user_id));
-      const outcome = item.identity_eligible && item.user_id
-        ? `Recognised as ${this._escape(this._userName(item.user_id))}`
-        : "Identity not applied";
+      const outcome = this._recognitionOutcome(item);
       const margin = item.margin == null ? "n/a" : Number(item.margin).toFixed(3);
       const when = new Date(item.created_at).toLocaleString();
       let feedback = "";
@@ -896,6 +908,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
         ${!s ? `<div class="card">${this._message ? `<p role="alert">${this._escape(this._message)}</p><button id="retryStatusBtn">Retry connection</button>` : "Loading…"}</div>` : !s.configured ? `<div class="card"><strong>Finish setting up the Speaker Recognition integration first.</strong></div>` : `
           <div class="card">
             <h2>Enroll or retrain a voice</h2>
+            ${s.backend_unavailable ? '<p role="alert">Recognition service unavailable. Check the app and connection settings. Your saved profiles are retained.</p>' : ""}
             <label for="userSelect">User</label>
             <select id="userSelect">${s.users.map(u => `<option value="${u.id}" ${u.id === this._userId ? "selected" : ""}>${this._escape(u.name)}</option>`).join("")}</select>
             ${blocked || restoreError || progress?.state === "failed" && (!progress.user_id || progress.user_id === this._userId) ? `

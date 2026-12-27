@@ -214,7 +214,7 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
       type: "speaker_recognition/review_feedback",
       decision_id: decisionId,
       feedback,
-      ...(feedback === "correct" ? {} : { actual_user_id: actualUserId }),
+      ...(feedback === "correct" ? this._confirmedSpeaker(decisionId) : { actual_user_id: actualUserId }),
     };
     try {
       await this._call(message);
@@ -241,16 +241,14 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
       ? this._status.enrolled_users : [];
 
     return decisions.slice(0, 10).map(item => {
-      const applied = Boolean(item.identity_eligible && item.user_id);
+      const ambiguous = item.feedback === "correct" && item.accepted && item.user_id && !item.identity_eligible && item.actual_user_id !== item.user_id;
       const outcome = item.recognition_status === "insufficient_speech"
         ? "Insufficient speech"
         : item.recognition_status === "timeout"
         ? "Speaker identity timed out"
         : item.recognition_status === "unavailable"
         ? "Recognition unavailable"
-        : applied
-          ? `Recognised as ${this._escape(this._userName(item.user_id))}`
-          : "Not recognised";
+        : this._recognitionOutcome(item);
       const when = this._reviewWhen(item.created_at);
       const candidate = this._escape(this._userName(item.candidate_user_id));
       const margin = item.margin == null ? "n/a" : Number(item.margin).toFixed(3);
@@ -261,7 +259,7 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
           : `<button class="secondary reviewPlay" data-review-play="${this._escape(item.decision_id)}">▶ Play recording</button>`)
         : `<span class="muted">Audio unavailable</span>`;
 
-      const contradictory = item.feedback === "wrong_speaker"
+      const contradictory = ambiguous || item.feedback === "wrong_speaker"
         && item.actual_user_id && item.actual_user_id === item.user_id;
       let actions = this._renderFeedbackActions(item, !item.feedback);
       if (item.feedback) {
@@ -497,6 +495,13 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
       ["Wrong resident", "wrong_residents"],
       ["Resident missed", "resident_misses"],
     ].map(([label, key]) => `<tr><th scope="row">${label}</th><td data-label="Backend recognition">${rate(data.recognition[key])}</td><td data-label="Voice identity applied in Assist">${rate(data.application[key])}</td></tr>`).join("");
+    const hints = (data.wait_hints || []).map(item => {
+      const source = this._escape(this._hass?.states?.[item.source]?.attributes?.friendly_name || item.source);
+      const advice = item.trial_ms == null
+        ? `${Number(item.timeouts)} timed out. If these repeat, try increasing the wait by 50 ms, up to 2000 ms.`
+        : `Try a ${Number(item.trial_ms)} ms speaker wait in Settings (95th percentile rounded up plus 50 ms, capped at 2000 ms).`;
+      return `<p><strong>${source}</strong> · ${Number(item.count)} evaluated turns. ${advice}</p>`;
+    }).join("");
     const delays = data.latency.map(item => {
       const name = this._hass?.states?.[item.source]?.attributes?.friendly_name || item.source;
       return `<tr><th scope="row">${this._escape(name)}</th><td data-label="Turns">${Number(item.count)}</td><td data-label="Median">${Number(item.p50_ms)} ms</td><td data-label="95th percentile">${Number(item.p95_ms)} ms</td></tr>`;
@@ -504,6 +509,7 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     return `<details id="observedAssist">
       <summary>Observed performance over ${Number(data.turns)} Assist turns</summary>
       <p>Timeouts ${rate(data.timeouts)} · Insufficient speech ${rate(data.insufficient_speech)} · Other unavailable results ${rate(data.unavailable)}</p>
+      ${hints}
       <p>Paired shadow results ${rate(data.shadow_coverage)}. The total includes skipped turns and periods when the experimental engine was off.</p>
       <div style="overflow-x:auto">
         <table><caption>Reviewed, evaluated turns</caption>

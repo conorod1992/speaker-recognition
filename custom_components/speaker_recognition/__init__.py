@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
 import logging
 
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
@@ -11,7 +12,8 @@ from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.helpers.storage import Store
-from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
 
 from .const import (
     CONF_CONVERSATION_ENTITY,
@@ -44,6 +46,7 @@ from .lifecycle import (
 )
 from .live_evaluation import async_setup_live_model_evaluation
 from .proxy import (
+    bind_proxy_source,
     effective_proxy_source,
     proxy_unique_id,
     sync_proxy_unique_id,
@@ -61,6 +64,40 @@ from .websocket import async_register_websocket_commands
 _LOGGER = logging.getLogger(__name__)
 
 SpeakerRecognitionConfigEntry = ConfigEntry[SpeakerRecognition]
+
+
+def _backend_issue(hass, entry, unavailable):
+    """Report a sustained outage without recording addresses or user identities."""
+    issue_id = f"backend_unavailable_{entry.entry_id}"
+    if unavailable:
+        ir.async_create_issue(
+            hass, DOMAIN, issue_id, is_fixable=False, severity=ir.IssueSeverity.WARNING,
+            translation_key="backend_unavailable",
+        )
+    else:
+        ir.async_delete_issue(hass, DOMAIN, issue_id)
+
+
+def _monitor_backend(hass, entry, runtime):
+    """Use read-only health requests. Never mutate the profile roster here."""
+    failures = 0
+
+    async def check(_now):
+        nonlocal failures
+        if entry.state is not ConfigEntryState.LOADED:
+            return
+        error = await runtime.async_backend_setup_error()
+        if entry.state is not ConfigEntryState.LOADED or getattr(entry, "runtime_data", None) is not runtime:
+            return
+        failures = failures + 1 if error else 0
+        if failures == 1:
+            return
+        if bool(error) != getattr(runtime, "backend_unavailable", False):
+            runtime.backend_unavailable = bool(error)
+            _backend_issue(hass, entry, bool(error))
+
+    _backend_issue(hass, entry, False)
+    entry.async_on_unload(async_track_time_interval(hass, check, timedelta(minutes=1)))
 
 
 def _get_main_entry(hass: HomeAssistant) -> ConfigEntry | None:
@@ -97,6 +134,7 @@ def _prepare_proxy_entry(
     hass: HomeAssistant, entry: ConfigEntry, entry_type: str
 ) -> bool:
     """Validate a persisted proxy source and synchronize its unique ID."""
+    bind_proxy_source(hass, entry, entry_type)
     source = effective_proxy_source(entry, entry_type)
     if source is None:
         _LOGGER.error("Speaker Recognition proxy %s has no configured source", entry.entry_id)
@@ -252,6 +290,8 @@ async def async_setup_main_entry(
     try:
         pending_succeeded = await async_initialize_recognition(recognition, pending_user)
     except (RecognitionBackendUnavailable, ProfileReconciliationFailed, TrainingPending, OSError) as error:
+        if isinstance(error, RecognitionBackendUnavailable):
+            _backend_issue(hass, entry, True)
         domain["training_status"] = _training_status(
             recognition.profiles.change, "retrying", recognition.training_error or
             "Waiting for profile reconciliation. Home Assistant will retry automatically.",
@@ -339,6 +379,7 @@ async def async_setup_main_entry(
         )
 
     recognition.on_revision_conflict = schedule_reconciliation
+    _monitor_backend(hass, entry, recognition)
     if recognition.shadow_cleanup_pending:
         _schedule_shadow_cleanup(hass, entry, recognition)
     entry.async_on_unload(entry.add_update_listener(async_update_main_listener))
@@ -388,12 +429,18 @@ async def async_setup_conversation_entry(
     return True
 
 
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Remove a pending repair even when initial setup never completed."""
+    _backend_issue(hass, entry, False)
+
+
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
     entry_type = entry.data.get(CONF_ENTRY_TYPE, ENTRY_TYPE_MAIN)
     if entry_type == ENTRY_TYPE_MAIN:
         from .enrollment_quality import async_cancel_quality_analysis
 
+        _backend_issue(hass, entry, False)
         await async_cancel_quality_analysis(hass)
         return True
     platforms = [Platform.STT] if entry_type == ENTRY_TYPE_STT else [Platform.CONVERSATION]

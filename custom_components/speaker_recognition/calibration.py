@@ -144,7 +144,8 @@ def simulate_threshold(
     }
     score = 0
     for record in records:
-        if contradictory_feedback(record) or record.get("feedback") not in ("correct", "wrong_speaker", "missed_speaker"):
+        if (contradictory_feedback(record) or not _has_ground_truth(record)
+                or record.get("feedback") not in ("correct", "wrong_speaker", "missed_speaker")):
             continue
         outcome, penalty = _classify(record, threshold)
         counts[outcome] += 1
@@ -294,6 +295,11 @@ def _has_ground_truth(record: dict[str, Any]) -> bool:
     feedback = record.get("feedback")
     actual = record.get("actual_user_id")
     known = isinstance(actual, str) and bool(actual)
+    # Older review cards described accepted STT-only turns as unknown.
+    # Require explicit confirmation before counting them as residents or guests.
+    if (feedback == "correct" and record.get("accepted") and record.get("user_id")
+            and not record.get("identity_eligible")):
+        return known and actual == record["user_id"]
     if feedback == "missed_speaker":
         return known
     if feedback == "wrong_speaker":
@@ -305,7 +311,9 @@ def _actual_user_for_engine_trial(record: dict[str, Any]) -> str | None:
     """Translate existing feedback semantics into open-set ground truth."""
     feedback = record.get("feedback")
     if feedback == "correct":
-        if record.get("identity_eligible") and isinstance(record.get("user_id"), str):
+        if (record.get("identity_eligible") or (
+            record.get("accepted") and record.get("actual_user_id") == record.get("user_id")
+        )) and isinstance(record.get("user_id"), str):
             return str(record["user_id"])
         return None
     if feedback in ("wrong_speaker", "missed_speaker"):

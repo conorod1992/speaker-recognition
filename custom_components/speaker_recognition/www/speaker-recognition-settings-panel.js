@@ -151,10 +151,10 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     const activeVoices = this._status?.backend_profiles || [];
     const liveResult = this._status?.live_test_result;
     const availableSatellite = this._status?.satellites?.some(satellite => satellite.available);
-    const readyForTest = Boolean(this._status?.backend_loaded && activeVoices.length
+    const readyForTest = Boolean(!this._status?.backend_unavailable && this._status?.backend_loaded && activeVoices.length
       && sttEntries.length && conversationEntries.length && availableSatellite);
     const readiness = [
-      [Boolean(this._status?.backend_loaded), "Recognition service connected", "Check that the app is running and that the integration loaded"],
+      [Boolean(!this._status?.backend_unavailable && this._status?.backend_loaded), "Recognition service connected", "Check that the app is running and that the integration loaded"],
       [activeVoices.length > 0, "At least one backend profile is ready", "Open Voices to enroll someone or check the profile update"],
       [sttEntries.length > 0, "Speech-to-text proxy added", "Add an STT proxy in Devices & services"],
       [conversationEntries.length > 0, "Conversation proxy added", "Add a Conversation proxy in Devices & services"],

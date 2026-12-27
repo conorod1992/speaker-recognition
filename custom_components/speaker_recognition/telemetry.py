@@ -605,6 +605,11 @@ class DecisionHistory:
                 self._schedule_save()
                 return
 
+    @property
+    def count(self) -> int:
+        """Count retained decisions without copying their private fields."""
+        return len(self._records)
+
     def recent(self, limit: int = 25) -> list[dict[str, Any]]:
         """Return newest decisions first."""
         return [dict(item) for item in reversed(self._records[-limit:])]

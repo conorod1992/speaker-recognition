@@ -33,7 +33,7 @@ _PRIVATE_FIELDS = {
     CONF_BACKEND_TOKEN, CONF_BACKEND_URL, "backend_token_url",
     CONF_VOICE_SAMPLES, CONF_PENDING_ENROLLMENT, CONF_USER, "user_id",
     CONF_SAMPLES, CONF_SAMPLE, "media_content_id", "profile_change",
-    CONF_SPEAKER_NOTE_TEMPLATE, CONF_CONVERSATION_ENTITY, CONF_STT_ENTITY,
+    CONF_SPEAKER_NOTE_TEMPLATE, CONF_CONVERSATION_ENTITY, CONF_STT_ENTITY, "source_registry",
 }
 _LIVE_TEST_TIMEOUT = 90.0
 _LOGGER = logging.getLogger(__name__)
@@ -60,7 +60,6 @@ async def async_get_config_entry_diagnostics(
 ) -> dict[str, Any]:
     """Return privacy-safe diagnostics for a Speaker Recognition config entry."""
     history = get_decision_history(hass)
-    recent = history.recent(25) if history is not None else []
     return {
         "entry": {
             "entry_id": entry.entry_id,
@@ -70,7 +69,7 @@ async def async_get_config_entry_diagnostics(
         },
         "runtime": {
             "loaded": getattr(entry, "runtime_data", None) is not None,
-            "decision_history_count": len(recent),
+            "decision_history_count": history.count if history is not None else 0,
         },
     }
 

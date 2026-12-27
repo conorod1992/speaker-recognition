@@ -79,7 +79,7 @@ def _calculate(inputs: CalibrationInputs, records: list[dict]) -> dict:
         # Legacy decisions are usable only in a single unversioned context.
         scoped = [row for row in comparable if row.get("conversation_entry_id") == entry_id
                   or (inputs.profiles is None and len(inputs.proxies) == 1
-                      and row.get("conversation_entry_id") is None)]
+                      and "identity_applied" not in row and row.get("conversation_entry_id") is None)]
         analysis = analyze_thresholds(scoped, threshold, policy)
         analysis["excluded_count"] = len(records) - analysis["labelled_count"]
         entries.append({

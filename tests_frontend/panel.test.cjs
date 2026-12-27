@@ -869,3 +869,42 @@ for (const bulk of [false, true]) {
     assert.equal(p._reviewAudioUrls.get("keep"), "blob:keep");
   });
 }
+
+test("STT-only reviews confirm a speaker separately from Assist identity", async t => {
+  const { p } = setup(t);
+  const row = { decision_id: "stt", accepted: true, user_id: "alice", identity_eligible: false };
+  p._history = { decisions: [row] };
+  p._panelSection = "calibration";
+  p._render();
+  assert.match(p.shadowRoot.textContent, /Recognised as Alice .*identity not applied/);
+  const sent = [];
+  p._call = async msg => { sent.push(msg); return {}; };
+  p._refreshHistory = async () => {};
+  const card = p.shadowRoot.querySelector('[data-feedback-card="stt"]');
+  assert.equal(card.querySelector("option[value=alice]"), null);
+  card.querySelector('[data-feedback="correct"]').click();
+  assert.equal(sent[0].actual_user_id, "alice");
+  row.feedback = "correct";
+  p._showReviewed = true;
+  p._render();
+  assert.match(p.shadowRoot.textContent, /Feedback needs correction/);
+  row.actual_user_id = "alice";
+  row.identity_applied = true;
+  row.identity_eligible = true;
+  p._render();
+  assert.match(p.shadowRoot.textContent, /Recognised as Alice .*identity applied/);
+});
+
+test("wait guidance is per proxy and warns about censored timeouts", t => {
+  const { p } = setup(t);
+  const hint = {source: "stt.<source>", trial_ms: 250, count: 25};
+  p._calibration = {observed: { turns: 25, latency: [], recognition: {}, application: {}, wait_hints: [hint] }};
+  assert.match(p._renderObservedResults(), /250 ms speaker wait/);
+  assert.doesNotMatch(p._renderObservedResults(), /<source>/);
+  hint.trial_ms = null;
+  hint.timeouts = 2;
+  assert.match(p._renderObservedResults(), /2 timed out/);
+  p._status.backend_unavailable = true;
+  p._render();
+  assert.match(p.shadowRoot.textContent, /Recognition service unavailable/);
+});

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import voluptuous as vol
@@ -261,6 +262,26 @@ def _get_main_config_entry(hass: HomeAssistant) -> ConfigEntry | None:
     return None
 
 
+def _suggest_addon_url(hass: HomeAssistant) -> str:
+    """Prefill one installed Supervisor app, never its credentials."""
+    if "hassio" not in hass.config.components:
+        return DEFAULT_BACKEND_URL
+    from homeassistant.components import hassio
+
+    try:
+        apps = hassio.get_addons_info(hass)
+    except hassio.HassioNotReadyError:
+        return DEFAULT_BACKEND_URL
+    candidates = []
+    for slug, info in apps.items():
+        if not info or not re.fullmatch(r"(?:[a-f0-9]{8}|local)_speaker_recognition", slug):
+            continue
+        hostname = slug.replace("_", "-")
+        if info.get("hostname") == hostname and info.get("name") == "Speaker Recognition":
+            candidates.append(f"http://{hostname}:8099")
+    return candidates[0] if len(candidates) == 1 else DEFAULT_BACKEND_URL
+
+
 class SpeakerRecognitionConfigFlow(EnrollmentFlowMixin, ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Speaker Recognition."""
 
@@ -318,7 +339,7 @@ class SpeakerRecognitionConfigFlow(EnrollmentFlowMixin, ConfigFlow, domain=DOMAI
                 {
                     vol.Required(
                         CONF_BACKEND_URL,
-                        default=user_input[CONF_BACKEND_URL] if user_input else DEFAULT_BACKEND_URL,
+                        default=user_input[CONF_BACKEND_URL] if user_input else _suggest_addon_url(self.hass),
                     ): selector.TextSelector(),
                     vol.Optional(CONF_BACKEND_TOKEN, default=""): selector.TextSelector(
                         selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)

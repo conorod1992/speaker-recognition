@@ -40,6 +40,35 @@ def _outcomes(counts: Counter) -> dict:
     }
 
 
+def _wait_hints(records):
+    """Estimate a trial budget per proxy, excluding unavailable and silent turns."""
+    samples = defaultdict(list)
+    timeouts = Counter()
+    for row in records:
+        source = row.get("stt_entity_id")
+        if not isinstance(source, str) or not source:
+            continue
+        status = row.get("recognition_status")
+        if status == "timeout":
+            timeouts[source] += 1
+        elif status == "evaluated":
+            delay = row.get("added_latency_seconds")
+            if type(delay) in (float, int) and 0 <= delay < 86400 and isfinite(delay):
+                samples[source].append(delay)
+    hints = []
+    for source, values in sorted(samples.items()):
+        if len(values) < 20:
+            continue
+        p95 = _latency(source, values)["p95_ms"]
+        # Timeouts are censored observations. Avoid recommending a smaller
+        # budget from only the successful turns when any were cut short.
+        hints.append({
+            "source": source, "count": len(values), "timeouts": timeouts[source],
+            "trial_ms": None if timeouts[source] else min(2000, 50 * (ceil(p95 / 50) + 1)),
+        })
+    return hints
+
+
 def summarize_assist(records: list[dict]) -> dict:
     """Measure retained real turns, including unavailable results in coverage."""
     statuses: Counter = Counter()
@@ -82,6 +111,7 @@ def summarize_assist(records: list[dict]) -> dict:
     count = len(records)
     return {
         "turns": count,
+        "wait_hints": _wait_hints(records),
         "timeouts": rate(statuses["timeout"], count),
         "insufficient_speech": rate(statuses["insufficient_speech"], count),
         "unavailable": rate(statuses["unavailable"], count),

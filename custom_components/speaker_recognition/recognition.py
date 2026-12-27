@@ -127,16 +127,6 @@ class ShadowRecognitionResult:
     processing_seconds: float
 
 
-@dataclass(frozen=True)
-class DenoiseResult:
-    """Neural denoise response returned by the Speaker Recognition app."""
-
-    audio_data: bytes
-    sample_rate: int
-    processing_seconds: float
-    engine: str
-
-
 class SpeakerRecognition:
     """Handle speaker recognition from audio data."""
 
@@ -150,6 +140,7 @@ class SpeakerRecognition:
         """Initialize speaker recognition."""
         self.hass = hass
         self.voice_samples = voice_samples
+        self.backend_unavailable = False
         self.acceptance_thresholds: dict[str, float] | None = None
         self._trained = False
         self._enrolled_users: set[str] = set()
@@ -301,9 +292,15 @@ class SpeakerRecognition:
 
     async def _async_read_media(self, media_content_id: str) -> bytes:
         """Resolve and read a locally selected media-source item."""
-        resolved_media = await media_source.async_resolve_media(
-            self.hass, media_content_id, None
-        )
+        from homeassistant.components.media_source.error import MediaSourceError
+
+        try:
+            resolved_media = await media_source.async_resolve_media(
+                self.hass, media_content_id, None
+            )
+        except MediaSourceError as err:
+            # Missing HA media roots fail before we get a filesystem path.
+            raise ValueError("Enrollment media is unavailable") from err
         if resolved_media.path is None:
             raise ValueError("Selected media source does not provide a local file")
         return await self.hass.async_add_executor_job(read_bounded_wav, resolved_media.path)
@@ -1117,45 +1114,6 @@ class SpeakerRecognition:
         except (ClientError, OSError, ValueError, TypeError) as error:
             _LOGGER.warning("Experimental shadow scoring failed (%s)", type(error).__name__)
         return None
-
-    async def async_denoise(
-        self, audio_data: bytes, sample_rate: int
-    ) -> DenoiseResult:
-        """Request an optional RNNoise diagnostic preview from the backend."""
-        response = await self._async_post(
-            "/denoise",
-            {
-                "audio": {
-                    "audio_data": base64.b64encode(audio_data).decode("ascii"),
-                    "sample_rate": sample_rate,
-                }
-            },
-            timeout_seconds=30,
-        )
-        encoded = response.get("audio_data")
-        returned_rate = response.get("sample_rate")
-        processing_seconds = response.get("processing_seconds")
-        engine = response.get("engine")
-        if (
-            not isinstance(encoded, str)
-            or not isinstance(returned_rate, int)
-            or returned_rate <= 0
-            or not isinstance(processing_seconds, (int, float))
-            or not isinstance(engine, str)
-        ):
-            raise ValueError("Invalid denoise response from Speaker Recognition app")
-        try:
-            denoised = base64.b64decode(encoded, validate=True)
-        except ValueError as error:
-            raise ValueError("Invalid denoise audio from Speaker Recognition app") from error
-        if not denoised or len(denoised) % 2:
-            raise ValueError("Denoise response did not contain valid PCM16 audio")
-        return DenoiseResult(
-            audio_data=denoised,
-            sample_rate=returned_rate,
-            processing_seconds=float(processing_seconds),
-            engine=engine,
-        )
 
     def update_voice_samples(self, voice_samples: list[dict]) -> None:
         """Replace the configured roster without changing ownership records."""

@@ -227,6 +227,7 @@ async def websocket_status(
             "configured": entry is not None,
             "users": users,
             "enrolled_users": configured,
+            "backend_unavailable": bool(getattr(runtime, "backend_unavailable", False)),
             "backend_loaded": runtime is not None and entry.state is ConfigEntryState.LOADED,
             "backend_profiles": backend_profiles,
             "versioned_profiles": bool(getattr(runtime, "versioned", False)),

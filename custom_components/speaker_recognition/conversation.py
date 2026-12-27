@@ -183,8 +183,6 @@ class SpeakerRecognitionConversationEntity(
         self._config_entry = config_entry
         self._main_entry = main_entry
 
-        self._cached_languages: list[str] | None | str = None
-
     @property
     def recognition(self) -> SpeakerRecognition:
         """Get the speaker recognition instance."""
@@ -207,15 +205,6 @@ class SpeakerRecognitionConversationEntity(
         )
 
     @callback
-    def _async_update_properties(self) -> None:
-        """Update cached properties from source entity."""
-        source_agent = conversation.async_get_agent(
-            self.hass, self._conversation_entity_id
-        )
-        if source_agent is not None:
-            self._cached_languages = source_agent.supported_languages
-
-    @callback
     def _async_state_changed_listener(
         self, event: Event[EventStateChangedData] | None = None
     ) -> None:
@@ -224,10 +213,13 @@ class SpeakerRecognitionConversationEntity(
             state := self.hass.states.get(self._conversation_entity_id)
         ) is None or state.state == STATE_UNAVAILABLE:
             self._attr_available = False
+            self._attr_supported_features = 0
         else:
             self._attr_available = True
-            if self._cached_languages is None:
-                self._async_update_properties()
+            self._attr_supported_features = (
+                (state.attributes.get("supported_features") or 0)
+                & conversation.ConversationEntityFeature.CONTROL
+            )
 
     async def async_added_to_hass(self) -> None:
         """Handle entity added to hass."""
@@ -251,7 +243,8 @@ class SpeakerRecognitionConversationEntity(
     @property
     def supported_languages(self) -> list[str] | str:
         """Return a list of supported languages."""
-        return self._cached_languages or []
+        agent = conversation.async_get_agent(self.hass, self._conversation_entity_id)
+        return getattr(agent, "supported_languages", None) or []
 
     @property
     def supports_streaming(self) -> bool:
@@ -265,6 +258,13 @@ class SpeakerRecognitionConversationEntity(
             self.hass, self._conversation_entity_id
         )
         return getattr(source_agent, "supports_streaming", False) is True
+
+    async def async_prepare(self, language: str | None = None) -> None:
+        """Forward Assist warm-up to the agent that will handle this turn."""
+        source = conversation.async_get_agent(self.hass, self._conversation_entity_id)
+        prepare = getattr(source, "async_prepare", None)
+        if prepare is not None:
+            await prepare(language)
 
     async def async_process(self, user_input: ConversationInput) -> ConversationResult:
         """Process a conversation turn."""

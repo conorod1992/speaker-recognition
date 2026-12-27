@@ -38,7 +38,7 @@ Assist turn.
 - ⚡ Runs recognition and STT concurrently where possible
 - 🧪 Live satellite testing using the normal wake-word and Assist path
 - 📊 Shows recognition timing, similarity, margin and added Assist latency
-- 🧭 Stores a bounded, audio-free history of real recognition decisions
+- 🧭 Stores decision metadata and, by default, up to ten playable review clips
 - ✅ Accepts explicit feedback on correct, wrong-speaker and missed decisions
 - 🎚️ Can recommend a Home Assistant confidence threshold from labelled real use
 - 🔄 Retraining one user does not replace other users' profiles
@@ -125,7 +125,10 @@ After restarting Home Assistant:
 1. Open **Settings → Devices & services**.
 2. Select **Add integration**.
 3. Search for **Speaker Recognition**.
-4. Enter the address of the Speaker Recognition app.
+4. Confirm the address of the Speaker Recognition app. On supervised systems
+   setup can suggest the internal hostname of a single installed Speaker
+   Recognition app. Check it before entering your API token. If discovery is
+   unavailable or ambiguous, enter the address manually.
 
 For example:
 
@@ -274,9 +277,15 @@ intended for that.
 2. Select **Open satellite test**, then choose the satellite and expected speaker.
 3. Select **Start live test** and have that person address the satellite with
    its wake word within 90 seconds.
-4. Ask a harmless question such as **“What time is it?”** or use a reversible
-   command. Setup is verified when both proxies handle the turn and Assist
-   applies the expected speaker's identity.
+4. Ask a question that your chosen Conversation agent will handle, such as
+   **“Suggest three names for a garden shed.”** Setup is verified when both
+   proxies handle the turn and Assist applies the expected speaker's identity.
+
+Sentence triggers and preferred local intents can answer a question such as
+“What time is it?” before the Conversation proxy runs. Those paths do not
+receive the identity from this proxy, even if STT recognised the speaker.
+The proxies follow registered provider renames and forward provider audio
+preferences, agent preparation and Home Assistant control support.
 
 The normal Assist request still runs. The test only observes the exact speaker
 recognition result from that turn.
@@ -371,6 +380,17 @@ For recent decisions you can mark the result as:
 
 For wrong or missed recognitions, choose the actual Home Assistant user so the
 feedback contains useful ground truth.
+
+For a turn marked **Recognised as … (identity not applied)**, confirm the
+speaker you hear. This confirms recognition only. It cannot grant an identity
+to an earlier command. Choose **Wrong person** and **Someone not enrolled** to
+label a guest. Ambiguous older confirmations need review before calibration
+can use them.
+
+**Observed performance** suggests a speaker wait per STT proxy after 20
+evaluated turns. It rounds the measured 95th percentile of added delay up
+to a 50 ms step and adds 50 ms, capped at 2000 ms. With timeouts it suggests
+an incremental trial instead. No setting changes automatically.
 
 ## Threshold guidance
 
@@ -508,7 +528,9 @@ Analysis is on capture only, coalesces rapid retakes, ignores stale results, and
 cancelled on integration unload. Each request handles at most six phrase samples plus six explicitly promoted clips.
 Promoted Assist clips are labelled separately and analysed when promoted, too.
 It uses the backend's existing authoritative lock; busy analysis degrades gracefully
-and Assist never queues behind it. There are no continuous background ML jobs.
+and at most one waiting recognition request gets up to 60 ms to acquire
+the model lock. Further contention returns HTTP 503 so Assist can proceed
+without identity. Basic streaming DSP runs off the Home Assistant event loop.
 
 ### Cross-speaker profile health
 
@@ -660,6 +682,15 @@ Recognition confidence is useful evidence, not absolute proof of identity.
 ---
 
 # Troubleshooting
+
+Home Assistant checks backend health every minute while loaded. After two
+consecutive failures, check **Settings → System → Repairs** and the Voices
+panel. The warning clears on recovery. Setup failures use Home Assistant's
+normal retry schedule.
+
+Before removing the integration, use **Voices** to remove any profiles you no
+longer need, discard drafts and clear review audio separately. Removing the
+integration does not authorize deletion of shared backend data.
 
 ## Speaker Recognition does not appear in HACS
 
@@ -1155,13 +1186,10 @@ Please:
 
 # Support
 
-If something is not working, or you have an idea for the project:
-
-- [Report a bug](https://github.com/conorod1992/speaker-recognition/issues)
-- [Request a feature](https://github.com/conorod1992/speaker-recognition/issues)
-
-When reporting a problem, including relevant Home Assistant and Speaker
-Recognition logs can make diagnosis much easier.
+Start with [Troubleshooting](#troubleshooting) and the [upgrade guide](#updating).
+This fork does not accept GitHub Issues. For a proposed change, see
+[Development](#development) and [existing pull requests](https://github.com/conorod1992/speaker-recognition/pulls).
+Keep API tokens, personal identifiers and voice recordings out of public reports.
 
 ---
 

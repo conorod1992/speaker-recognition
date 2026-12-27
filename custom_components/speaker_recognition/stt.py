@@ -161,24 +161,9 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
         self._use_basic_dsp = use_basic_dsp
         self._speaker_wait_ms = speaker_wait_ms
 
-        self._cached_languages: list[str] | None = None
-        self._cached_formats: list[AudioFormats] | None = None
-        self._cached_codecs: list[AudioCodecs] | None = None
-        self._cached_bit_rates: list[AudioBitRates] | None = None
-        self._cached_sample_rates: list[AudioSampleRates] | None = None
-        self._cached_channels: list[AudioChannels] | None = None
-
-    @callback
-    def _async_update_properties(self) -> None:
-        """Update cached properties from source entity."""
-        source_entity = async_get_speech_to_text_entity(self.hass, self._stt_entity_id)
-        if source_entity is not None:
-            self._cached_languages = source_entity.supported_languages
-            self._cached_formats = source_entity.supported_formats
-            self._cached_codecs = source_entity.supported_codecs
-            self._cached_bit_rates = source_entity.supported_bit_rates
-            self._cached_sample_rates = source_entity.supported_sample_rates
-            self._cached_channels = source_entity.supported_channels
+    def _provider(self):
+        """Read capabilities directly. Providers can change without state events."""
+        return async_get_speech_to_text_entity(self.hass, self._stt_entity_id)
 
     @callback
     def _async_state_changed_listener(
@@ -191,8 +176,6 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
             self._attr_available = False
         else:
             self._attr_available = True
-            if self._cached_languages is None:
-                self._async_update_properties()
 
     async def async_added_to_hass(self) -> None:
         """Handle entity added to hass."""
@@ -219,39 +202,50 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
         return getattr(self._main_entry, "runtime_data", None)
 
     @property
+    def audio_processing(self):
+        """Preserve provider preferences on HA versions with static settings."""
+        source = self._provider()
+        return getattr(source, "audio_processing", getattr(super(), "audio_processing", None))
+
+    @property
     def supported_languages(self) -> list[str]:
         """Return a list of supported languages."""
-        return self._cached_languages or []
+        return getattr(self._provider(), "supported_languages", None) or []
 
     @property
     def supported_formats(self) -> list[AudioFormats]:
         """Return a list of supported formats."""
-        return self._cached_formats or []
+        return getattr(self._provider(), "supported_formats", None) or []
 
     @property
     def supported_codecs(self) -> list[AudioCodecs]:
         """Return a list of supported codecs."""
-        return self._cached_codecs or []
+        return getattr(self._provider(), "supported_codecs", None) or []
 
     @property
     def supported_bit_rates(self) -> list[AudioBitRates]:
         """Return a list of supported bit rates."""
-        return self._cached_bit_rates or []
+        return getattr(self._provider(), "supported_bit_rates", None) or []
 
     @property
     def supported_sample_rates(self) -> list[AudioSampleRates]:
         """Return a list of supported sample rates."""
-        return self._cached_sample_rates or []
+        return getattr(self._provider(), "supported_sample_rates", None) or []
 
     @property
     def supported_channels(self) -> list[AudioChannels]:
         """Return a list of supported channels."""
-        return self._cached_channels or []
+        return getattr(self._provider(), "supported_channels", None) or []
 
     @callback
     def async_get_audio_processing(self, metadata: SpeechMetadata):
-        """Keep HA's normal input processing and bind this request to its caller."""
-        processing = super().async_get_audio_processing(metadata)
+        """Preserve provider preferences and bind this request to its caller."""
+        source = self._provider()
+        get_processing = getattr(source, "async_get_audio_processing", None)
+        if get_processing is not None:
+            processing = get_processing(metadata)
+        else:
+            processing = getattr(source, "audio_processing", getattr(super(), "audio_processing", None))
         prepare_assist_turn(self, metadata)
         return processing
 

@@ -39,6 +39,9 @@ from speaker_recognition.warmup import WarmupStatus, warm_encoder
 
 _LOGGER = logging.getLogger(__name__)
 _RECOGNIZER_LOCK = Lock()
+# Only one extra Assist turn can wait, even while training holds the model.
+_RECOGNITION_WAITER = Lock()
+_RECOGNITION_GRACE_SECONDS = 0.060
 _SHADOW_LOCK = Lock()
 _WARMUP_STATUS: WarmupStatus = warm_encoder(recognizer)
 # Updated under the authoritative lock; health reads it if training holds the lock.
@@ -396,14 +399,20 @@ def sync_shadow_profiles(request: ProfileSyncRequest) -> ProfileSyncResult:
     tags=["Recognition"],
 )
 def recognize(request: RecognitionRequest) -> RecognitionResult:
-    """Recognize speaker without queueing behind authoritative model work."""
-    if not _RECOGNIZER_LOCK.acquire(blocking=False):
+    """Give one overlapping turn a brief chance to finish within Assist's budget."""
+    started = perf_counter()
+    acquired = _RECOGNIZER_LOCK.acquire(blocking=False)
+    if not acquired and _RECOGNITION_WAITER.acquire(blocking=False):
+        try:
+            acquired = _RECOGNIZER_LOCK.acquire(timeout=_RECOGNITION_GRACE_SECONDS)
+        finally:
+            _RECOGNITION_WAITER.release()
+    if not acquired:
         raise HTTPException(
             status_code=503,
             detail="Speaker recognition is temporarily busy",
         )
 
-    started = perf_counter()
     try:
         try:
             result = recognizer.recognize(request)

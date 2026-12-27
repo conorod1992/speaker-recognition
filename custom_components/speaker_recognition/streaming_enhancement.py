@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import deque
 from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import dataclass
@@ -199,16 +200,16 @@ async def async_enhance_stt_stream(
             chunk = bytes(prefix)
             prefix.clear()
 
-        processed = processor.process(chunk)
+        processed = await asyncio.to_thread(processor.process, chunk)
         if processed:
             yield processed
 
     if passthrough:
         return
     if prefix:
-        processed = processor.process(bytes(prefix))
+        processed = await asyncio.to_thread(processor.process, bytes(prefix))
         if processed:
             yield processed
-    final = processor.flush()
+    final = await asyncio.to_thread(processor.flush)
     if final:
         yield final
