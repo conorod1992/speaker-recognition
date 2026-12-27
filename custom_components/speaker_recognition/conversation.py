@@ -181,12 +181,12 @@ class SpeakerRecognitionConversationEntity(
         self._attr_unique_id = unique_id
         self._conversation_entity_id = conversation_entity_id
         self._config_entry = config_entry
-        self._main_entry = main_entry
 
     @property
-    def recognition(self) -> SpeakerRecognition:
+    def recognition(self) -> SpeakerRecognition | None:
         """Get the speaker recognition instance."""
-        return self._main_entry.runtime_data
+        # A proxy can outlive its original main entry.
+        return getattr(_get_main_entry(self.hass), "runtime_data", None)
 
     @property
     def min_confidence(self) -> float:
@@ -334,14 +334,15 @@ class SpeakerRecognitionConversationEntity(
                     _LOGGER.debug("Ignoring speaker recognition for inactive user")
 
             if identity_eligible and speaker_data.profile_signature:
-                runtime = getattr(self._main_entry, "runtime_data", None)
-                if (self._main_entry.state is not ConfigEntryState.LOADED
+                main = _get_main_entry(self.hass)
+                runtime = getattr(main, "runtime_data", None)
+                if (main is None or main.state is not ConfigEntryState.LOADED
                         or not isinstance(runtime, SpeakerRecognition)):
                     identity_eligible = False
                 else:
                     active = await runtime._eligible_users()
                     identity_eligible = (
-                        runtime is getattr(self._main_entry, "runtime_data", None)
+                        runtime is self.recognition
                         and speaker_data.user_id in active
                         and runtime.profile_signature(active & runtime.enrolled_users)
                         == speaker_data.profile_signature

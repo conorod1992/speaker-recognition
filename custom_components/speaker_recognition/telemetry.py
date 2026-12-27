@@ -129,6 +129,13 @@ class DecisionHistory:
                 -_MAX_DECISIONS:
             ]
 
+        # Older panels could submit feedback after dismissal. Keep timing
+        # observations but never use such labels as ground truth.
+        for item in self._records:
+            if item.get("review_dismissed"):
+                item.pop("feedback", None)
+                item.pop("actual_user_id", None)
+
         # STT sequences are process-local, while decisions survive restart. Start
         # beyond every retained turn so new scores/audio cannot inherit old labels.
         domain_data = self._hass.data.setdefault(DOMAIN, {})
@@ -735,6 +742,8 @@ class DecisionHistory:
         """Attach explicit feedback to one persisted decision."""
         for item in reversed(self._records):
             if item.get("decision_id") == decision_id:
+                if item.get("review_dismissed"):
+                    return False
                 item["feedback"] = feedback
                 item["actual_user_id"] = actual_user_id
                 self._schedule_save()

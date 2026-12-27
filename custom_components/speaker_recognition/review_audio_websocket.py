@@ -132,6 +132,11 @@ async def async_save_decision_feedback(
 
 def _save_feedback(hass, history, connection, msg, feedback, actual_user_id):
     decision = history.decision(msg["decision_id"])
+    if decision and decision.get("review_dismissed"):
+        connection.send_error(
+            msg["id"], "decision_dismissed", "This review was dismissed. Refresh the list."
+        )
+        return
     if decision and feedback == "correct":
         if decision.get("accepted") and decision.get("user_id") and not decision.get("identity_eligible"):
             if actual_user_id != decision["user_id"]:
