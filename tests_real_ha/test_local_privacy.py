@@ -4,6 +4,7 @@ from datetime import timedelta
 from unittest.mock import patch
 
 import pytest
+from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from custom_components.speaker_recognition.const import DOMAIN
@@ -45,9 +46,23 @@ async def test_cleanup_guards_and_retry(hass, hass_ws_client, hass_read_only_acc
     assert (await _call(client, command, confirm=True))["error"]["code"] == "profile_busy"
     assert history.review_audio_ids() == [ident]
     hass.config_entries.async_update_entry(entry, options={})
+    journal = Store(hass, 1, f"{DOMAIN}.profiles.{entry.entry_id}")
+    await journal.async_save({"pending": {"alice": {"generation": 2}}})
+    assert (await _call(client, command, confirm=True))["error"]["code"] == "profile_busy"
+    await journal.async_save({"confirmed": {"alice": {"generation": 2}}})
+    assert (await _call(client, command, confirm=True))["error"]["code"] == "profile_busy"
+    assert history.review_audio_ids() == [ident]
+    await journal.async_save({"confirmed": {}})
     with patch.object(history, "_save_retention", side_effect=OSError):
         assert (await _call(client, command, confirm=True))["error"]["code"] == "cleanup_incomplete"
-    assert (await _call(client, command, confirm=True))["success"]
+    obsolete = "b" * 32
+    keys = {key: f"{DOMAIN}.profiles.{key}" for key in [obsolete, entry.entry_id]}
+    old = Store(hass, 1, keys[obsolete])
+    await old.async_save({"generation": 1})
+    with patch("custom_components.speaker_recognition.local_cleanup._journal_keys", return_value=keys):
+        assert (await _call(client, command, confirm=True))["success"]
+    assert await journal.async_load() == {"confirmed": {}}
+    assert await old.async_load() is None
 
 
 async def test_cleanup_survives_reload_and_protects_active_samples(hass, hass_ws_client, tmp_path):

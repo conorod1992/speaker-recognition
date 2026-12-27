@@ -270,6 +270,9 @@ async def test_config_entry_diagnostics_are_available_and_redact_tokens(
         "profile_change": {"user_id": "private-changed-user"},
         "speaker_note_template": "private-household-name",
     })
+    legacy = await async_get_config_entry_diagnostics(hass, entry)
+    assert secret not in str(legacy)
+    assert "private-" not in str(legacy)
     await _setup_integration(hass)
 
     hass.bus.async_fire(EVENT_TYPE, _event_data(50))
@@ -279,7 +282,8 @@ async def test_config_entry_diagnostics_are_available_and_redact_tokens(
     assert diagnostics["entry"]["entry_id"] == entry.entry_id
     assert diagnostics["runtime"]["decision_history_count"] == 1
     assert diagnostics["entry"]["data"][CONF_BACKEND_TOKEN] != secret
-    assert diagnostics["entry"]["options"][CONF_BACKEND_TOKEN] != secret
+    assert CONF_BACKEND_TOKEN not in diagnostics["entry"]["options"]
+    assert entry.data[CONF_BACKEND_TOKEN] == ""  # stale origin
     assert secret not in str(diagnostics)
     assert "private-" not in str(diagnostics)
     assert "127.0.0.1" not in str(diagnostics)

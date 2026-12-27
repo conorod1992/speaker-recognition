@@ -807,7 +807,7 @@ cleanup cannot detect a concurrent change made by another client.
 
 Changing the URL scheme, host or effective port clears the saved credential
 for the new address. Set a new token in the integration's connection settings.
-Home Assistant migrates legacy credentials to a single origin-bound option on
+Home Assistant migrates legacy credentials to a single origin-bound config entry field on
 setup. Clearing or replacing a token removes the old value from the active
 configuration. Revoke old tokens at the backend if backups may contain them.
 A blank password keeps it on the same origin. The clear option removes it from

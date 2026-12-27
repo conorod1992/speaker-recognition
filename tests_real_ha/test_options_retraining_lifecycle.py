@@ -261,7 +261,8 @@ async def test_main_options_load_current_values_and_preserve_enrollment(
 
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert entry.options[CONF_BACKEND_URL] == "http://new.invalid"
-    assert entry.options[CONF_BACKEND_TOKEN] == "new-token"
+    assert entry.data[CONF_BACKEND_TOKEN] == "new-token"
+    assert CONF_BACKEND_TOKEN not in entry.options
     assert entry.options[CONF_VOICE_SAMPLES] == [existing]
     assert entry.options["acceptance_thresholds"] == policy
 
@@ -560,8 +561,8 @@ async def test_native_password_selector_and_origin_binding(hass):
             CONF_BACKEND_URL: address, CONF_BACKEND_TOKEN: password, "clear_backend_token": clear,
         })
         assert saved["type"] is FlowResultType.CREATE_ENTRY
-        assert CONF_BACKEND_TOKEN not in entry.data
-        assert entry.options[CONF_BACKEND_TOKEN] == expected
+        assert CONF_BACKEND_TOKEN not in entry.options
+        assert entry.data[CONF_BACKEND_TOKEN] == expected
         assert effective_backend_token(entry.data, entry.options) == expected
 
 

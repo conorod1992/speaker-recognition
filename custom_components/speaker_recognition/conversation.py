@@ -183,10 +183,14 @@ class SpeakerRecognitionConversationEntity(
         self._config_entry = config_entry
 
     @property
+    def _main_entry(self) -> ConfigEntry | None:
+        """Resolve the current entry even after deletion and recreation."""
+        return _get_main_entry(self.hass)
+
+    @property
     def recognition(self) -> SpeakerRecognition | None:
         """Get the speaker recognition instance."""
-        # A proxy can outlive its original main entry.
-        return getattr(_get_main_entry(self.hass), "runtime_data", None)
+        return getattr(self._main_entry, "runtime_data", None)
 
     @property
     def min_confidence(self) -> float:
@@ -334,7 +338,7 @@ class SpeakerRecognitionConversationEntity(
                     _LOGGER.debug("Ignoring speaker recognition for inactive user")
 
             if identity_eligible and speaker_data.profile_signature:
-                main = _get_main_entry(self.hass)
+                main = self._main_entry
                 runtime = getattr(main, "runtime_data", None)
                 if (main is None or main.state is not ConfigEntryState.LOADED
                         or not isinstance(runtime, SpeakerRecognition)):

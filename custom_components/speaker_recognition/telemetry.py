@@ -318,7 +318,9 @@ class DecisionHistory:
         """Disable playback storage and forget all turns up to the cleanup boundary."""
         await self.async_set_retention(ReviewRetention(enabled=False), clear=True)
         async with self._privacy_lock:
-            self._deleted_through = self._cleared_through
+            self._deleted_through = max(
+                self._cleared_through, self._hass.data[DOMAIN].get("utterance_sequence", 0)
+            )
             self._pending_shadow.clear()
             self._records.clear()
             self.revision += 1

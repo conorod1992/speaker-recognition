@@ -46,9 +46,8 @@ from .const import (
     ENTRY_TYPE_STT,
     backend_options,
     backend_origin,
-    effective_backend_token,
     effective_backend_url,
-    migrate_backend_token,
+    save_backend_connection,
     effective_use_basic_dsp,
 )
 from .proxy import proxy_unique_id, validate_proxy_source
@@ -375,10 +374,7 @@ class SpeakerRecognitionConfigFlow(EnrollmentFlowMixin, ConfigFlow, domain=DOMAI
     def _async_create_main_entry(
         self, voice_samples: list[dict[str, Any]]
     ) -> ConfigFlowResult:
-        options = backend_options(
-            {}, {CONF_VOICE_SAMPLES: voice_samples},
-            self._pending_backend_url, self._pending_backend_token,
-        )
+        options: dict[str, Any] = {CONF_VOICE_SAMPLES: voice_samples}
         if voice_samples:
             options = mark_change(options, voice_samples[0][CONF_USER])
             options[CONF_PENDING_ENROLLMENT] = voice_samples[0][CONF_USER]
@@ -387,6 +383,7 @@ class SpeakerRecognitionConfigFlow(EnrollmentFlowMixin, ConfigFlow, domain=DOMAI
             data={
                 CONF_ENTRY_TYPE: ENTRY_TYPE_MAIN,
                 CONF_BACKEND_URL: self._pending_backend_url,
+                CONF_BACKEND_TOKEN: self._pending_backend_token,
             },
             options=options,
         )
@@ -545,7 +542,7 @@ class SpeakerRecognitionOptionsFlow(EnrollmentFlowMixin, OptionsFlow):
                     user_input.get(CONF_BACKEND_TOKEN, "").strip(),
                     clear=user_input.get("clear_backend_token", False),
                 )
-                migrate_backend_token(self.hass, entry, options)
+                options = save_backend_connection(self.hass, entry, options)
                 return self.async_create_entry(title="", data=options)
         return self.async_show_form(
             step_id="main_options",
@@ -571,15 +568,11 @@ class SpeakerRecognitionOptionsFlow(EnrollmentFlowMixin, OptionsFlow):
         current_url = effective_backend_url(
             self.config_entry.data, self.config_entry.options
         )
-        current_token = effective_backend_token(
-            self.config_entry.data, self.config_entry.options
-        )
         return self.async_create_entry(
             title="",
             data=mark_change({
                 **self.config_entry.options,
                 CONF_BACKEND_URL: current_url,
-                CONF_BACKEND_TOKEN: current_token,
                 CONF_VOICE_SAMPLES: _replace_enrolled_user(
                     current_voice_samples,
                     self._enrollment_user_id,

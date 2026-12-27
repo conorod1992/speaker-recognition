@@ -93,16 +93,16 @@ def backend_options(data: Mapping[str, Any], options: Mapping[str, Any],
     }
 
 
-def migrate_backend_token(hass, entry, options=None) -> None:
-    """Atomically replace legacy entry data with one origin-bound option."""
-    if CONF_BACKEND_TOKEN not in entry.data:
-        return
-    if options is None:
-        url = effective_backend_url(entry.data, entry.options)
-        options = backend_options(entry.data, entry.options, url)
-    data = dict(entry.data)
-    data.pop(CONF_BACKEND_TOKEN)
-    hass.config_entries.async_update_entry(entry, data=data, options=options)
+def save_backend_connection(hass, entry, options: Mapping[str, Any]) -> dict:
+    """Keep the secret with the connection, independent of replaceable options."""
+    updated = dict(options)
+    url = effective_backend_url(entry.data, updated)
+    token = effective_backend_token(entry.data, updated)
+    updated.pop(CONF_BACKEND_TOKEN, None)
+    updated.pop("backend_token_url", None)
+    data = {**entry.data, CONF_BACKEND_URL: url, CONF_BACKEND_TOKEN: token}
+    hass.config_entries.async_update_entry(entry, data=data, options=updated)
+    return updated
 
 
 def effective_use_basic_dsp(data: Mapping[str, Any], options: Mapping[str, Any]) -> bool:
