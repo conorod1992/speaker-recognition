@@ -132,7 +132,12 @@ async def test_registry_rename(hass, offline):
     registry.async_update_entity(provider.entity_id, new_entity_id="conversation.after")
     await hass.async_block_till_done()
     if offline:
+        replacement = registry.async_get_or_create(
+            "conversation", "demo", "replacement", suggested_object_id="concurrent_source"
+        )
+        assert replacement.entity_id == assist.CONVERSATION_SOURCE
         bind_proxy_source(hass, entry, "conversation")
+    assert entry.data["source_registry"]["id"] == provider.id
     assert entry.data["conversation_entity"] == "conversation.after"
     diagnostics = await async_get_config_entry_diagnostics(hass, entry)
     assert provider.id not in repr(diagnostics)
@@ -204,10 +209,12 @@ async def test_supervisor_suggestion_is_unambiguous_and_never_uses_token(hass):
 
 
 @pytest.mark.parametrize("kind", ["stt", "conversation"])
-async def test_live_rename_reloads_selected_proxy_and_preserves_settings(hass, kind):
+@pytest.mark.parametrize("recreated", [False, True])
+async def test_live_rename_reloads_selected_proxy_and_preserves_settings(hass, kind, recreated):
     from homeassistant.config_entries import ConfigEntryState
     from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+    assert await async_setup_component(hass, "homeassistant", {})
     await _setup_integration(hass)
     assist._main_entry(hass)
     registry = er.async_get(hass)
@@ -220,8 +227,15 @@ async def test_live_rename_reloads_selected_proxy_and_preserves_settings(hass, k
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
+    if recreated:
+        registry.async_remove(source.entity_id)
+        await hass.async_block_till_done()
+        source = registry.async_get_or_create(kind, "demo", "replacement", suggested_object_id="before")
+        await hass.async_block_till_done()
+        assert source.entity_id == entry.options[key]
     registry.async_update_entity(source.entity_id, new_entity_id=kind + ".after")
     await hass.async_block_till_done()
+    assert entry.data["source_registry"]["id"] == source.id
     assert entry.options[key] == kind + ".after"
     assert entry.unique_id == kind + "_" + kind + ".after"
     assert entry.options["speaker_wait_ms"] == 517

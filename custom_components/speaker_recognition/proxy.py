@@ -113,7 +113,12 @@ def bind_proxy_source(hass: HomeAssistant, entry: ConfigEntry, entry_type: str) 
         bound = binding.get("id") if binding.get("name") == source else None
         if event and source not in (event.data.get("old_entity_id"), event.data.get("entity_id")):
             return
-        provider = registry.async_get(bound or source)
+        # A provider reinstall can replace its registry ID without changing
+        # the configured entity name. Prefer a surviving binding even when
+        # another entity has taken the old name after an offline rename.
+        provider = registry.async_get(bound) if bound else None
+        if provider is None:
+            provider = registry.async_get(source)
         if not provider or not provider.entity_id.startswith(_PROXY_PREFIXES[entry_type]):
             return
         name = provider.entity_id
