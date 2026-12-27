@@ -265,6 +265,12 @@ async def async_promote_decision(hass, entry, decision_id: str) -> dict:
         return item
 
 
+async def async_clear_promotions_locked(hass) -> None:
+    """Discard pending training copies under the caller's promotion lock."""
+    await _save(hass, [], discard=[row["media_content_id"] for row in pending_promotions(hass)])
+    await async_retry_deletions(hass, "promotion_store")
+
+
 async def async_discard_promotions(hass, user_id: str) -> None:
     async with promotion_lock(hass):
         if any(

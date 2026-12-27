@@ -93,6 +93,18 @@ def backend_options(data: Mapping[str, Any], options: Mapping[str, Any],
     }
 
 
+def save_backend_connection(hass, entry, options: Mapping[str, Any]) -> dict:
+    """Keep the secret with the connection, independent of replaceable options."""
+    updated = dict(options)
+    url = effective_backend_url(entry.data, updated)
+    token = effective_backend_token(entry.data, updated)
+    updated.pop(CONF_BACKEND_TOKEN, None)
+    updated.pop("backend_token_url", None)
+    data = {**entry.data, CONF_BACKEND_URL: url, CONF_BACKEND_TOKEN: token}
+    hass.config_entries.async_update_entry(entry, data=data, options=updated)
+    return updated
+
+
 def effective_use_basic_dsp(data: Mapping[str, Any], options: Mapping[str, Any]) -> bool:
     """Return whether streaming basic DSP is enabled for an STT proxy."""
     return bool(options.get(CONF_USE_BASIC_DSP, data.get(CONF_USE_BASIC_DSP, False)))

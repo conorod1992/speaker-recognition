@@ -380,4 +380,5 @@ async def test_finish_setup_without_enrollment_creates_current_main_entry(
         CONF_BACKEND_URL: BACKEND_URL,
         CONF_BACKEND_TOKEN: "secret",
     }
+    assert CONF_BACKEND_TOKEN not in entry.options
     assert entry.options[CONF_VOICE_SAMPLES] == []

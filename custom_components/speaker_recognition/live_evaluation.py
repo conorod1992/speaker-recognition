@@ -122,6 +122,16 @@ class LiveModelEvaluation:
         self._records.clear()
         self._schedule_save()
 
+    async def async_delete_local_history(self) -> None:
+        """Forget unfinished pairs as well as persisted comparisons."""
+        self.stop()
+        self.pending = self._current = None
+        self.clear()
+        await self._store.async_save({"records": []})
+        saved = await Store(self.hass, _STORAGE_VERSION, _STORAGE_KEY).async_load()
+        if saved != {"records": []}:
+            raise OSError("Evaluation deletion could not be verified")
+
     def begin_pair(
         self,
         *,

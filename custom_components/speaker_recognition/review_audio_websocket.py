@@ -132,6 +132,11 @@ async def async_save_decision_feedback(
 
 def _save_feedback(hass, history, connection, msg, feedback, actual_user_id):
     decision = history.decision(msg["decision_id"])
+    if decision and decision.get("review_dismissed"):
+        connection.send_error(
+            msg["id"], "decision_dismissed", "This review was dismissed. Refresh the list."
+        )
+        return
     if decision and feedback == "correct":
         if decision.get("accepted") and decision.get("user_id") and not decision.get("identity_eligible"):
             if actual_user_id != decision["user_id"]:
@@ -274,6 +279,9 @@ def async_register_review_audio_websocket(hass: HomeAssistant) -> None:
     data = hass.data.setdefault(DOMAIN, {})
     if data.get("review_audio_websocket_registered"):
         return
+    from .local_cleanup import websocket_delete_local_data
+
+    websocket_api.async_register_command(hass, websocket_delete_local_data)
     websocket_api.async_register_command(hass, websocket_configure_review_audio)
     websocket_api.async_register_command(hass, websocket_clear_review_audio)
     websocket_api.async_register_command(hass, websocket_review_decisions)

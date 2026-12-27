@@ -46,8 +46,8 @@ from .const import (
     ENTRY_TYPE_STT,
     backend_options,
     backend_origin,
-    effective_backend_token,
     effective_backend_url,
+    save_backend_connection,
     effective_use_basic_dsp,
 )
 from .proxy import proxy_unique_id, validate_proxy_source
@@ -542,6 +542,7 @@ class SpeakerRecognitionOptionsFlow(EnrollmentFlowMixin, OptionsFlow):
                     user_input.get(CONF_BACKEND_TOKEN, "").strip(),
                     clear=user_input.get("clear_backend_token", False),
                 )
+                options = save_backend_connection(self.hass, entry, options)
                 return self.async_create_entry(title="", data=options)
         return self.async_show_form(
             step_id="main_options",
@@ -567,15 +568,11 @@ class SpeakerRecognitionOptionsFlow(EnrollmentFlowMixin, OptionsFlow):
         current_url = effective_backend_url(
             self.config_entry.data, self.config_entry.options
         )
-        current_token = effective_backend_token(
-            self.config_entry.data, self.config_entry.options
-        )
         return self.async_create_entry(
             title="",
             data=mark_change({
                 **self.config_entry.options,
                 CONF_BACKEND_URL: current_url,
-                CONF_BACKEND_TOKEN: current_token,
                 CONF_VOICE_SAMPLES: _replace_enrolled_user(
                     current_voice_samples,
                     self._enrollment_user_id,

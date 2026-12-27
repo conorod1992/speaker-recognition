@@ -349,7 +349,8 @@ async def test_settings_origin_change_never_carries_over_secret(hass, hass_ws_cl
         response = await save(address)
         assert response["error"]["code"] == "invalid_backend_url"
     assert (await save("https://voice.invalid:8099"))["success"]
-    assert main.options["backend_token"] == ""
+    assert main.data[CONF_BACKEND_TOKEN] == ""
+    assert CONF_BACKEND_TOKEN not in main.options
     assert (await save("https://voice.invalid"))["success"]
     assert not effective_backend_token(main.data, main.options)
 

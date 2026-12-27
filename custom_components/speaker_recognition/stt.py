@@ -157,7 +157,6 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
         self._attr_name = name
         self._attr_unique_id = unique_id
         self._stt_entity_id = stt_entity_id
-        self._main_entry = main_entry
         self._use_basic_dsp = use_basic_dsp
         self._speaker_wait_ms = speaker_wait_ms
 
@@ -199,7 +198,8 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
     @property
     def recognition(self) -> SpeakerRecognition | None:
         """Get the speaker recognition instance."""
-        return getattr(self._main_entry, "runtime_data", None)
+        # A proxy can outlive its original main entry.
+        return getattr(_get_main_entry(self.hass), "runtime_data", None)
 
     @property
     def audio_processing(self):

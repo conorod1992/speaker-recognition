@@ -688,9 +688,17 @@ consecutive failures, check **Settings → System → Repairs** and the Voices
 panel. The warning clears on recovery. Setup failures use Home Assistant's
 normal retry schedule.
 
-Before removing the integration, use **Voices** to remove any profiles you no
-longer need, discard drafts and clear review audio separately. Removing the
-integration does not authorize deletion of shared backend data.
+Before uninstalling, use **Voices** to remove any profiles you no longer need.
+Then open **Voices → Settings → Delete local data** and confirm. This admin-only
+action clears decisions, labels, review audio, experimental model comparisons,
+draft recordings, pending training copies and obsolete recovery journals for
+all users. It disables review recording. New commands can still create decision
+metadata while the integration is running. If cleanup is interrupted, restore
+access to storage and media and repeat the action.
+
+Active profiles, their training files and recovery journals, connection settings,
+unrelated media, shared backend data and existing backups are preserved.
+Uninstalling alone does not run cleanup.
 
 ## Speaker Recognition does not appear in HACS
 
@@ -799,6 +807,9 @@ cleanup cannot detect a concurrent change made by another client.
 
 Changing the URL scheme, host or effective port clears the saved credential
 for the new address. Set a new token in the integration's connection settings.
+Home Assistant migrates legacy credentials to a single origin-bound config entry field on
+setup. Clearing or replacing a token removes the old value from the active
+configuration. Revoke old tokens at the backend if backups may contain them.
 A blank password keeps it on the same origin. The clear option removes it from
 use. Enter the final URL directly because HA does not follow backend redirects.
 

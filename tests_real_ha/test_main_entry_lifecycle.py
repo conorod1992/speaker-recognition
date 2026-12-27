@@ -240,8 +240,11 @@ async def test_backend_token_is_used_for_startup_requests(hass: HomeAssistant) -
     backend = BackendStub()
     await backend.start()
     try:
-        entry = _main_entry(backend.url, token="test-secret")
+        entry = _main_entry(backend.url, token="superseded")
         entry.add_to_hass(hass)
+        hass.config_entries.async_update_entry(entry, options={
+            CONF_VOICE_SAMPLES: [], CONF_BACKEND_TOKEN: "test-secret", "backend_token_url": backend.url,
+        })
 
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
@@ -250,6 +253,11 @@ async def test_backend_token_is_used_for_startup_requests(hass: HomeAssistant) -
         assert backend.requests == [
             ("GET /health", "Bearer test-secret"),
         ]
+        assert entry.data[CONF_BACKEND_TOKEN] == "test-secret"
+        assert CONF_BACKEND_TOKEN not in entry.options
+        assert "backend_token_url" not in entry.options
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        assert backend.requests[-1] == ("GET /health", "Bearer test-secret")
     finally:
         await backend.stop()
 

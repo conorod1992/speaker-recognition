@@ -16,6 +16,7 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_call_later, async_track_time_interval
 
 from .const import (
+    CONF_BACKEND_TOKEN,
     CONF_CONVERSATION_ENTITY,
     CONF_ENTRY_TYPE,
     CONF_PENDING_ENROLLMENT,
@@ -27,6 +28,7 @@ from .const import (
     ENTRY_TYPE_STT,
     effective_backend_token,
     effective_backend_url,
+    save_backend_connection,
 )
 from .enrollment import (
     async_check_pending_recordings,
@@ -263,6 +265,8 @@ async def async_setup_main_entry(
     hass: HomeAssistant, entry: SpeakerRecognitionConfigEntry
 ) -> bool:
     """Set up main config entry."""
+    if CONF_BACKEND_TOKEN in entry.options:
+        save_backend_connection(hass, entry, entry.options)
     await async_check_pending_recordings(hass)
     backend_url = effective_backend_url(entry.data, entry.options)
     backend_token = effective_backend_token(entry.data, entry.options)
@@ -310,6 +314,12 @@ async def async_setup_main_entry(
             intent if intent.get("user") == failed_user else {"user": failed_user},
             "failed", recognition.restore_errors[failed_user],
         )
+        domain["training_status"]["restore_entry_id"] = entry.entry_id
+    else:
+        previous = domain.get("training_status", {})
+        if previous.get("restore_entry_id"):
+            # Never turn an unrelated failed edit into a successful operation.
+            domain.pop("training_status", None)
     updated_options = dict(entry.options)
     if recognition.profiles.generation:
         updated_options["profile_generation"] = recognition.profiles.generation
@@ -407,7 +417,7 @@ async def async_setup_stt_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool
     """Set up STT proxy entry."""
     main_entry = _get_main_entry(hass)
     if main_entry is None:
-        return False
+        raise ConfigEntryNotReady("Waiting for the Speaker Recognition main entry")
     if not _prepare_proxy_entry(hass, entry, ENTRY_TYPE_STT):
         return False
     await hass.config_entries.async_forward_entry_setups(entry, [Platform.STT])
@@ -421,7 +431,7 @@ async def async_setup_conversation_entry(
     """Set up Conversation proxy entry."""
     main_entry = _get_main_entry(hass)
     if main_entry is None:
-        return False
+        raise ConfigEntryNotReady("Waiting for the Speaker Recognition main entry")
     if not _prepare_proxy_entry(hass, entry, ENTRY_TYPE_CONVERSATION):
         return False
     await hass.config_entries.async_forward_entry_setups(entry, [Platform.CONVERSATION])
