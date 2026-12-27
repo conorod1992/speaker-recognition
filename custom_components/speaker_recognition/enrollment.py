@@ -181,8 +181,9 @@ async def async_retry_deletions(hass: HomeAssistant, key: str) -> None:
         return
     # A user can also pick a panel recording as a native enrollment WAV.
     # Active profile references always take precedence over a stale deletion.
-    disposable = pending - _active_media_ids(hass)
-    if disposable and not await hass.async_add_executor_job(_delete_managed, hass, disposable):
+    retained = _active_media_ids(hass)
+    disposable = pending - retained
+    if disposable and not await hass.async_add_executor_job(_delete_managed, hass, disposable, retained):
         return
     store = data[key]
     try:
@@ -418,12 +419,29 @@ async def async_cleanup_orphaned_samples(
         await hass.async_add_executor_job(_delete_paths, stale)
 
 
-def _find_stale_media(hass, media_ids):
+def _referenced_paths(hass, media_ids: set[str]) -> set[Path]:
+    """Protect local references through overlapping media roots, including native HA picks.
+
+    Only used to exclude files. Deletion candidates still require a managed ID.
+    """
+    prefix = "media-source://media_source/"
     referenced = set()
     for media_id in media_ids:
-        path = _managed_media_path(hass, media_id)
-        if path is not None:
-            referenced.add(path.resolve())
+        if not media_id.startswith(prefix):
+            continue
+        key, _, location = media_id[len(prefix):].partition("/")
+        root = hass.config.media_dirs.get(key)
+        if not root or not location or Path(location).is_absolute() or ".." in Path(location).parts:
+            continue
+        referenced.add(Path(root, location).resolve())
+    return referenced
+
+
+def _find_stale_media(hass, media_ids):
+    try:
+        referenced = _referenced_paths(hass, media_ids)
+    except (OSError, RuntimeError, ValueError):
+        return []
     roots = [Path(folder).resolve() / ENROLLMENT_DIRECTORY for folder in hass.config.media_dirs.values()]
     return _old_unreferenced_recordings(roots, referenced, time.time() - _ORPHAN_GRACE_SECONDS)
 
@@ -449,10 +467,16 @@ async def async_cleanup_managed_samples(
     """Remove superseded panel recordings after a successful profile update."""
     retained_ids = _configured_media_ids(retained_samples or []) | _active_media_ids(hass)
     media_ids = _configured_media_ids([row for row in voice_samples if row.get("user") in user_ids])
-    return await hass.async_add_executor_job(_delete_managed, hass, media_ids - retained_ids)
+    return await hass.async_add_executor_job(
+        _delete_managed, hass, media_ids - retained_ids, retained_ids
+    )
 
 
-def _delete_managed(hass, media_ids):
+def _delete_managed(hass, media_ids, retained_ids):
+    try:
+        referenced = _referenced_paths(hass, retained_ids)
+    except (OSError, RuntimeError, ValueError):
+        return False
     paths = []
     complete = True
     for media_id in media_ids:
@@ -464,7 +488,8 @@ def _delete_managed(hass, media_ids):
             if path is None or not path.parents[2].is_dir():
                 complete = False
                 continue
-            paths.append(path)
+            if path not in referenced:
+                paths.append(path)
         except (OSError, RuntimeError):
             complete = False
     return _delete_paths(paths) and complete

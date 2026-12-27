@@ -444,9 +444,26 @@ test("local cleanup requires confirmation, revokes playback and reports incomple
   assert.equal(calls[0].confirm, true);
   assert.equal(p._reviewAudioUrls.size, 0);
   assert.match(p._settingsMessage, /recording is off/);
+  const take = new Uint8Array([1, 2]);
+  p._lastWav = take;
+  p._replacementIndex = 2;
   p._call = async () => { throw new Error("Check storage"); };
   await p._deleteLocalData();
+  assert.equal(p._lastWav, take);
+  assert.equal(p._replacementIndex, 2);
   assert.match(p._settingsMessage, /Check storage/);
+  let finish;
+  p._call = () => new Promise(resolve => { finish = resolve; });
+  const pending = p._deleteLocalData();
+  p._clearLocalRecording();
+  const newer = new Uint8Array([3, 4]);
+  p._lastWav = newer;
+  finish({ deleted: true });
+  await pending;
+  assert.equal(p._lastWav, newer);
+  p._call = async () => ({ deleted: true });
+  await p._deleteLocalData();
+  assert.equal(p._lastWav, null);
   assert.equal(p._settingsBusy, "");
 });
 

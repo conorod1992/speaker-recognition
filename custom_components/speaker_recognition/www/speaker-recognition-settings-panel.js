@@ -257,17 +257,20 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     if (this._settingsBusy || this._busy || this._recording || this._recordingPending) return;
     if (!window.confirm("Permanently delete local review history, audio, comparisons, drafts, queued clips and obsolete journals for all users? Review recording will turn off. Active profiles and backend data will remain.")) return;
     this._settingsBusy = "privacy";
+    const generation = this._recordingGeneration;
     this._settingsMessage = "Deleting local data…";
     this._render();
     try {
       await this._call({ type: "speaker_recognition/delete_local_data", confirm: true });
+      if (generation === this._recordingGeneration) {
+        this._clearLocalRecording();
+        this._replacementIndex = null;
+      }
       this._settingsMessage = "Local history and drafts deleted. Review recording is off.";
     } catch (err) {
       this._settingsMessage = this._errorText(err);
     } finally {
       this._clearReviewPlayback();
-      this._clearLocalRecording();
-      this._replacementIndex = null;
       for (const key of this._settingsDrafts.keys()) {
         if (key.startsWith("privacy:")) this._settingsDrafts.delete(key);
       }

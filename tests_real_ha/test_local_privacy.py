@@ -1,5 +1,6 @@
 """Exercise privacy transitions through the real HA command handlers."""
 
+import os
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -8,7 +9,12 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from custom_components.speaker_recognition.const import DOMAIN
-from custom_components.speaker_recognition.enrollment import async_stage_pcm_sample, staged_samples
+from custom_components.speaker_recognition.enrollment import (
+    async_cleanup_managed_samples,
+    async_cleanup_orphaned_samples,
+    async_stage_pcm_sample,
+    staged_samples,
+)
 from custom_components.speaker_recognition.live_evaluation import LiveModelEvaluation
 from custom_components.speaker_recognition.local_cleanup import _journal_keys
 from custom_components.speaker_recognition.telemetry import DecisionHistory, get_decision_history
@@ -65,8 +71,15 @@ async def test_cleanup_guards_and_retry(hass, hass_ws_client, hass_read_only_acc
     assert await old.async_load() is None
 
 
-async def test_cleanup_survives_reload_and_protects_active_samples(hass, hass_ws_client, tmp_path):
-    hass.config.media_dirs = {"local": str(tmp_path)}
+@pytest.mark.parametrize("source", ["local", "alias", "nested"])
+async def test_cleanup_survives_reload_and_protects_active_samples(
+    hass, hass_ws_client, tmp_path, source
+):
+    hass.config.media_dirs = {
+        "local": str(tmp_path),
+        "alias": str(tmp_path),
+        "nested": str(tmp_path / "speaker_recognition_enrollment"),
+    }
     await _setup_integration(hass)
     client = await hass_ws_client(hass)
     history = get_decision_history(hass)
@@ -78,6 +91,11 @@ async def test_cleanup_survives_reload_and_protects_active_samples(hass, hass_ws
     for i in range(2):
         await async_stage_pcm_sample(hass, "alice", i, b"\x01\x00" * 16000, 16000)
     active = staged_samples(hass, "alice")[0]["media_content_id"]
+    original = active
+    if source == "nested":
+        active = active.replace("/local/speaker_recognition_enrollment/", "/nested/")
+    elif source == "alias":
+        active = active.replace("/local/", "/alias/")
     profile = {"user": "alice", "samples": [{"media_content_id": active}]}
     entry = _main_entry(hass, options={"voice_samples": [profile]})
     unrelated = tmp_path / "other.wav"
@@ -86,6 +104,14 @@ async def test_cleanup_survives_reload_and_protects_active_samples(hass, hass_ws
     assert entry.options["voice_samples"] == [profile]
     assert not staged_samples(hass, "alice")
     assert {p.name for p in tmp_path.rglob("*.wav")} == {"other.wav", active.split("/")[-1]}
+    # The same reference must survive replacement cleanup and the next startup sweep.
+    wav = next(tmp_path.rglob(active.split("/")[-1]))
+    await hass.async_add_executor_job(os.utime, wav, (1, 1))
+    old = {"user": "alice", "samples": [{"media_content_id": original}]}
+    assert await async_cleanup_managed_samples(hass, [old], {"alice"})
+    assert await hass.async_add_executor_job(wav.exists)
+    await async_cleanup_orphaned_samples(hass, [profile])
+    assert await hass.async_add_executor_job(wav.exists)
     _decision(hass, history, 1)
     assert not history.calibration_snapshot()
     restored = DecisionHistory(hass)
