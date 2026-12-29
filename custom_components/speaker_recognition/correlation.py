@@ -58,7 +58,23 @@ class AssistTurn:
     decision: CorrelatedRecognition | None = None
 
 
-_current_recognition: ContextVar[CorrelatedRecognition | AssistTurn | None] = ContextVar(
+@dataclass
+class _DirectTurn:
+    """Unprepared callers can only hand a decision back to their own task."""
+
+    owner: ReferenceType[asyncio.Task] | None
+    decision: CorrelatedRecognition | None
+
+
+def _task() -> asyncio.Task | None:
+    try:
+        return asyncio.current_task()
+    except RuntimeError:
+        # Also support a synchronous caller outside an event loop.
+        return None
+
+
+_current_recognition: ContextVar[_DirectTurn | AssistTurn | None] = ContextVar(
     "speaker_recognition_current_turn", default=None
 )
 
@@ -98,7 +114,8 @@ def set_correlated_recognition(
 ) -> None:
     """Return one decision to the originating pipeline, including from child STT."""
     if turn is None:
-        _current_recognition.set(result)
+        owner = _task()
+        _current_recognition.set(_DirectTurn(ref(owner) if owner else None, result))
         return
     turn.decision = result
     if turn.owner() is asyncio.current_task():
@@ -109,9 +126,13 @@ def take_correlated_recognition() -> CorrelatedRecognition | None:
     """Only the calling pipeline can consume its decision, exactly once."""
     result = _current_recognition.get()
     clear_correlated_recognition()
-    if isinstance(result, AssistTurn):
-        if result.owner() is not asyncio.current_task():
+    if result is None:
+        return None
+    caller = _task()
+    if result.owner is None:
+        if caller is not None:
             return None
-        decision, result.decision = result.decision, None
-        return decision
-    return result
+    elif caller is None or result.owner() is not caller:
+        return None
+    decision, result.decision = result.decision, None
+    return decision

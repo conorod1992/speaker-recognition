@@ -60,6 +60,36 @@ def test_clear_removes_inherited_or_stale_decision() -> None:
     assert module.take_correlated_recognition() is None
 
 
+def test_unprepared_turn_can_only_be_consumed_once_by_the_originating_task() -> None:
+    """Children inherit ContextVars even when STT had no Assist preparation."""
+    from contextvars import copy_context
+
+    module = _load_correlation_module()
+
+    async def run(child_first):
+        decision = _decision(module, "alice", 1)
+        assert module.begin_stt_turn(object(), object()) is None
+        module.set_correlated_recognition(decision)
+        copy = copy_context()
+        ready = asyncio.Event()
+
+        async def child():
+            await ready.wait()
+            return module.take_correlated_recognition()
+
+        task = asyncio.create_task(child())
+        if child_first:
+            ready.set()
+            assert await task is None
+        assert module.take_correlated_recognition() == decision
+        assert copy.run(module.take_correlated_recognition) is None
+        ready.set()
+        assert await task is None
+
+    asyncio.run(run(True))
+    asyncio.run(run(False))
+
+
 def test_concurrent_assist_tasks_keep_their_own_speaker() -> None:
     """Overlapping pipelines cannot steal one another's recognition result."""
     module = _load_correlation_module()
