@@ -148,7 +148,7 @@ async def test_promotion_persists_without_training_and_rejects_duplicates(
     await async_setup_promotions(hass)
     assert pending_promotions(hass, alice.id) == pending
     assert not (await send("promote_decision", decision_id=ident))["success"]
-    assert (await send("discard_promoted_samples", user_id=alice.id))["success"]
+    assert (await send("discard_promoted_samples", user_id=alice.id, decision_id=ident, confirm=True))["success"]
     assert not path.exists()
     assert not (await send("promote_decision", decision_id=ident))["success"]
 
@@ -260,7 +260,9 @@ async def test_promoted_and_phrase_samples_share_advisory_preview(hass, promotio
         await async_stage_pcm_sample(hass, alice.id, 0, b"\x03\x00" * 16000, 16000)
         await hass.async_block_till_done()
         assert set(hass.data[DOMAIN]["enrollment_quality"][alice.id]["samples"]) == {0, 6}
-        assert (await send("discard_promoted_samples", user_id=alice.id))["success"]
+        preview = (await send("status"))["result"]["promotion_previews"][alice.id]
+        assert (await send("discard_promoted_samples", user_id=alice.id, confirm=True,
+                           confirmation=preview["confirmation"]))["success"]
         await hass.async_block_till_done()
         assert set(hass.data[DOMAIN]["enrollment_quality"][alice.id]["samples"]) == {0}
 
@@ -1056,8 +1058,10 @@ async def test_failed_audio_deletion_is_reported_and_retried_after_restart(
             roots = hass.config.media_dirs
             if operation == "offline":
                 hass.config.media_dirs = {}
-            for command in ("discard_staged_samples", "discard_promoted_samples"):
-                assert (await send(command, user_id=alice.id))["success"]
+            assert (await send("discard_staged_samples", user_id=alice.id))["success"]
+            ident = pending_promotions(hass)[0]["decision_id"]
+            assert (await send("discard_promoted_samples", user_id=alice.id,
+                               decision_id=ident, confirm=True))["success"]
             hass.config.media_dirs = roots
         elif operation == "retake":
             fresh = await async_stage_pcm_sample(hass, alice.id, 0, bytes(16000), 16000)

@@ -38,6 +38,7 @@ from .enrollment import (
     completed_satellite_capture_ids,
     failed_satellite_capture_ids,
     enrollment_draft_lock,
+    pending_duplicates,
     profile_recordings,
     staged_samples,
     start_satellite_session,
@@ -47,7 +48,7 @@ from .telemetry import get_decision_history
 from .profile_state import fingerprint, managed_reference, mark_change, profile_update_busy
 from .promotions import (
     async_discard_promotions, async_promote_decision, pending_promotions,
-    promotion_lock, validate_promoted_labels,
+    describe_promotions, promotion_lock, promotion_preview, validate_promoted_labels,
 )
 from .recognition import InsufficientSpeechError, SpeakerRecognition
 
@@ -200,6 +201,17 @@ async def websocket_status(
     domain_data = hass.data.setdefault(DOMAIN, {})
     unavailable = domain_data.get("unavailable_recordings", set())
     promoted = pending_promotions(hass)
+    duplicates = {}
+    duplicate_ids = set()
+    previews = {}
+    for user_id in set(domain_data.get("enrollment_staged", {})) | {row["user"] for row in promoted}:
+        pending = [row for row in promoted if row["user"] == user_id]
+        slots, repeated = pending_duplicates(hass, user_id, pending)
+        if slots:
+            duplicates[user_id] = slots
+        duplicate_ids.update(repeated)
+        if pending:
+            previews[user_id] = promotion_preview(pending)
     for user_id, values in domain_data.get("enrollment_staged", {}).items():
         if isinstance(values, dict):
             staged[user_id] = sorted(int(index) for index in values)
@@ -280,7 +292,9 @@ async def websocket_status(
             "replacement_drafts": replacement_drafts,
             "profile_clips": profile_clips,
             "enrollment_quality": domain_data.get("enrollment_quality", {}),
-            "promoted_samples": promoted,
+            "promoted_samples": describe_promotions(hass, promoted, duplicate_ids),
+            "promotion_previews": previews,
+            "duplicate_drafts": duplicates,
             "unavailable_drafts": unavailable_drafts,
             "unavailable_promotions": sorted({
                 row["user"] for row in promoted if row["media_content_id"] in unavailable
@@ -726,6 +740,7 @@ def websocket_start_live_test(
     {
         vol.Required("type"): f"{DOMAIN}/commit_enrollment",
         vol.Optional("replace_backend"): str,
+        vol.Optional("promotion_confirmation"): str,
         vol.Required("user_id"): str,
     }
 )
@@ -744,14 +759,39 @@ async def websocket_commit_enrollment(
         )
         return
 
-    user = await hass.auth.async_get_user(msg["user_id"])
+    # Do not let a click during preview sneak a known unusable take into training.
+    # Re-read the entire queue and its labels after the await. The backend still
+    # validates the exact audio ultimately submitted, including on legacy drafts.
+    user_id = msg["user_id"]
+    previous_runtime = getattr(entry, "runtime_data", None)
+    before = staged_samples(hass, user_id)
+    previous_queue = pending_promotions(hass, user_id)
+    task = hass.data[DOMAIN].get("enrollment_quality_tasks", {}).get(user_id)
+    if task and not task.done():
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=20)
+        except asyncio.TimeoutError:
+            connection.send_error(msg["id"], "not_ready", "The recording check is still running. Retry shortly.")
+            return
+        except asyncio.CancelledError:
+            if not task.cancelled():
+                raise
+            connection.send_error(msg["id"], "not_ready", "Profile analysis changed. Refresh and retry.")
+            return
+    user = await hass.auth.async_get_user(user_id)
     if not user or user.system_generated or not user.is_active:
         connection.send_error(msg["id"], "unknown_user", "Choose an active Home Assistant user")
         return
     if promotion_lock(hass).locked():
         connection.send_error(msg["id"], "promotion_in_progress", "A promotion is being saved")
         return
-    promoted = pending_promotions(hass, msg["user_id"])
+    promoted = pending_promotions(hass, user_id)
+    confirmation = promotion_preview(promoted)["confirmation"] if promoted else ""
+    if (entry is not _main_entry(hass) or previous_runtime is not getattr(entry, "runtime_data", None)
+            or before != staged_samples(hass, user_id)
+            or previous_queue != promoted or msg.get("promotion_confirmation", confirmation) != confirmation):
+        connection.send_error(msg["id"], "profile_changed", "Recordings changed. Refresh before training.")
+        return
     existing = list(entry.options.get(CONF_VOICE_SAMPLES, []))
     previous = next((row for row in existing if row.get(CONF_USER) == msg["user_id"]), None)
     staged = staged_samples(hass, msg["user_id"])
@@ -774,7 +814,6 @@ async def websocket_commit_enrollment(
         )
         return
 
-    user_id = msg["user_id"]
     domain_data = hass.data.setdefault(DOMAIN, {})
     if enrollment_draft_lock(hass).locked() or profile_update_busy(domain_data):
         connection.send_error(
@@ -793,9 +832,22 @@ async def websocket_commit_enrollment(
         connection.send_error(msg["id"], "profile_changed", "Check the backend profile before replacing it.")
         return
     if not single_replacement and not validate_promoted_labels(hass, promoted, user_id):
-        connection.send_error(msg["id"], "promotion_conflict", "A pending label changed or expired. Discard the pending clips and review again.")
+        connection.send_error(msg["id"], "promotion_conflict", "A pending label changed or expired. Discard just that copy and retry.")
         return
-    quality = domain_data.get("enrollment_quality", {}).get(user_id, {}).get("samples", {})
+    preview = domain_data.get("enrollment_quality", {}).get(user_id, {})
+    if preview.get("state") == "analyzing":
+        connection.send_error(msg["id"], "not_ready", "Wait for the latest recording check, then retry.")
+        return
+    quality = preview.get("samples", {})
+    duplicates, duplicate_ids = pending_duplicates(hass, user_id, promoted)
+    if duplicates or any(quality.get(index, {}).get("duplicate") for index, _ in ordered):
+        connection.send_error(msg["id"], "duplicate_sample", "Record a fresh take for each repeated phrase.")
+        return
+    if not single_replacement and any(
+        row["reason"] for row in describe_promotions(hass, promoted, duplicate_ids)
+    ):
+        connection.send_error(msg["id"], "promotion_conflict", "Check the flagged queued recording before training.")
+        return
     if any(quality.get(index, {}).get("assessment") == "insufficient_speech" for index, _ in ordered):
         connection.send_error(msg["id"], "insufficient_speech", "Re-record samples with no usable speech before training")
         return
@@ -829,6 +881,10 @@ async def websocket_commit_enrollment(
         if row.get(CONF_USER) == user_id:
             base_samples = row.get(CONF_SAMPLES, [])
             base_samples = base_samples if isinstance(base_samples, list) else [base_samples]
+            if promoted and runtime.supports_required_samples:
+                options["profile_change"]["required_samples"] = list(
+                    range(len(base_samples) + 1, len(base_samples) + len(promoted) + 1)
+                )
             row[CONF_SAMPLES] = list(base_samples) + [
                 {key: value for key, value in item.items() if key != "user"} for item in promoted
             ]
@@ -957,22 +1013,33 @@ async def websocket_promote_decision(hass, connection, msg):
     connection.send_result(msg["id"], {"staged": True, "user_id": item["user"]})
 
 
-@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/discard_promoted_samples", vol.Required("user_id"): str})
+@websocket_api.websocket_command({
+    vol.Required("type"): f"{DOMAIN}/discard_promoted_samples",
+    vol.Required("user_id"): str,
+    vol.Optional("decision_id"): str,
+    vol.Optional("confirmation"): str,
+    vol.Optional("confirm"): bool,
+})
 @websocket_api.require_admin
 @websocket_api.async_response
 async def websocket_discard_promoted_samples(hass, connection, msg):
+    if msg.get("confirm") is not True:
+        connection.send_error(msg["id"], "confirmation_required", "Confirm which training copies to discard.")
+        return
     try:
-        await async_discard_promotions(hass, msg["user_id"])
+        result = await async_discard_promotions(
+            hass, msg["user_id"], decision_id=msg.get("decision_id"), confirmation=msg.get("confirmation"),
+        )
     except (ValueError, OSError) as error:
         connection.send_error(msg["id"], "discard_failed", str(error))
         return
-    connection.send_result(msg["id"], {"discarded": True})
+    connection.send_result(msg["id"], result)
 
 
 @websocket_api.websocket_command(
     {
         vol.Required("type"): f"{DOMAIN}/test_sample",
-        vol.Required("wav_base64"): str,
+        vol.Required("wav_base64"): _WAV_BASE64,
     }
 )
 @websocket_api.require_admin
@@ -991,6 +1058,8 @@ async def websocket_test_sample(
         return
     try:
         wav_data = base64.b64decode(msg["wav_base64"], validate=True)
+        if len(wav_data) > MAX_LOCAL_WAV_BYTES:
+            raise ValueError("WAV file exceeds the 16 MiB upload limit")
         pcm_data, sample_rate = await hass.async_add_executor_job(decode_wav, wav_data)
         result = await entry.runtime_data.async_test_recognize(pcm_data, sample_rate)
     except InsufficientSpeechError as err:
