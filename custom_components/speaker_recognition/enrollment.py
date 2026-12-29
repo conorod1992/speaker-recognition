@@ -54,6 +54,7 @@ class SatelliteEnrollmentSession:
     expiry: asyncio.TimerHandle | None = None
     unsubscribe: Callable[[], None] | None = None
     replacement: dict | None = None
+    is_current: Callable[[], bool] | None = None
 
 
 def _domain_data(hass: HomeAssistant) -> dict:
@@ -605,12 +606,15 @@ async def async_stage_pcm_sample(
     *,
     replacement: dict | None = None,
     session: SatelliteEnrollmentSession | None = None,
+    is_current: Callable[[], bool] | None = None,
 ) -> dict[str, float | bool | str]:
     """Persist one enrollment sample and return basic quality metrics."""
     if not 0 <= sample_index < len(ENROLLMENT_PHRASES):
         raise ValueError("Invalid sample index")
     async with enrollment_draft_lock(hass):
         await _load_drafts(hass)
+        if is_current is not None and not is_current():
+            raise DraftChangedError("Recordings changed. Review the current draft before saving this take.")
         _check_draft_writable(hass, user_id)
         staged = dict(staged_samples(hass, user_id))
         if staged and any(sample.get("replacement") != replacement for sample in staged.values()):
@@ -697,6 +701,7 @@ def completed_satellite_capture_ids(hass: HomeAssistant) -> list[str]:
 def start_satellite_session(
     hass: HomeAssistant, user_id: str, satellite_id: str, sample_index: int,
     replacement: dict | None = None,
+    *, is_current: Callable[[], bool] | None = None,
 ) -> str:
     """Expect exactly one enrollment turn from a chosen satellite."""
     session_id = secrets.token_urlsafe(12)
@@ -708,6 +713,7 @@ def start_satellite_session(
         sample_index=sample_index,
         expires_at=time.monotonic() + _SESSION_TIMEOUT,
         replacement=replacement,
+        is_current=is_current,
     )
     _satellite_sessions(hass)[satellite_id] = session
 
@@ -863,7 +869,7 @@ async def async_capture_claimed_satellite_sample(
             return False
         await async_stage_pcm_sample(
             hass, session.user_id, session.sample_index, pcm_data, sample_rate,
-            replacement=session.replacement, session=session,
+            replacement=session.replacement, session=session, is_current=session.is_current,
         )
     finally:
         retire_satellite_turn(hass, session)

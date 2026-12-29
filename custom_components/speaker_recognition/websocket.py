@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections.abc import Callable
 from typing import Any
 
 import voluptuous as vol
@@ -137,6 +138,15 @@ def _replacement_target(
         raise ValueError("The selected profile recording is no longer available")
     _, prompt_index = _recording_phrase(profile, index)
     return {"index": index, "media_content_id": media_id}, prompt_index
+
+
+def _draft_guard(hass, msg: dict[str, Any]) -> Callable[[], bool] | None:
+    """Check a panel snapshot under the draft lock, even after a satellite prompt."""
+    expected = msg.get("draft_confirmation")
+    if expected is None:  # Older panel
+        return None
+    user = msg["user_id"]
+    return lambda: expected == _draft_confirmation(hass, _main_entry(hass), user)
 
 
 def _draft_confirmation(hass, entry, user_id: str, profiles: dict | None = None) -> str:
@@ -595,6 +605,7 @@ async def websocket_decision_feedback(
         vol.Required("sample_index"): _ENROLLMENT_SAMPLE_INDEX,
         vol.Required("wav_base64"): _WAV_BASE64,
         vol.Optional("replacement_index"): _REPLACEMENT_INDEX,
+        vol.Optional("draft_confirmation"): str,
     }
 )
 @websocket_api.require_admin
@@ -622,7 +633,11 @@ async def websocket_stage_sample(
             pcm_data,
             sample_rate,
             replacement=replacement,
+            is_current=_draft_guard(hass, msg),
         )
+    except DraftChangedError as err:
+        connection.send_error(msg["id"], "profile_changed", str(err))
+        return
     except (ValueError, TypeError, OSError) as err:
         connection.send_error(msg["id"], "invalid_sample", str(err))
         return
@@ -636,6 +651,7 @@ async def websocket_stage_sample(
         vol.Required("satellite_id"): str,
         vol.Required("sample_index"): _ENROLLMENT_SAMPLE_INDEX,
         vol.Optional("replacement_index"): _REPLACEMENT_INDEX,
+        vol.Optional("draft_confirmation"): str,
     }
 )
 @websocket_api.require_admin
@@ -671,6 +687,10 @@ async def websocket_start_satellite_sample(
         connection.send_error(msg["id"], "satellite_busy", "Wait for the satellite to be idle and try again.")
         return
     sample_index = msg["sample_index"]
+    guard = _draft_guard(hass, msg)
+    if guard is not None and not guard():
+        connection.send_error(msg["id"], "profile_changed", "Recordings changed. Refresh before recording.")
+        return
     try:
         replacement, prompt_index = _replacement_target(_main_entry(hass), msg)
         staged = staged_samples(hass, msg["user_id"])
@@ -680,7 +700,7 @@ async def websocket_start_satellite_sample(
         connection.send_error(msg["id"], "invalid_sample", str(err))
         return
     session_id = start_satellite_session(
-        hass, msg["user_id"], satellite_id, sample_index, replacement
+        hass, msg["user_id"], satellite_id, sample_index, replacement, is_current=guard
     )
     phrase = ENROLLMENT_PHRASES[prompt_index]
     try:
@@ -1148,16 +1168,10 @@ async def websocket_discard_staged_samples(hass, connection, msg):
         connection.send_error(msg["id"], "commit_in_progress", "Enrollment is being saved")
         return
 
-    def is_current() -> bool:
-        # A retake may have completed while discard waited for the draft lock.
-        if "draft_confirmation" not in msg:
-            return True
-        return msg["draft_confirmation"] == _draft_confirmation(
-            hass, _main_entry(hass), msg["user_id"]
-        )
-
     try:
-        count = await async_discard_staged_samples(hass, msg["user_id"], is_current=is_current)
+        count = await async_discard_staged_samples(
+            hass, msg["user_id"], is_current=_draft_guard(hass, msg)
+        )
     except DraftChangedError as err:
         connection.send_error(msg["id"], "profile_changed", str(err))
         return

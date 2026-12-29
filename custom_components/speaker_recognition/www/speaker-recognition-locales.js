@@ -489,6 +489,7 @@ const de = {
   "Training copies and labels will remain.": "Trainingskopien und Bewertungen bleiben erhalten.",
   "Updating audio settings…": "Audioeinstellungen werden aktualisiert…",
   "Audio settings updated. {n} review recordings removed.": "Audioeinstellungen aktualisiert. Entfernte Prüfaufnahmen · {n}",
+  "The draft changed while you were recording. Save this take over the current one?": "Der Entwurf hat sich während der Aufnahme geändert. Die aktuelle Aufnahme durch diese ersetzen?",
 };
 
 export function translate(language, pattern, values = {}) {

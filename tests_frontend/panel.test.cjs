@@ -1509,3 +1509,60 @@ test("language changes translate panel copy without reparsing names or translati
   assert.equal(root.querySelector("h1").textContent, "Speaker Recognition");
   assert.equal(root.getElementById("tab-settings").textContent.trim(), "Settings");
 });
+
+test("refresh distinguishes a local replacement, a remote replacement and a new full draft", async t => {
+  const { p } = setup(t);
+  const old = { ...p._status, staged: {}, replacement_drafts: {}, draft_confirmations: { alice: "empty" } };
+  let incoming = old;
+  p._status = old;
+  p._hass = { states: {} };
+  p._profileHealth = { profiles: [] };
+  p._call = async () => incoming;
+  p._replaceRecording(2);
+  const take = new Uint8Array([5, 6]);
+  p._lastWav = take;
+  await p._refresh(true);
+  assert.equal(p._replacementIndex, 2);
+  assert.equal(p._lastWav, take);
+  incoming = { ...old, staged: { alice: [0] }, replacement_drafts: { alice: 4 } };
+  await p._refresh(true);
+  assert.equal(p._replacementIndex, 4);
+  assert.equal(p._lastWav, null);
+  incoming = old;
+  await p._refresh(true);
+  assert.equal(p._replacementIndex, null);
+  p._replaceRecording(1);
+  incoming = { ...old, staged: { alice: [0, 1] } };
+  await p._refresh(true);
+  assert.equal(p._replacementIndex, null);
+  assert.equal(p._sampleIndex, 2);
+});
+
+test("capture, training and discard are bound to the displayed person's exact draft", async t => {
+  const { p, w } = setup(t);
+  const sent = [];
+  p._status.draft_confirmations = { alice: "alice-1", inactive: "inactive-1" };
+  p._status.inactive_drafts = [{ id: "inactive", count: 2, name: "Former resident" }];
+  let refreshes = 0;
+  p._refresh = async () => { refreshes++; };
+  p._call = async msg => {
+    sent.push(msg);
+    if (msg.type.endsWith("/stage_sample")) return {};
+    throw { code: "profile_changed", message: "Recordings changed." };
+  };
+  await p._importWav({ size: 2, arrayBuffer: async () => new ArrayBuffer(2) });
+  p._status.draft_confirmations.alice = "alice-2";
+  w.confirm = () => false;
+  await p._useRecording();
+  assert.equal(sent.length, 0);
+  assert.equal(p._lastWav.length, 2);
+  w.confirm = () => true;
+  await p._useRecording();
+  p._satelliteId = "assist_satellite.study";
+  await p._startSatellite();
+  await p._commitEnrollment();
+  await p._discardStagedEnrollment("inactive");
+  assert.deepEqual(sent.map(msg => msg.draft_confirmation), ["alice-2", "alice-2", "alice-2", "inactive-1"]);
+  assert.equal(refreshes, 4);
+  assert.equal(p._messageTone, "warning");
+});

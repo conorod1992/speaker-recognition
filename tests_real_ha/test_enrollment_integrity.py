@@ -440,3 +440,40 @@ async def test_draft_confirmation_changes_on_retake_and_profile_revision(hass, p
     token = (await confirmations())[alice.id]
     reply = await send("discard_staged_samples", user_id=alice.id, draft_confirmation=token)
     assert reply["result"]["discarded"] == 1
+
+
+async def test_two_editors_cannot_overwrite_a_newer_take_during_a_prompt(hass, promotion_environment):
+    from homeassistant.components.assist_satellite import AssistSatelliteEntityFeature
+    from custom_components.speaker_recognition import enrollment
+
+    alice, _, _, _, _, _, send = promotion_environment
+    satellite = "assist_satellite.kitchen"
+    capabilities = {"supported_features": int(AssistSatelliteEntityFeature.START_CONVERSATION)}
+    hass.states.async_set(satellite, "idle", capabilities)
+    prompted = []
+
+    async def prompt(call):
+        prompted.append(call.data["entity_id"])
+
+    hass.services.async_register("assist_satellite", "start_conversation", prompt)
+    original = (await send("status"))["result"]["draft_confirmations"][alice.id]
+    slot = dict(user_id=alice.id, sample_index=1, draft_confirmation=original)
+    result = await send("start_satellite_sample", satellite_id=satellite, **slot)
+    assert result["success"]
+    saved = await send("stage_sample", wav_base64=_wav(9), **slot)
+    assert saved["success"]
+    # A browser's late preview, and an in-flight reply to the older prompt,
+    # must each respect the draft the user saw before recording.
+    late = await send("stage_sample", wav_base64=_wav(10), **slot)
+    assert late["error"]["code"] == "profile_changed"
+    session = enrollment._satellite_sessions(hass)[satellite]
+    session.claimed_utterance_sequence = 50
+    session.source_verified = True
+    with pytest.raises(enrollment.DraftChangedError):
+        await enrollment.async_capture_claimed_satellite_sample(
+            hass, session, 50, bytes([11, 0]) * 16000, 16000,
+        )
+    stale = await send("start_satellite_sample", satellite_id=satellite, **slot)
+    assert stale["error"]["code"] == "profile_changed"
+    assert prompted == [satellite]
+    assert staged_samples(hass, alice.id)[1]["media_content_id"] == saved["result"]["media_content_id"]

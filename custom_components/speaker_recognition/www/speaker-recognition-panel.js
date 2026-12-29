@@ -99,6 +99,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
     this._sampleNote = "";
     this._lastLevel = 0;
     this._lastWav = null;
+    this._takeConfirmation = null;
   }
 
   _t(message, values) {
@@ -176,10 +177,16 @@ class SpeakerRecognitionPanel extends HTMLElement {
         this._userId = this._status.users[0].id;
         this._sampleIndex = this._nextIncompleteSample(-1);
       }
-      const replacement = this._status.replacement_drafts?.[this._userId];
-      if (replacement != null && this._replacementIndex !== replacement) {
+      // An unsaved local replacement can coexist with an empty remote draft.
+      // A replacement removed elsewhere, or a new regular draft, changes what
+      // pressing Save or Train means. Never carry the old target into that view.
+      const replacement = status.replacement_drafts?.[this._userId] ?? null;
+      const changed = replacement != null || before?.replacement_drafts?.[this._userId] != null
+        || this._stagedIndexes().length;
+      if (changed && this._replacementIndex !== replacement) {
         this._replacementIndex = replacement;
-        this._sampleIndex = 0;
+        this._sampleIndex = replacement == null ? this._nextIncompleteSample() : 0;
+        this._editing = this._recordWhenReady = false;
         this._clearLocalRecording();
       }
       const enrollmentSatellites = this._status.enrollment_satellites || this._status.satellites || [];
@@ -266,6 +273,11 @@ class SpeakerRecognitionPanel extends HTMLElement {
     return err && (err.message || err.code) ? String(err.message || err.code) : String(err);
   }
 
+  _draftSnapshot(user = this._userId) {
+    const token = this._status?.draft_confirmations?.[user];
+    return token ? { draft_confirmation: token } : {};
+  }
+
   _stagedIndexes() {
     if (!this._status || !this._status.staged) return [];
     return this._status.staged[this._userId] || [];
@@ -318,6 +330,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
       return;
     }
     const generation = this._recordingGeneration;
+    this._takeConfirmation = this._draftSnapshot().draft_confirmation;
     this._recordingPending = true;
     this._notify("");
     this._render();
@@ -502,6 +515,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
     if (!file || this._busy || this._recordingPending || this._recording) return;
     this._clearLocalRecording();
     const generation = this._recordingGeneration;
+    this._takeConfirmation = this._draftSnapshot().draft_confirmation;
     try {
       if (file.size > 16 * 1024 * 1024) throw new Error(this._t("WAV file exceeds the 16 MiB upload limit"));
       const wav = await file.arrayBuffer();
@@ -517,6 +531,9 @@ class SpeakerRecognitionPanel extends HTMLElement {
 
   async _useRecording() {
     if (this._busy || !this._lastWav || !this._userId || this._recordingPending || this._recording) return;
+    const snapshot = this._draftSnapshot();
+    if (this._takeConfirmation && snapshot.draft_confirmation !== this._takeConfirmation &&
+        !window.confirm(this._t("The draft changed while you were recording. Save this take over the current one?"))) return;
     this._busy = true;
     this._notify(this._t("Saving take…"));
     this._render();
@@ -527,6 +544,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
         type: "speaker_recognition/stage_sample",
         user_id: this._userId,
         sample_index: savedIndex,
+        ...snapshot,
         ...(this._replacementIndex == null ? {} : { replacement_index: this._replacementIndex }),
         wav_base64: this._bytesToBase64(this._lastWav),
       });
@@ -543,6 +561,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
       if (this._replacementIndex == null) this._sampleIndex = this._nextIncompleteSample(savedIndex);
     } catch (err) {
       this._notify(this._errorText(err), "warning");
+      if (err?.code === "profile_changed") await this._refresh(true);
     } finally {
       this._busy = false;
       this._render();
@@ -560,6 +579,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
       const started = await this._call({
         type: "speaker_recognition/start_satellite_sample",
         user_id: this._userId,
+        ...this._draftSnapshot(),
         satellite_id: this._satelliteId,
         sample_index: this._sampleIndex,
         ...(this._replacementIndex == null ? {} : { replacement_index: this._replacementIndex }),
@@ -571,6 +591,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
     } catch (err) {
       this._busy = false;
       this._notify(this._errorText(err), "warning");
+      if (err?.code === "profile_changed") await this._refresh(true);
       this._render();
     }
   }
@@ -634,6 +655,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
       const result = await this._call({
         type: "speaker_recognition/discard_staged_samples",
         user_id: user,
+        ...this._draftSnapshot(user),
       });
       if (user === this._userId) {
         this._clearLocalRecording();
@@ -646,6 +668,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
       await this._refresh(true);
     } catch (err) {
       this._notify(this._errorText(err), "warning");
+      if (err?.code === "profile_changed") await this._refresh(true);
     } finally {
       this._busy = false;
       this._render();
@@ -738,6 +761,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
       const result = await this._call({
         type: "speaker_recognition/commit_enrollment",
         user_id: user,
+        ...this._draftSnapshot(user),
         promotion_confirmation: this._status.promotion_previews?.[user]?.confirmation || "",
         ...(confirm ? { replace_backend: confirm } : {}),
       });
