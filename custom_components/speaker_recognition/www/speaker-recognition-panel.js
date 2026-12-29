@@ -160,6 +160,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
         this._render();
         return;
       }
+      this._needsProfileRefresh = false;
       this._checkTrainingStatus();
       if (this._qualityPollTimer) clearTimeout(this._qualityPollTimer);
       if (this.isConnected && this._qualityPollAttempts < 30 && Object.values(this._status.enrollment_quality || {}).some(item => item.state === "analyzing")) {
@@ -231,7 +232,8 @@ class SpeakerRecognitionPanel extends HTMLElement {
   }
 
   _locked() {
-    return Boolean(this._busy || this._recording || this._recordingPending ||
+    return Boolean(this._needsProfileRefresh || this._settingsBusy === "cleanup" ||
+      this._busy || this._recording || this._recordingPending ||
       this._status?.training_status?.state === "training");
   }
 
@@ -512,7 +514,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
   }
 
   async _importWav(file) {
-    if (!file || this._busy || this._recordingPending || this._recording) return;
+    if (!file || this._locked()) return;
     this._clearLocalRecording();
     const generation = this._recordingGeneration;
     this._takeConfirmation = this._draftSnapshot().draft_confirmation;
@@ -530,7 +532,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
   }
 
   async _useRecording() {
-    if (this._busy || !this._lastWav || !this._userId || this._recordingPending || this._recording) return;
+    if (this._locked() || !this._lastWav || !this._userId) return;
     const snapshot = this._draftSnapshot();
     if (this._takeConfirmation && snapshot.draft_confirmation !== this._takeConfirmation &&
         !window.confirm(this._t("The draft changed while you were recording. Save this take over the current one?"))) return;
@@ -570,7 +572,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
 
   async _startSatellite() {
     this._qualityPollAttempts = 0;
-    if (!this._userId || !this._satelliteId || this._busy || this._recording || this._recordingPending) return;
+    if (!this._userId || !this._satelliteId || this._locked()) return;
     this._clearLocalRecording();
     this._busy = true;
     this._notify(this._t("The selected satellite will read the phrase, then listen for your reply…"));
@@ -648,7 +650,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
     const question = inactive
       ? this._t("Discard {n} unfinished recording(s) for {name}? This cannot be undone.", { n: inactive.count, name: inactive.name })
       : this._t("Discard unfinished voice recordings? Your active profile will be kept.");
-    if (!user || this._busy || !window.confirm(question)) return;
+    if (!user || this._locked() || !window.confirm(question)) return;
     this._busy = true;
     this._render();
     try {

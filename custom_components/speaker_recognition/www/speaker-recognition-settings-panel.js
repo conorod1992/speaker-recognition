@@ -240,12 +240,17 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
       this._render();
       return;
     }
+    if (!this._confirmConflicts(entry, expected)) return;
+    return this._saveSettings({ entry_id: id, expected, ...changes }, id);
+  }
+
+  _confirmConflicts(entry, expected) {
     const conflicts = Object.keys(expected).filter(key => JSON.stringify(entry[key]) !== JSON.stringify(expected[key]));
     if (conflicts.length) {
-      if (!window.confirm(this._t("These settings changed since you began editing. Replace the newer values with your edits?"))) return;
+      if (!window.confirm(this._t("These settings changed since you began editing. Replace the newer values with your edits?"))) return false;
       for (const key of conflicts) expected[key] = entry[key];
     }
-    return this._saveSettings({ entry_id: id, expected, ...changes }, id);
+    return true;
   }
 
   async _saveSettings(message, id) {
@@ -357,7 +362,7 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
 
   _impact() {
     const data = this._settings?.local_data;
-    if (!data) return "";
+    if (!data || !this._settings.local_data_confirmation) return this._t("Refresh to check what will be deleted.");
     return this._t("{decisions} decisions, {clips} review clips, {drafts} drafts, {queued} queued clips and {comparisons} comparisons", data);
   }
 
@@ -410,18 +415,45 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
             <p><b>${this._escape(this._impact())}</b></p>
             <p>${t("Deletes review history, audio, feedback, comparisons, drafts, queued clips and obsolete recovery journals for all users. Review recording turns off. New decisions may still be logged.")}</p>
             <p>${t("Active profiles, their training files, connection settings, backups and backend data stay unchanged.")}</p>
-            <button id="deleteLocalData" class="danger" ${this._locked() || this._settingsBusy || this._calibrationBusy ? "disabled" : ""}>${t("Delete local data…")}</button>
+            <button id="deleteLocalData" class="danger" ${this._canDeleteLocalData() ? "" : "disabled"}>${t("Delete local data…")}</button>
           </details>
         </aside>
       </div>
     </div>`;
   }
 
+  _canDeleteLocalData() {
+    return Boolean(this._settings?.local_data && this._settings.local_data_confirmation &&
+      !this._settingsBusy && !this._locked() && !this._calibrationBusy && !this._reviewBusy && !this._evaluationBusy);
+  }
+
+  _forgetDeletedData() {
+    for (const key of ["settings", "reviews", "analysis", "evaluation"]) this._inFlight.delete(key);
+    clearTimeout(this._evaluationPollTimer);
+    this._comparison = null;
+    this._evaluationGroundTruth = "";
+    this._liveBusy = false;
+    this._liveStart = null;
+    this._liveTestSessionId = this._liveMessage = "";
+    clearTimeout(this._livePollTimer);
+    this._syncRetention({ enabled: false, max_days: 0, max_clips: 10, retained: 0 });
+    this._settings.local_data = this._settings.local_data_confirmation = null;
+    // Forget the deleted rows immediately, even if the integration goes offline.
+    // Wait for a current draft snapshot before accepting any new profile changes.
+    this._needsProfileRefresh = true;
+    Object.assign(this._status, {
+      staged: {}, draft_confirmations: {}, duplicate_drafts: {}, unavailable_drafts: {},
+      replacement_drafts: {}, enrollment_quality: {}, inactive_drafts: [], removal_previews: {},
+      promoted_samples: [], promotion_previews: {}, unavailable_promotions: [],
+      live_test_result: null, live_test_active: null,
+    });
+  }
+
   async _deleteLocalData() {
-    if (this._settingsBusy || this._locked() || this._calibrationBusy) return;
+    if (!this._canDeleteLocalData()) return;
     const message = this._t("Permanently delete local data for all users? Review recording will turn off. Active profiles and backend data will remain.");
     if (!window.confirm([message, this._impact()].filter(Boolean).join("\n\n"))) return;
-    this._settingsBusy = "privacy";
+    this._settingsBusy = "cleanup";
     const generation = this._recordingGeneration;
     this._settingsTone = "";
     this._settingsMessage = this._t("Deleting local data…");
@@ -431,16 +463,9 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
       const current = this._settings;
       await this._call({
         type: "speaker_recognition/delete_local_data", confirm: true,
-        ...(current.local_data ? { expected_counts: current.local_data } : {}),
-        ...(current.local_data_confirmation ? { confirmation: current.local_data_confirmation } : {}),
+        expected_counts: current.local_data, confirmation: current.local_data_confirmation,
       });
-      this._inFlight.delete("settings");
-      this._inFlight.delete("reviews");
-      this._syncRetention({ enabled: false, max_days: 0, max_clips: 10, retained: 0 });
-      if (this._settings) {
-        this._settings.local_data = null;
-        this._settings.local_data_confirmation = null;
-      }
+      this._forgetDeletedData();
       if (generation === this._recordingGeneration) {
         this._clearLocalRecording();
         this._replacementIndex = null;
@@ -472,7 +497,11 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     const enabled = this.shadowRoot.getElementById("keepReviewAudio").checked;
     if (!clear && (!count.reportValidity() || !days.reportValidity())) return;
     const max_clips = Number(count.value), max_days = Number(days.value);
-    const expected = { enabled: current.enabled, max_days: current.max_days, max_clips: current.max_clips };
+    const expected = {};
+    for (const key of ["enabled", "max_days", "max_clips"]) {
+      expected[key] = this._editBase.get("privacy:" + key) ?? current[key];
+    }
+    if (!clear && !this._confirmConflicts(current, expected)) return;
     const shorter = max_clips < current.retained || (max_days && (!current.max_days || max_days < current.max_days));
     if (clear || (current.retained && (!enabled || shorter))) {
       const action = clear || !enabled ? "Delete all review recordings, including reviewed clips?" : "Delete recordings outside the new limits?";

@@ -490,6 +490,7 @@ const de = {
   "Updating audio settings…": "Audioeinstellungen werden aktualisiert…",
   "Audio settings updated. {n} review recordings removed.": "Audioeinstellungen aktualisiert. Entfernte Prüfaufnahmen · {n}",
   "The draft changed while you were recording. Save this take over the current one?": "Der Entwurf hat sich während der Aufnahme geändert. Die aktuelle Aufnahme durch diese ersetzen?",
+  "Refresh to check what will be deleted.": "Aktualisieren Sie die Ansicht, um zu prüfen, was gelöscht wird.",
 };
 
 export function translate(language, pattern, values = {}) {

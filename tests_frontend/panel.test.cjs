@@ -25,6 +25,8 @@ function setup(t, evaluation = false) {
   };
   p._userId = "alice";
   p._settings = {
+    local_data: { decisions: 3, clips: 2, drafts: 4, queued: 0, comparisons: 0 },
+    local_data_confirmation: "preview",
     main: { entry_id: "main", backend_url: "http://backend:8099", acceptance_thresholds: { min_similarity: .55, min_margin: .05 } },
     stt_entries: [], conversation_entries: [{ entry_id: "conversation", conversation_entity: "conversation.source", conversation_options: ["conversation.source"], min_confidence: .73 }],
   };
@@ -443,7 +445,12 @@ test("local cleanup requires confirmation, revokes playback and reports incomple
   p._render();
   const calls = [];
   p._call = async msg => { calls.push(msg); };
-  p._refresh = p._refreshSettings = p._refreshHistory = async () => {};
+  p._refresh = async () => { p._needsProfileRefresh = false; };
+  p._refreshSettings = async () => {
+    p._settings.local_data = { decisions: 0, clips: 0, drafts: 0, queued: 0, comparisons: 0 };
+    p._settings.local_data_confirmation = "refreshed";
+  };
+  p._refreshHistory = async () => {};
   w.confirm = () => false;
   await p.shadowRoot.getElementById("deleteLocalData").onclick();
   assert.equal(calls.length, 0);
@@ -1440,8 +1447,13 @@ test("cleanup success keeps recording off when follow-up reads fail", async t =>
   p._hass = { states: {} };
   w.confirm = () => true;
   const writes = [];
+  let deletions = 0;
+  p._status.live_test_result = { session_id: "old" };
+  p._status.inactive_drafts = [{ id: "inactive", count: 2 }];
+  p._status.promotion_previews = { alice: { confirmation: "old" } };
+  p._comparison = { pending: { trial_id: "old" } };
   p._call = async msg => {
-    if (msg.type.endsWith("/delete_local_data")) return { deleted: true };
+    if (msg.type.endsWith("/delete_local_data")) { deletions++; return { deleted: true }; }
     if (msg.type.endsWith("/configure_review_audio")) {
       writes.push(msg);
       return { ...old, enabled: false, retained: 0, removed: 0 };
@@ -1450,6 +1462,14 @@ test("cleanup success keeps recording off when follow-up reads fail", async t =>
   };
   await p._deleteLocalData();
   assert.equal(p.shadowRoot.getElementById("keepReviewAudio").checked, false);
+  assert.equal(p.shadowRoot.getElementById("deleteLocalData").disabled, true);
+  assert.equal(p._stagedIndexes().length, 0);
+  assert.equal(p._status.inactive_drafts.length, 0);
+  assert.equal(p._status.promotion_previews.alice, undefined);
+  assert.equal(p._status.live_test_result, null);
+  assert.equal(p._comparison, null);
+  await p._deleteLocalData();
+  assert.equal(deletions, 1);
   await p._saveReviewPrivacy(false);
   assert.equal(writes[0].enabled, false);
   assert.equal(writes[0].expected.enabled, false);
@@ -1565,4 +1585,35 @@ test("capture, training and discard are bound to the displayed person's exact dr
   assert.deepEqual(sent.map(msg => msg.draft_confirmation), ["alice-2", "alice-2", "alice-2", "inactive-1"]);
   assert.equal(refreshes, 4);
   assert.equal(p._messageTone, "warning");
+});
+
+test("privacy uses the original edit baseline and asks before replacing stricter limits", async t => {
+  const { p, w } = setup(t);
+  const old = { enabled: false, max_days: 0, max_clips: 10, retained: 0 };
+  p._settings.review_audio = old;
+  p._activate("settings");
+  const root = p.shadowRoot;
+  changeField(w, root.getElementById("reviewDays"), "120", "input");
+  root.getElementById("keepReviewAudio").click();
+  p._syncRetention({ ...old, max_days: 1, max_clips: 3 });
+  p._render();
+  assert.equal(root.getElementById("keepReviewAudio").checked, true);
+  assert.equal(root.getElementById("reviewLimit").value, "3");
+  const sent = [];
+  p._call = async msg => { sent.push(msg); return { ...old, ...msg, removed: 0 }; };
+  let question;
+  w.confirm = message => { question = message; return false; };
+  await p._saveReviewPrivacy(false);
+  assert.equal(sent.length, 0);
+  assert.match(question, /changed since/);
+  w.confirm = () => true;
+  await p._saveReviewPrivacy(false);
+  assert.equal(sent[0].enabled, true);
+  assert.equal(sent[0].max_days, 120);
+  assert.equal(sent[0].max_clips, 3);
+  assert.equal(sent[0].expected.max_days, 1);
+  assert.equal(sent[0].expected.enabled, false);
+  p._syncRetention(old);
+  p._render();
+  assert.equal(root.getElementById("keepReviewAudio").checked, false);
 });

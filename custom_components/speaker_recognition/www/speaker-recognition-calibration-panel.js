@@ -47,7 +47,11 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     }
     if (this._history) this._history.retention = retention;
     if (this._settings) this._settings.review_audio = retention;
-    if (retention.enabled === false) this._clearDrafts?.("privacy", ["enabled"]);
+    // A routine refresh must preserve a deliberate, unsaved opt-in. Once
+    // mirrored by the server, an old edit must never turn recording back on.
+    if (this._settingsDrafts?.get("privacy:enabled") === retention.enabled) {
+      this._clearDrafts?.("privacy", ["enabled"]);
+    }
   }
 
   disconnectedCallback() {
