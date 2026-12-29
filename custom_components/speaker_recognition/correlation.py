@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from weakref import ReferenceType, ref
 
 
@@ -96,6 +97,7 @@ class CorrelatedRecognition:
     enrollment: EnrollmentTurn | None = None
     profile_signature: str | None = None
     diagnostics: RecognitionDiagnostics = field(default_factory=RecognitionDiagnostics)
+    created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
     @property
     def recognition_status(self) -> str:

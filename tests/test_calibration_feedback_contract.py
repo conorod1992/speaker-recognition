@@ -1,5 +1,6 @@
 """Contract coverage for calibration telemetry, review and feedback."""
 
+import ast
 from pathlib import Path
 
 ROOT = Path(__file__).parents[1] / "custom_components" / "speaker_recognition"
@@ -8,9 +9,10 @@ ROOT = Path(__file__).parents[1] / "custom_components" / "speaker_recognition"
 def test_history_is_bounded_persistent_and_privacy_preserving() -> None:
     """Decision metadata stays small and never embeds spoken content."""
     source = (ROOT / "telemetry.py").read_text(encoding="utf-8")
-    record_schema = source.split("class DecisionRecord:", 1)[1].split(
-        "class DecisionHistory:", 1
-    )[0]
+    record = next(node for node in ast.parse(source).body
+                  if isinstance(node, ast.ClassDef) and node.name == "DecisionRecord")
+    record_schema = {node.target.id for node in record.body
+                     if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)}
 
     assert "_MAX_DECISIONS = 200" in source
     assert "async_delay_save" in source
@@ -20,10 +22,8 @@ def test_history_is_bounded_persistent_and_privacy_preserving() -> None:
     assert "satellite_id" in record_schema
     assert "utterance_sequence" in record_schema
     assert "stt_entity_id" in record_schema
-    assert "transcript:" not in record_schema
-    assert "text:" not in record_schema
-    assert "audio_data:" not in record_schema
-    assert "pcm_audio:" not in record_schema
+    assert "signed_in_context" in record_schema
+    assert record_schema.isdisjoint({"transcript", "text", "audio_data", "pcm_audio"})
 
 
 def test_stt_turns_are_recorded_without_requiring_conversation_proxy() -> None:

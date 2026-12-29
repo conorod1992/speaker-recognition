@@ -210,6 +210,7 @@ def record_live_test_result(
     identity_eligible: bool,
     conversation_checked: bool = False,
     identity_applied: bool = False,
+    signed_in_context: bool | None = None,
 ) -> bool:
     """Store one correlated decision when it matches the armed live test."""
     data = _domain_data(hass)
@@ -233,6 +234,7 @@ def record_live_test_result(
 
     data["live_test_result"] = {
         "session_id": session.session_id,
+        "created_at": recognition.created_at,
         "satellite_id": session.satellite_id if confirmed else None,
         "source_confirmed": confirmed,
         "user_id": recognition.user_id,
@@ -246,6 +248,7 @@ def record_live_test_result(
         "identity_eligible": identity_eligible,
         "conversation_checked": conversation_checked,
         "identity_applied": identity_applied,
+        "signed_in_context": signed_in_context if conversation_checked else None,
         "expected_user_id": session.expected_user_id,
         "recognition_status": recognition.recognition_status,
         "backend_processing_seconds": recognition.backend_processing_seconds,

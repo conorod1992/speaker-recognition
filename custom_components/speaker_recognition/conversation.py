@@ -312,6 +312,7 @@ class SpeakerRecognitionConversationEntity(
 
         enriched_user_id: str | None = None
         if speaker_data is not None:
+            signed_in = user_input.context.user_id is not None
             min_confidence = self.min_confidence
             identity_eligible = bool(
                 speaker_data.accepted
@@ -355,7 +356,8 @@ class SpeakerRecognitionConversationEntity(
                     threshold=min_confidence,
                     identity_eligible=identity_eligible,
                     conversation_entry_id=self._config_entry.entry_id,
-                    identity_applied=identity_eligible if user_input.context.user_id is None else None,
+                    identity_applied=None if signed_in else identity_eligible,
+                    signed_in_context=signed_in,
                 )
             self.hass.data.setdefault(DOMAIN, {}).get("utterance_audio", {}).pop(
                 speaker_data.utterance_sequence, None
@@ -391,6 +393,7 @@ class SpeakerRecognitionConversationEntity(
                 identity_eligible=identity_eligible,
                 conversation_checked=True,
                 identity_applied=enriched_user_id is not None,
+                signed_in_context=signed_in,
             )
 
         if self._proxy_setting(CONF_SPEAKER_NOTE_ENABLED, DEFAULT_SPEAKER_NOTE_ENABLED):

@@ -1,6 +1,8 @@
 """Verify that late or unsuccessful recognition is distinguishable on the actual HA bus."""
 
 import asyncio
+from dataclasses import replace
+from datetime import datetime, timedelta
 from time import perf_counter
 
 from aiohttp import ClientError
@@ -26,7 +28,7 @@ pytestmark = pytest.mark.asyncio
     (503, "queue_busy"), (409, "stale_revision"), ("slow", "request_timeout"),
     ("late", "post_stt_deadline"), ("silent", "insufficient_speech"),
     (401, "backend_unavailable"), ("bad", "invalid_response"), ("success", None),
-    ("provider", "provider_failure"), ("empty", "provider_failure"),
+    ("provider", "provider_failure"), ("empty", "provider_failure"), ("signed_in", None),
 ])
 async def test_reason_and_acknowledged_timing_survive_history_merge(hass, monkeypatch, cause, reason):
     assert await async_setup_component(hass, DOMAIN, {})
@@ -92,15 +94,24 @@ async def test_reason_and_acknowledged_timing_survive_history_merge(hass, monkey
     monkeypatch.setattr(conversation.conversation, "async_get_agent", lambda *_: agent)
     events = []
     hass.bus.async_listen("speaker_recognition_detected", events.append)
+    original_timestamp = None
     if cause == "provider":
         with pytest.raises(RuntimeError, match="private transcription"):
             await speech.async_process_audio_stream(assist._metadata(), assist._stream(1))
         assert take_correlated_recognition() is None
     else:
         result = await speech.async_process_audio_stream(assist._metadata(), assist._stream(1))
+        stt_only = diagnostics.live_test_status(hass)[1]
+        assert stt_only["signed_in_context"] is None
+        original_timestamp = stt_only["created_at"]
         if cause != "empty":
-            await chat.async_process(assist._conversation_input(result.text))
-            assert agent.received[0].context.user_id == (user.id if cause == "success" else None)
+            incoming = assist._conversation_input(result.text)
+            expected_identity = user.id if cause == "success" else None
+            if cause == "signed_in":
+                incoming = replace(incoming, context=conversation.Context(user_id="browser-user"))
+                expected_identity = "browser-user"
+            await chat.async_process(incoming)
+            assert agent.received[0].context.user_id == expected_identity
     await hass.async_block_till_done()
     if cause in ("provider", "empty"):
         assert evaluation.status()["waiting_for_utterance"]
@@ -108,12 +119,17 @@ async def test_reason_and_acknowledged_timing_survive_history_merge(hass, monkey
     history = get_decision_history(hass)
     assert history.count == 1
     _, live = diagnostics.live_test_status(hass)
+    assert datetime.fromisoformat(live["created_at"]).utcoffset() == timedelta(0)
+    if original_timestamp:
+        assert live["created_at"] == original_timestamp
+    signed_in = None if cause in ("provider", "empty") else cause == "signed_in"
+    assert live["signed_in_context"] is history.recent()[0]["signed_in_context"] is signed_in
     response_policy["min_similarity"] = .1
     for data in (events[0].data, live, history.recent()[0]):
         assert data["recognition_reason"] == reason
         assert (data["recognition_status"] == "timeout") is (cause == "late")
         assert "private" not in repr(data)
-        if cause == "success":
+        if cause in ("success", "signed_in"):
             assert data["backend_thresholds"] == {"min_similarity": .62, "min_margin": .09}
             assert data["queue_seconds"] == .02
             assert data["preprocessing_seconds"] == data["scoring_seconds"] == .01

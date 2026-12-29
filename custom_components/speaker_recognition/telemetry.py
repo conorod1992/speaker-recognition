@@ -64,6 +64,7 @@ class DecisionRecord:
     profile_signature: str | None = None
     conversation_entry_id: str | None = None
     identity_applied: bool | None = None
+    signed_in_context: bool | None = None
     backend_processing_seconds: float = 0.0
     feedback: str | None = None
     actual_user_id: str | None = None
@@ -567,6 +568,7 @@ class DecisionHistory:
         identity_eligible: bool,
         conversation_entry_id: str | None = None,
         identity_applied: bool | None = None,
+        signed_in_context: bool | None = None,
     ) -> str:
         """Record or enrich a recognition decision without inlining audio."""
         existing = self._find_turn(
@@ -579,6 +581,7 @@ class DecisionHistory:
                     "profile_signature": recognition.profile_signature,
                     "conversation_entry_id": conversation_entry_id,
                     "identity_applied": identity_applied,
+                    "signed_in_context": signed_in_context,
                     "user_id": recognition.user_id,
                     "candidate_user_id": recognition.candidate_user_id,
                     "confidence": recognition.confidence,
@@ -619,6 +622,7 @@ class DecisionHistory:
             profile_signature=recognition.profile_signature,
             conversation_entry_id=conversation_entry_id,
             identity_applied=identity_applied,
+            signed_in_context=signed_in_context,
             user_id=recognition.user_id,
             candidate_user_id=recognition.candidate_user_id,
             confidence=recognition.confidence,
