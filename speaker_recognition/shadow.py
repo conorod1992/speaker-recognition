@@ -71,7 +71,7 @@ class ShadowRecognitionService:
         )
         try:
             self._recognizer = SpeakerRecognizer(config=shadow_config, engine=engine)
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, RecursionError) as error:
             # Never discard a recovery journal just to make the comparison
             # available. An administrator can repair storage and restart.
             self._recognizer = None

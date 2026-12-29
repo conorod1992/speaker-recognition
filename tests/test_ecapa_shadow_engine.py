@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from pathlib import Path
+import sys
 
 import numpy as np
 import pytest
@@ -53,7 +54,11 @@ def test_ecapa_runtime_import_is_lazy() -> None:
     assert speechbrain_import > load_start
 
 
-def test_damaged_shadow_journal_is_isolated_and_preserved(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("damage", "expected"), [
+    (b"{", "JSONDecodeError"),
+    (b"[" * (sys.getrecursionlimit() + 1), "RecursionError"),
+])
+def test_damaged_shadow_journal_is_isolated_and_preserved(tmp_path, monkeypatch, damage, expected):
     from speaker_recognition import api
     from speaker_recognition.shadow import ShadowRecognitionService
 
@@ -66,15 +71,15 @@ def test_damaged_shadow_journal_is_isolated_and_preserved(tmp_path, monkeypatch)
     directory = tmp_path / "shadow" / ECAPA_ENGINE_ID
     directory.mkdir(parents=True)
     journal = directory / ".speaker-transaction.json"
-    journal.write_bytes(b"{")
+    journal.write_bytes(damage)
     shadow.configure(config)
     assert not shadow.enabled
     after = api.health_check()
-    assert after.shadow_error == "JSONDecodeError"
+    assert after.shadow_error == expected
     assert after.shadow_engine_id is None and not after.shadow_trained
     assert after.status == before.status
     assert after.profile_revisions == before.profile_revisions
-    assert journal.read_bytes() == b"{"
+    assert journal.read_bytes() == damage
     journal.write_text("{}", encoding="utf-8")
     shadow.configure(config)
     assert shadow.enabled and shadow.last_error is None
