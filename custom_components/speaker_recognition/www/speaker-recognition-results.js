@@ -55,8 +55,8 @@ export function renderDetails(p, item) {
   const gates = [];
   if (!reasonFor(item) && item.similarity != null) {
     gates.push(["Similarity", item.similarity, thresholds?.min_similarity]);
-    if (hasLead) gates.push(["Lead over runner-up", item.margin, thresholds?.min_margin]);
-    if (item.conversation_checked || item.conversation_entry_id) {
+    if (hasLead) gates.push(["Lead over runner-up", item.margin, thresholds?.min_margin, item.margin === 0]);
+    if (!item.signed_in_context && (item.conversation_checked || item.conversation_entry_id)) {
       gates.push(["Assist identity", item.confidence, item.threshold]);
     }
   }
@@ -71,8 +71,9 @@ export function renderDetails(p, item) {
     <summary>${t("Why this result?")}</summary>
     ${gates.length ? `<p>${t("Similarity measures how closely voices match. It is not a probability.")}</p>
       ${item.candidate_user_id ? `<p>${t("Closest voice · {name}", { name: p._userName(item.candidate_user_id) })}</p>` : ""}
-      <dl class="facts">${gates.filter(([, value]) => value != null).map(([label, value, minimum]) => `<dt>${t(label)}</dt>
-        <dd>${number(value)}${minimum == null ? "" : `<br><small class="${value < minimum ? "warning" : ""}">${t(value < minimum ? "Below minimum {n}" : "Minimum {n}", { n: number(minimum) })}</small>`}</dd>`).join("")}</dl>` : ""}
+      <dl class="facts">${gates.filter(([, value]) => value != null).map(([label, value, minimum, tied]) => `<dt>${t(label)}</dt>
+        <dd>${number(value)}${tied ? `<br><small class="warning">${t("Tied scores cannot identify a speaker.")}</small>` :
+          minimum == null ? "" : `<br><small class="${value < minimum ? "warning" : ""}">${t(value < minimum ? "Below minimum {n}" : "Minimum {n}", { n: number(minimum) })}</small>`}</dd>`).join("")}</dl>` : ""}
     ${item.added_latency_seconds == null ? "" : `<p><b>${t("{delay} added to Assist", { delay: p._formatMs(item.added_latency_seconds) })}</b></p>`}
     <dl class="facts">${metrics.filter(([, value]) => value != null).map(([label, seconds]) =>
       `<dt>${t(label)}</dt><dd>${p._formatMs(seconds)}</dd>`).join("")}

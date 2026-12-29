@@ -127,7 +127,9 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
       message = t(!stt ? "Add a speech-to-text proxy so Assist can check voices." : "Add a Conversation proxy so Assist can use matched identities.");
       action = `<a href="/config/integrations/integration/speaker_recognition">${t("Devices & services")}</a>`;
     } else if (satellite && !checked) {
-      message = t("Select both Speaker Recognition proxies in the satellite’s pipeline. Test with the expected person selected.");
+      message = test?.source_confirmed && test.conversation_checked && test.signed_in_context
+        ? t("Both proxies responded. Assist kept the signed-in user. Test from a satellite without a signed-in user to verify voice identity.")
+        : t("Select both Speaker Recognition proxies in the satellite’s pipeline. Test with the expected person selected.");
       action = `<div class="row"><a href="/config/voice-assistants">${t("Voice assistants")}</a>
         ${section === "settings" ? `<button id="openSetupLiveTest" data-section="recognition">${t("Open satellite test")}</button>` : ""}</div>`;
     } else if (section === "settings") {

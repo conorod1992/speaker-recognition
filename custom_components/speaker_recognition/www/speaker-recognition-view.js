@@ -2,7 +2,7 @@
 // Nodes that can move relative to their siblings need a stable key. Other nodes
 // are matched by type in document order, scoped to their immediate parent.
 function key(node) {
-  return node.id || node.dataset?.key;
+  return node.dataset?.key || node.id;
 }
 
 function patch(current, next) {

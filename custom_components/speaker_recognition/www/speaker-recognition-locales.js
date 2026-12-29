@@ -491,6 +491,8 @@ const de = {
   "Audio settings updated. {n} review recordings removed.": "Audioeinstellungen aktualisiert. Entfernte Prüfaufnahmen · {n}",
   "The draft changed while you were recording. Save this take over the current one?": "Der Entwurf hat sich während der Aufnahme geändert. Die aktuelle Aufnahme durch diese ersetzen?",
   "Refresh to check what will be deleted.": "Aktualisieren Sie die Ansicht, um zu prüfen, was gelöscht wird.",
+  "Tied scores cannot identify a speaker.": "Bei Gleichstand ist keine Zuordnung möglich.",
+  "Both proxies responded. Assist kept the signed-in user. Test from a satellite without a signed-in user to verify voice identity.": "Beide Proxys haben geantwortet. Assist hat den angemeldeten Benutzer beibehalten. Testen Sie die Zuordnung mit einem Satelliten ohne angemeldeten Benutzer.",
 };
 
 export function translate(language, pattern, values = {}) {

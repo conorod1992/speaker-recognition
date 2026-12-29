@@ -235,7 +235,11 @@ class SpeakerRecognitionEvaluationPanel extends BasePanel {
   _renderComparisonCard() {
     const data = this._comparison;
     if (!data) {
-      return `<div class="card" id="modelComparisonCard"><h2>Model evaluation</h2><p class="muted">Loading live model evaluation…</p></div>`;
+      return `<section class="card" id="modelComparisonCard"><h2>Model evaluation</h2>
+        ${this._comparisonMessage
+          ? `${this._notice(this._comparisonMessage, "warning")}<button id="refreshComparisonBtn">Retry</button>`
+          : `<p>Loading live model evaluation…</p>`}
+      </section>`;
     }
     const status = data.shadow_status || {};
     const state = this._evaluationState(data);
@@ -247,7 +251,7 @@ class SpeakerRecognitionEvaluationPanel extends BasePanel {
     const controlsDisabled = this._evaluationBusy ? "disabled" : "";
 
     return `<div class="card" id="modelComparisonCard">
-      <div class="comparisonHeading"><div><h2>Model evaluation</h2><p class="muted">Run Resemblyzer and ECAPA-TDNN against the exact same real Assist utterances, then supply independent ground truth.</p></div><div class="evaluationTopButtons"><button id="refreshComparisonBtn" class="secondary" ${controlsDisabled}>Refresh</button><button id="evaluationStartStopBtn" ${!status.ready || this._evaluationBusy ? "disabled" : ""}>${data.running ? "Stop testing" : "Start testing"}</button></div></div>
+      <div class="comparisonHeading"><div><h2>Model evaluation</h2><p class="muted">Run Resemblyzer and ECAPA-TDNN against the exact same real Assist utterances, then supply independent ground truth.</p></div><div class="evaluationTopButtons"><button id="refreshComparisonBtn" class="secondary" ${controlsDisabled}>Refresh</button><button id="evaluationStartStopBtn" ${(!data.running && !status.ready) || this._evaluationBusy ? "disabled" : ""}>${data.running ? "Stop testing" : "Start testing"}</button></div></div>
       <div class="comparisonNotice"><strong>Resemblyzer remains authoritative.</strong> ECAPA runs beside it only for measurement and never changes the identity Home Assistant uses.</div>
       ${this._comparisonMessage ? `<div class="message">${this._escape(this._comparisonMessage)}</div>` : ""}
       <div class="comparisonStatusRow"><span class="comparisonBadge ${state.className}">${this._escape(state.label)}</span><span>${this._escape(state.text)}</span></div>

@@ -874,7 +874,11 @@ class SpeakerRecognitionPanel extends HTMLElement {
   }
 
   async _startLiveTest() {
-    if (!this._liveSatelliteId || this._liveBusy || this._satelliteCapture) return;
+    if (!this._liveSatelliteId || this._liveBusy || this._satelliteCapture || this._locked()) return;
+    // A previous test may still be polling for late audio diagnostics.
+    clearTimeout(this._livePollTimer);
+    this._liveTestSessionId = "";
+    this._status.live_test_result = null;
     this._liveTone = "";
     this._clearEnhancementPreview?.();
     const request = this._liveStart = {};

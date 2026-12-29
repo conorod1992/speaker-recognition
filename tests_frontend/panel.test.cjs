@@ -1617,3 +1617,68 @@ test("privacy uses the original edit baseline and asks before replacing stricter
   p._render();
   assert.equal(root.getElementById("keepReviewAudio").checked, false);
 });
+
+test("each live session owns its disclosures and explains signed-in context and tied scores", t => {
+  const { p } = setup(t);
+  p._status.backend_profiles = ["alice", "bob"];
+  p._settings.stt_entries = [{ entry_id: "stt" }];
+  p._status.satellites = [{ entity_id: "assist_satellite.study", available: true }];
+  p._status.live_test_result = {
+    session_id: "first", conversation_checked: true, source_confirmed: true,
+    signed_in_context: true, accepted: false, similarity: .9, margin: 0,
+    all_scores: { alice: .9, bob: .9 }, confidence: .9, threshold: .55,
+    backend_thresholds: { min_similarity: .55, min_margin: 0 },
+  };
+  p._activate("recognition");
+  const root = p.shadowRoot;
+  const details = () => root.querySelector("#liveResult .decisionDiagnostics");
+  assert.match(root.getElementById("setupReadiness").textContent, /Both proxies responded/);
+  assert.match(details().textContent, /Tied scores/);
+  assert.doesNotMatch(details().textContent, /Assist identity/);
+  details().open = true;
+  p._render();
+  assert.ok(details().open);
+  p._status.live_test_result.session_id = "second";
+  p._render();
+  assert.equal(details().open, false);
+});
+
+test("late audio polling cannot end a newer test while its first request is in flight", async t => {
+  const { p, w } = setup(t);
+  const old = { session_id: "old", conversation_checked: true, source_confirmed: true };
+  p._liveSatelliteId = "assist_satellite.study";
+  p._status.live_test_result = old;
+  p._liveTestSessionId = "old";
+  p._activate("recognition");
+  let poll, start, release;
+  w.setTimeout = cb => { poll = cb; return 123; };
+  p._refresh = () => new Promise(resolve => { release = resolve; });
+  p._pollForLiveTest("old");
+  const late = poll();
+  p._call = () => new Promise(resolve => { start = resolve; });
+  const pending = p._startLiveTest();
+  p._status.live_test_result = old;
+  release();
+  await late;
+  assert.equal(p._liveBusy, true);
+  assert.equal(p.shadowRoot.getElementById("liveResult"), null);
+  start({ session_id: "new" });
+  await pending;
+  assert.equal(p._liveTestSessionId, "new");
+  assert.equal(p._liveBusy, true);
+});
+
+test("optional evaluation can recover an initial failure and stop a degraded session", async t => {
+  const { p } = setup(t, true);
+  p._hass = { states: {} };
+  p._call = async () => { throw new Error("Status offline"); };
+  p._activate("evaluation");
+  await tick();
+  const root = p.shadowRoot;
+  assert.match(root.getElementById("modelComparisonCard").textContent, /Status offline/);
+  p._call = async () => ({ running: true, shadow_status: { ready: false } });
+  await root.getElementById("refreshComparisonBtn").onclick();
+  const stop = root.getElementById("evaluationStartStopBtn");
+  assert.equal(stop.textContent, "Stop testing");
+  assert.equal(stop.disabled, false);
+});
