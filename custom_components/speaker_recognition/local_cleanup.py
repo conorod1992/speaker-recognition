@@ -63,9 +63,24 @@ async def _remove_obsolete_journals(hass):
             raise OSError("Journal removal could not be verified")
 
 
+def cleanup_counts(hass) -> dict[str, int]:
+    """Return admin-facing impact counts without exposing media or user IDs."""
+    data = hass.data[DOMAIN]
+    history = get_decision_history(hass)
+    evaluation = get_live_model_evaluation(hass)
+    return {
+        "decisions": history.count if history else 0,
+        "clips": len(history.review_audio_ids()) if history else 0,
+        "drafts": sum(len(values) for values in data.get("enrollment_staged", {}).values()),
+        "queued": len(data.get("promoted_samples", [])),
+        "comparisons": len(evaluation.records) if evaluation else 0,
+    }
+
+
 @websocket_api.websocket_command({
     vol.Required("type"): f"{DOMAIN}/delete_local_data",
     vol.Required("confirm"): bool,
+    vol.Optional("expected_counts"): {str: int},
 })
 @websocket_api.require_admin
 @websocket_api.async_response
@@ -91,6 +106,9 @@ async def websocket_delete_local_data(hass, connection, msg):
         async with main_lock, promotion_lock(hass), enrollment_draft_lock(hass):
             if await _recovery_pending(hass):
                 connection.send_error(msg["id"], "profile_busy", "Finish profile recovery before cleanup.")
+                return
+            if "expected_counts" in msg and msg["expected_counts"] != cleanup_counts(hass):
+                connection.send_error(msg["id"], "data_changed", "Local data changed. Check the counts again.")
                 return
             await async_cancel_quality_analysis(hass)
             await async_clear_drafts_locked(hass)

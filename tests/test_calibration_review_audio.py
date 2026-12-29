@@ -35,9 +35,9 @@ def test_review_audio_is_captured_from_the_existing_correlated_pcm_cache() -> No
 def test_review_websocket_exposes_only_ten_decisions_and_lazy_audio() -> None:
     source = (ROOT / "review_audio_websocket.py").read_text(encoding="utf-8")
 
-    assert "_REVIEW_LIMIT = 10" in source
+    assert "_REVIEW_PAGE_SIZE = 10" in (ROOT / "telemetry.py").read_text(encoding="utf-8")
     assert 'f"{DOMAIN}/review_decisions"' in source
-    assert "history.review_recent(_REVIEW_LIMIT)" in source
+    assert 'history.review_page(msg["scope"], msg.get("after"))' in source
     assert 'f"{DOMAIN}/decision_audio"' in source
     assert "history.review_audio_for_decision" in source
     assert '"audio_expired"' in source

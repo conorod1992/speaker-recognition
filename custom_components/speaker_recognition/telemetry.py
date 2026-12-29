@@ -23,6 +23,7 @@ _STORAGE_KEY = f"{DOMAIN}.decision_history"
 _AUDIO_STORAGE_VERSION = 1
 _AUDIO_STORAGE_KEY = f"{DOMAIN}.decision_review_audio"
 _MAX_DECISIONS = 200
+_REVIEW_PAGE_SIZE = 10
 _MAX_REVIEW_AUDIO = 10
 _MAX_REVIEW_AUDIO_SECONDS = 30
 _MAX_PENDING_SHADOW = 20
@@ -118,11 +119,15 @@ class DecisionHistory:
             serialize_in_event_loop=False,
         )
         self._records: list[dict[str, Any]] = []
+        # A single reversible edit per retained decision. Never persist old
+        # labels, expose them in history, or carry undo across cleanup/restart.
+        self._feedback_edits: dict[str, tuple[str, str | None, str | None]] = {}
         self._review_audio: list[dict[str, Any]] = []
         self._pending_shadow: dict[tuple[int, str | None], dict[str, Any]] = {}
 
     async def async_load(self) -> None:
         """Load persisted history and the independently bounded review clips."""
+        self._feedback_edits.clear()
         data = await self._store.async_load()
         records = data.get("records", []) if isinstance(data, dict) else []
         if isinstance(records, list):
@@ -322,6 +327,7 @@ class DecisionHistory:
                 self._cleared_through, self._hass.data[DOMAIN].get("utterance_sequence", 0)
             )
             self._pending_shadow.clear()
+            self._feedback_edits.clear()
             self._records.clear()
             self.revision += 1
             await self._store.async_save({"records": []})
@@ -440,6 +446,8 @@ class DecisionHistory:
             return record.decision_id
         self._apply_pending_shadow(item)
         self._records.append(item)
+        if len(self._records) > _MAX_DECISIONS:
+            self._feedback_edits.pop(self._records[0].get("decision_id"), None)
         self._records = self._records[-_MAX_DECISIONS:]
         self._capture_review_audio(item)
         self._schedule_save()
@@ -642,35 +650,59 @@ class DecisionHistory:
         """Return newest decisions first."""
         return [dict(item) for item in reversed(self._records[-limit:])]
 
-    def review_recent(self, limit: int = _MAX_REVIEW_AUDIO) -> list[dict[str, Any]]:
-        """Return pending review decisions newest first with playback availability."""
-        self._check_expiry()
-        audio_ids = {
-            clip["decision_id"]
-            for clip in self._review_audio
-            if isinstance(clip.get("decision_id"), str)
-        }
-        bounded_limit = min(max(0, limit), _MAX_REVIEW_AUDIO)
+    def review_recent(self, limit: int = _REVIEW_PAGE_SIZE) -> list[dict[str, Any]]:
+        """Return the newest undismissed decisions for older callers."""
+        return self.review_page("all", None)["decisions"][:max(0, limit)]
+
+    def review_page(self, scope: str, after: str | None) -> dict[str, Any]:
+        """Page by decision ID so a fresh Assist turn cannot shift an offset."""
+        audio_ids = set(self.review_audio_ids())
+        pending = reviewed = 0
+        found = after is None
         result: list[dict[str, Any]] = []
+        next_cursor = None
+        retained_turns = []
         for item in reversed(self._records):
-            if item.get("review_dismissed"):
+            key = item.get("decision_id")
+            anchor = key == after and after is not None
+            if anchor:
+                found = True
+            if item.get("review_dismissed") or not isinstance(key, str) or not key:
+                continue
+            if key in audio_ids and type(item.get("utterance_sequence")) is int:
+                retained_turns.append(item["utterance_sequence"])
+            if item.get("feedback"):
+                reviewed += 1
+                if scope == "pending":
+                    continue
+            else:
+                pending += 1
+                if scope == "reviewed":
+                    continue
+            if not found or anchor:
+                continue
+            if len(result) == _REVIEW_PAGE_SIZE:
+                next_cursor = result[-1]["decision_id"]
                 continue
             copy = dict(item)
-            copy["has_audio"] = copy.get("decision_id") in audio_ids
+            copy["has_audio"] = key in audio_ids
             result.append(copy)
-            if len(result) >= bounded_limit:
-                break
-        return result
+        return {
+            "decisions": result, "pending_count": pending, "reviewed_count": reviewed,
+            "next_cursor": next_cursor, "cursor_valid": found, "retained_turns": retained_turns,
+            "retention": self.retention_settings(), "max_items": _REVIEW_PAGE_SIZE,
+            "feedback_count": sum(1 for item in result if item.get("feedback")),
+        }
 
     async def dismiss_review(self, decision_id: str) -> bool:
         """Hide one unlabelled decision, including its retained recording."""
-        return bool(await self._async_dismiss(decision_id))
+        return bool(await self._async_dismiss({decision_id}, single=True))
 
-    async def dismiss_pending_reviews(self) -> int:
-        """Hide pending decisions while preserving reviewed clips and labels."""
-        return await self._async_dismiss(None)
+    async def dismiss_pending_reviews(self, ids: set[str] | None = None) -> int:
+        """Limit removal to the confirmed page when the caller supplied IDs."""
+        return await self._async_dismiss(ids)
 
-    async def _async_dismiss(self, target: str | None) -> int:
+    async def _async_dismiss(self, targets: set[str] | None, *, single: bool = False) -> int:
         async with self._privacy_lock:
             if self._hass.is_stopping:
                 raise OSError("Home Assistant is stopping")
@@ -680,7 +712,7 @@ class DecisionHistory:
                 key = item.get("decision_id")
                 if not isinstance(key, str) or item.get("feedback"):
                     continue
-                if target is not None and key != target:
+                if targets is not None and key not in targets:
                     continue
                 if not item.get("review_dismissed"):
                     count += 1
@@ -708,7 +740,7 @@ class DecisionHistory:
                 raise
             # A single-item retry is idempotent. Bulk responses report only
             # newly dismissed decisions, even if a previous save was retried.
-            return count if target is None else 1
+            return 1 if single else count
 
     def review_audio_ids(self) -> list[str]:
         """Return decision IDs whose bounded PCM clip is still retained."""
@@ -759,14 +791,31 @@ class DecisionHistory:
 
     def add_feedback(
         self, decision_id: str, feedback: str, actual_user_id: str | None
-    ) -> bool:
+    ) -> str | None:
         """Attach explicit feedback to one persisted decision."""
         for item in reversed(self._records):
             if item.get("decision_id") == decision_id:
                 if item.get("review_dismissed"):
-                    return False
+                    return None
+                edit_id = uuid4().hex
+                self._feedback_edits[decision_id] = (
+                    edit_id, item.get("feedback"), item.get("actual_user_id")
+                )
                 item["feedback"] = feedback
                 item["actual_user_id"] = actual_user_id
+                self._schedule_save()
+                return edit_id
+        return None
+
+    def undo_feedback(self, decision_id: str, edit_id: str) -> bool:
+        """Restore only the last edit to this decision, at most once."""
+        edit = self._feedback_edits.get(decision_id)
+        if edit is None or edit[0] != edit_id:
+            return False
+        for item in self._records:
+            if item.get("decision_id") == decision_id and not item.get("review_dismissed"):
+                item["feedback"], item["actual_user_id"] = edit[1:]
+                del self._feedback_edits[decision_id]
                 self._schedule_save()
                 return True
         return False
