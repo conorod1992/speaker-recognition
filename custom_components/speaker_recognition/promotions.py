@@ -12,7 +12,7 @@ from .calibration import _actual_user_for_engine_trial, contradictory_feedback
 from .const import DOMAIN
 from .enrollment import (
     ENROLLMENT_PHRASES, _delete_paths, _sample_location, _write_wav,
-    async_check_new_take, async_retry_deletions, async_save_recordings,
+    async_check_new_take, async_journal_protection, async_retry_deletions, async_save_recordings,
     enrollment_draft_lock, pending_deletions, prune_take_keys,
 )
 from .profile_state import fingerprint, managed_reference, profile_update_busy
@@ -312,6 +312,7 @@ async def async_discard_promotions(
     hass, user_id: str, *, decision_id: str | None, confirmation: str | None,
 ) -> dict:
     async with promotion_lock(hass):
+        (await async_journal_protection(hass)).check_edit(user_id)
         if profile_update_busy(hass.data[DOMAIN]):
             raise ValueError("Training is in progress")
         rows = list(hass.data[DOMAIN].get("promoted_samples", []))

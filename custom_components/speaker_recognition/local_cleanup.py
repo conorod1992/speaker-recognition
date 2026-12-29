@@ -10,8 +10,8 @@ import voluptuous as vol
 from homeassistant.components import websocket_api
 from homeassistant.helpers.storage import Store
 
-from .const import CONF_ENTRY_TYPE, CONF_PENDING_ENROLLMENT, DOMAIN, ENTRY_TYPE_MAIN
-from .enrollment import async_clear_drafts_locked, enrollment_draft_lock
+from .const import CONF_PENDING_ENROLLMENT, DOMAIN
+from .enrollment import async_clear_drafts_locked, async_journal_protection, enrollment_draft_lock
 from .enrollment_quality import async_cancel_quality_analysis
 from .live_evaluation import get_live_model_evaluation
 from .profile_state import fingerprint, profile_update_busy
@@ -31,24 +31,6 @@ def _journal_keys(directory: Path) -> dict[str, str]:
         if (match := _JOURNAL.fullmatch(path.name))
         and not path.is_symlink() and path.is_file()
     }
-
-
-async def _recovery_pending(hass) -> bool:
-    """HA may still have pre-transaction options after an interrupted write."""
-    for entry in hass.config_entries.async_entries(DOMAIN):
-        if entry.data.get(CONF_ENTRY_TYPE, ENTRY_TYPE_MAIN) != ENTRY_TYPE_MAIN:
-            continue
-        saved = await Store(hass, 1, f"{DOMAIN}.profiles.{entry.entry_id}").async_load()
-        if saved and (
-            saved.get("pending")
-            or any(
-                item.get("generation", 0) > entry.options.get("profile_generation", 0)
-                for section in ("confirmed", "removing")
-                for item in saved.get(section, {}).values()
-            )
-        ):
-            return True
-    return False
 
 
 async def _remove_obsolete_journals(hass):
@@ -117,7 +99,7 @@ async def websocket_delete_local_data(hass, connection, msg):
         return
     try:
         async with main_lock, promotion_lock(hass), enrollment_draft_lock(hass):
-            if await _recovery_pending(hass):
+            if (await async_journal_protection(hass)).recovering:
                 connection.send_error(msg["id"], "profile_busy", "Finish profile recovery before cleanup.")
                 return
             counts, confirmation = cleanup_preview(hass)

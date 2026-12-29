@@ -23,7 +23,7 @@ from .audio import (
     DuplicateSampleError, decode_persisted_training_wav, read_bounded_wav,
     take_key, validate_enrollment_pcm,
 )
-from .const import CONF_SAMPLES, CONF_VOICE_SAMPLES, DOMAIN
+from .const import CONF_ENTRY_TYPE, CONF_SAMPLES, CONF_VOICE_SAMPLES, DOMAIN, ENTRY_TYPE_MAIN
 from .profile_state import ENROLLMENT_DIRECTORY, managed_recording_name, managed_reference
 
 ENROLLMENT_PHRASES = (
@@ -263,6 +263,43 @@ def pending_deletions(saved) -> set[str]:
     return {item for item in ids if managed_reference(item)} if isinstance(ids, list) else set()
 
 
+@dataclass
+class JournalProtection:
+    """Unresolved operations and media that can survive a delayed HA options write."""
+
+    recovering: set[str]
+    media_ids: set[str]
+
+    def check_edit(self, user_id: str) -> None:
+        if user_id in self.recovering:
+            raise ValueError("Wait for this voice profile to finish recovery before editing recordings.")
+
+
+async def async_journal_protection(hass: HomeAssistant) -> JournalProtection:
+    """Read durable receipts even before entry setup or while the backend is offline."""
+    protection = JournalProtection(set(), set())
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        if entry.data.get(CONF_ENTRY_TYPE, ENTRY_TYPE_MAIN) != ENTRY_TYPE_MAIN:
+            continue
+        saved = await Store(hass, 1, f"{DOMAIN}.profiles.{entry.entry_id}").async_load()
+        if not saved:
+            continue
+        generation = entry.options.get("profile_generation", 0)
+        configured = _configured_media_ids(entry.options.get(CONF_VOICE_SAMPLES, []))
+        staged = _pending_ids(_domain_data(hass))
+        for section in ("pending", "confirmed", "removing"):
+            for user, item in saved.get(section, {}).items():
+                if section == "pending" or item.get("generation", 0) > generation:
+                    protection.recovering.add(user)
+                if row := item.get("row"):
+                    media = _configured_media_ids([row])
+                    protection.media_ids.update(media)
+                    # Pre-generation receipts can still restore a missing row.
+                    if not item.get("generation") and (media - configured) & staged:
+                        protection.recovering.add(user)
+    return protection
+
+
 async def async_retry_deletions(hass: HomeAssistant, key: str) -> None:
     """Drain a durable draft or promotion queue under its existing store lock."""
     data = _domain_data(hass)
@@ -271,7 +308,12 @@ async def async_retry_deletions(hass: HomeAssistant, key: str) -> None:
         return
     # A user can also pick a panel recording as a native enrollment WAV.
     # Active profile references always take precedence over a stale deletion.
-    retained = _active_media_ids(hass)
+    try:
+        protection = await async_journal_protection(hass)
+    except OSError:
+        # Leave the verified deletion queue intact until recovery can be checked.
+        return
+    retained = _active_media_ids(hass) | protection.media_ids
     disposable = pending - retained
     if disposable and not await hass.async_add_executor_job(_delete_managed, hass, disposable, retained):
         return
@@ -446,9 +488,10 @@ async def async_discard_staged_samples(
     """Discard uncommitted audio for one user without touching active profiles."""
     async with enrollment_draft_lock(hass):
         await _load_drafts(hass)
-        if is_current is not None and not is_current():
-            raise DraftChangedError("Recordings changed. Refresh before discarding.")
         if not removing:
+            (await async_journal_protection(hass)).check_edit(user_id)
+            if is_current is not None and not is_current():
+                raise DraftChangedError("Recordings changed. Refresh before discarding.")
             _check_draft_writable(hass, user_id)
         else:
             for session in list(_satellite_sessions(hass).values()):
@@ -504,7 +547,7 @@ async def async_cleanup_orphaned_samples(
     """Reclaim interrupted enrollment files after a safe grace period."""
     from .promotions import pending_promotions
 
-    media_ids: set[str] = set()
+    media_ids = (await async_journal_protection(hass)).media_ids
     for row in configured_samples:
         values = row.get("samples", [])
         for value in values if isinstance(values, list) else [values]:
@@ -567,7 +610,8 @@ async def async_cleanup_managed_samples(
     retained_samples: list[dict] | None = None,
 ) -> bool:
     """Remove superseded panel recordings after a successful profile update."""
-    retained_ids = _configured_media_ids(retained_samples or []) | _active_media_ids(hass)
+    protection = await async_journal_protection(hass)
+    retained_ids = _configured_media_ids(retained_samples or []) | _active_media_ids(hass) | protection.media_ids
     media_ids = _configured_media_ids([row for row in voice_samples if row.get("user") in user_ids])
     return await hass.async_add_executor_job(
         _delete_managed, hass, media_ids - retained_ids, retained_ids
@@ -613,6 +657,7 @@ async def async_stage_pcm_sample(
         raise ValueError("Invalid sample index")
     async with enrollment_draft_lock(hass):
         await _load_drafts(hass)
+        (await async_journal_protection(hass)).check_edit(user_id)
         if is_current is not None and not is_current():
             raise DraftChangedError("Recordings changed. Review the current draft before saving this take.")
         _check_draft_writable(hass, user_id)

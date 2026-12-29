@@ -12,6 +12,8 @@ from custom_components.speaker_recognition.const import DOMAIN
 from custom_components.speaker_recognition.enrollment import (
     async_cleanup_managed_samples,
     async_cleanup_orphaned_samples,
+    async_retry_deletions,
+    async_setup_enrollment_drafts,
     async_stage_pcm_sample,
     staged_samples,
 )
@@ -69,6 +71,36 @@ async def test_cleanup_guards_and_retry(hass, hass_ws_client, hass_read_only_acc
         assert (await _call(client, command, confirm=True))["success"]
     assert await journal.async_load() == {"confirmed": {}}
     assert await old.async_load() is None
+
+
+@pytest.mark.parametrize("section", ["pending", "confirmed"])
+async def test_journal_media_survives_stale_deletion_queue(hass, tmp_path, section):
+    """Interrupted cleanup must not unlink a newly trained WAV via a media alias."""
+    hass.config.media_dirs = {"local": str(tmp_path), "alias": str(tmp_path)}
+    await _setup_integration(hass)
+    entry = _main_entry(hass)
+    sample = await async_stage_pcm_sample(hass, "alice", 0, bytes(32000), 16000)
+    media = sample["media_content_id"]
+    path = next(tmp_path.rglob("*.wav"))
+    await hass.async_add_executor_job(os.utime, path, (1, 1))
+    journal = Store(hass, 1, f"{DOMAIN}.profiles.{entry.entry_id}")
+    row = {"user": "alice", "samples": [{"media_content_id": media.replace("/local/", "/alias/")}]}
+    await journal.async_save({section: {"alice": {"generation": 1, "row": row}}})
+    key = "enrollment_draft_store"
+    await hass.data[DOMAIN].pop(key).async_save({"drafts": {}, "pending_delete": [media]})
+    await async_setup_enrollment_drafts(hass)
+    assert not staged_samples(hass, "alice")
+    assert hass.data[DOMAIN][key + "_cleanup"] == {media}
+    await async_retry_deletions(hass, key)
+    assert not hass.data[DOMAIN][key + "_cleanup"]
+    assert await hass.async_add_executor_job(path.is_file)
+    old = {"user": "alice", "samples": [{"media_content_id": media}]}
+    assert await async_cleanup_managed_samples(hass, [old], {"alice"})
+    await async_cleanup_orphaned_samples(hass, [])
+    assert await hass.async_add_executor_job(path.is_file)
+    await journal.async_save({})
+    await async_cleanup_orphaned_samples(hass, [])
+    assert not await hass.async_add_executor_job(path.exists)
 
 
 @pytest.mark.parametrize("source", ["local", "alias", "nested"])

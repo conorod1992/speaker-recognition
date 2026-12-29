@@ -370,6 +370,71 @@ async def test_interrupted_promotion_recovers_one_commit(hass, promotion_environ
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("receipt", ["pending", "confirmed", "legacy"])
+async def test_offline_recovery_protects_training_media(hass, promotion_environment, receipt):
+    """A crash can persist the new profile journal before HA flushes its options."""
+    from homeassistant.config_entries import ConfigEntryState
+
+    from custom_components.speaker_recognition.profile_state import mark_change
+    from custom_components.speaker_recognition.recognition import RecognitionBackendUnavailable
+
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    ident = decision(actual=alice.id)
+    assert (await send("promote_decision", decision_id=ident))["success"]
+    queued = pending_promotions(hass, alice.id)[0]
+    samples = []
+    for i in range(5):
+        take = await async_stage_pcm_sample(hass, alice.id, i, bytes([10 + i, 0]) * 16000, 16000)
+        samples.append({"media_content_id": take["media_content_id"]})
+    samples.append({k: v for k, v in queued.items() if k != "user"})
+    changed = {"user": alice.id, "samples": samples}
+    paths = [_managed_media_path(hass, item["media_content_id"]) for item in samples]
+    state = entry.runtime_data.profiles
+    state.change = mark_change(dict(entry.options), alice.id)["profile_change"]
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    item = state.begin(changed, backend.revisions[alice.id])
+    backend.revisions[alice.id] = item["id"]
+    if receipt != "pending":
+        state.finish(alice.id, item["id"])
+        if receipt == "legacy":
+            state.confirmed[alice.id].pop("generation")
+    await state.save()
+
+    # Even before entry setup, a stale draft must not be disposable.
+    result = await send("discard_staged_samples", user_id=alice.id)
+    assert result["error"]["code"] == "discard_failed"
+    with patch("custom_components.speaker_recognition.async_initialize_recognition",
+               side_effect=RecognitionBackendUnavailable("offline")):
+        assert not await hass.config_entries.async_setup(entry.entry_id)
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+    assert changed not in entry.options["voice_samples"]
+    status = (await send("status"))["result"]
+    result = await send("discard_staged_samples", user_id=alice.id,
+                        draft_confirmation=status["draft_confirmations"][alice.id])
+    assert result["error"]["code"] == "discard_failed"
+    with pytest.raises(ValueError, match="recovery"):
+        await async_stage_pcm_sample(hass, alice.id, 0, bytes(32000), 16000)
+    result = await send("discard_promoted_samples", user_id=alice.id, decision_id=ident, confirm=True)
+    assert result["error"]["code"] == "discard_failed"
+    assert (await send("delete_local_data", confirm=True))["error"]["code"] == "profile_busy"
+    assert len(staged_samples(hass, alice.id)) == 5
+    assert pending_promotions(hass, alice.id) == [queued]
+
+    # A different voice can still record and delete, even during the outage.
+    await async_stage_pcm_sample(hass, bob.id, 0, bytes(32000), 16000)
+    assert (await send("discard_staged_samples", user_id=bob.id))["success"]
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    assert changed in entry.options["voice_samples"]
+    assert not pending_promotions(hass, alice.id)
+    assert not staged_samples(hass, alice.id)
+    assert not any(name == "POST /train" for name, _ in backend.requests)
+    for path in paths:
+        assert await hass.async_add_executor_job(path.is_file)
+    await async_stage_pcm_sample(hass, alice.id, 0, bytes(32000), 16000)
+    assert (await send("discard_staged_samples", user_id=alice.id))["success"]
+
+
+@pytest.mark.asyncio
 async def test_lost_reply_is_checked_against_backend_revision(hass, promotion_environment):
     alice, bob, entry, backend, history, decision, send = promotion_environment
     ident = decision(actual=alice.id)
