@@ -14,18 +14,12 @@ class SpeakerRecognitionEvaluationPanel extends BasePanel {
   }
 
   async _refreshComparison(silent = false) {
-    if (!this._hass || !this.isConnected) return;
-    try {
-      this._comparison = await this._call({ type: "speaker_recognition/evaluation_status" });
+    if (!this.isConnected || this._evaluationBusy) return;
+    await this._query("evaluation", { type: "speaker_recognition/evaluation_status" }, data => {
+      if (data.pending?.trial_id !== this._comparison?.pending?.trial_id) this._evaluationGroundTruth = "";
+      this._comparison = data;
       if (!silent) this._comparisonMessage = "";
-      const configured = this._comparison.shadow_status && this._comparison.shadow_status.configured_users;
-      if (!this._evaluationGroundTruth && Array.isArray(configured) && configured.length) {
-        this._evaluationGroundTruth = configured[0];
-      }
-    } catch (err) {
-      this._comparisonMessage = this._errorText(err);
-    }
-    this._render();
+    }, error => { this._comparisonMessage = this._errorText(error); });
     this._scheduleEvaluationPoll();
   }
 
@@ -39,11 +33,13 @@ class SpeakerRecognitionEvaluationPanel extends BasePanel {
 
   async _evaluationAction(type, payload = {}) {
     if (!this._hass || this._evaluationBusy) return;
+    this._inFlight.delete("evaluation");
     this._evaluationBusy = true;
     this._comparisonMessage = "";
     this._render();
     try {
       this._comparison = await this._call({ type: `speaker_recognition/${type}`, ...payload });
+      this._evaluationGroundTruth = "";
     } catch (err) {
       this._comparisonMessage = this._errorText(err);
     } finally {
@@ -204,11 +200,12 @@ class SpeakerRecognitionEvaluationPanel extends BasePanel {
       </div></div>`;
     } else {
       groundTruth = `<div class="groundTruth"><strong>Who actually spoke?</strong><div class="evaluationButtons">
-        <select id="evaluationGroundTruthSelect">
+        <select id="evaluationGroundTruthSelect" aria-label="Who actually spoke?">
+          <option value="" ${!this._evaluationGroundTruth ? "selected" : ""}>Choose who spoke</option>
           ${configured.map(userId => `<option value="${this._escape(userId)}" ${this._evaluationGroundTruth === userId ? "selected" : ""}>${this._escape(this._evaluationUserName(userId))}</option>`).join("")}
           <option value="__unknown__" ${this._evaluationGroundTruth === "__unknown__" ? "selected" : ""}>Someone not enrolled</option>
         </select>
-        <button id="evaluationSaveGroundTruthBtn">Save ground truth</button>
+        <button id="evaluationSaveGroundTruthBtn" ${this._evaluationGroundTruth ? "" : "disabled"}>Save ground truth</button>
         <button id="evaluationDiscardBtn" class="secondary">Discard trial</button>
       </div></div>`;
     }
@@ -316,16 +313,22 @@ class SpeakerRecognitionEvaluationPanel extends BasePanel {
     if ($("evaluationClearBtn")) $("evaluationClearBtn").onclick = () => {
       if (window.confirm("Clear all saved model evaluation results?")) this._evaluationAction("evaluation_clear");
     };
-    if ($("evaluationDiscardBtn")) $("evaluationDiscardBtn").onclick = () => this._evaluationAction("evaluation_discard");
-    if ($("evaluationGroundTruthSelect")) $("evaluationGroundTruthSelect").onchange = event => { this._evaluationGroundTruth = event.target.value; };
+    const trial_id = this._comparison?.pending?.trial_id;
+    if (!trial_id) return;
+    if ($("evaluationDiscardBtn")) $("evaluationDiscardBtn").onclick = () => this._evaluationAction("evaluation_discard", { trial_id });
+    if ($("evaluationGroundTruthSelect")) $("evaluationGroundTruthSelect").onchange = event => {
+      this._evaluationGroundTruth = event.target.value;
+      $("evaluationSaveGroundTruthBtn").disabled = !this._evaluationGroundTruth;
+    };
     if ($("evaluationSaveGroundTruthBtn")) $("evaluationSaveGroundTruthBtn").onclick = () => {
+      if (!this._evaluationGroundTruth) return;
       const value = this._evaluationGroundTruth === "__unknown__" ? null : this._evaluationGroundTruth;
-      this._evaluationAction("evaluation_label", { actual_user_id: value });
+      this._evaluationAction("evaluation_label", { actual_user_id: value, trial_id });
     };
     for (const button of this.shadowRoot.querySelectorAll("[data-evaluation-user]")) {
       button.onclick = () => {
         const value = button.dataset.evaluationUser === "__unknown__" ? null : button.dataset.evaluationUser;
-        this._evaluationAction("evaluation_label", { actual_user_id: value });
+        this._evaluationAction("evaluation_label", { actual_user_id: value, trial_id });
       };
     }
   }

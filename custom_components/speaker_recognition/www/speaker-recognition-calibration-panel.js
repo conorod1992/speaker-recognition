@@ -374,7 +374,7 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
       ? t("Similarity {similarity} · lead {margin}", { similarity: Number(value.min_similarity).toFixed(2), margin: Number(value.min_margin).toFixed(2) })
       : t("Identity minimum {n}", { n: Number(value).toFixed(2) });
     const describe = metrics => metrics ? t("{wrong} wrong person · {guests} guests accepted · {misses} missed", {
-      wrong: metrics.wrong_speaker ?? 0, guests: metrics.false_accepts ?? metrics.guest_false_accepts ?? 0,
+      wrong: metrics.wrong_speaker ?? 0, guests: metrics.guest_false_accepts ?? metrics.false_accepts ?? 0,
       misses: metrics.false_unknowns ?? metrics.missed_speakers,
     }) : "";
     const current = backend ? a.current_policy : a.current_threshold;

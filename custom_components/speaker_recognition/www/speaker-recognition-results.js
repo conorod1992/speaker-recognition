@@ -37,7 +37,11 @@ export function recognitionOutcome(p, item) {
 
 export function appliedOutcome(p, item) {
   if (item.signed_in_context === true) return p._label("Assist kept the signed-in user");
-  if (item.conversation_checked === false) return p._label("Waiting for the Conversation proxy");
+  if (item.conversation_checked === false) {
+    const active = p._liveBusy || (item.session_id && p._status?.live_test_active?.session_id === item.session_id);
+    return p._label(active && item.recognition_reason !== "provider_failure"
+      ? "Waiting for the Conversation proxy" : "No Conversation result");
+  }
   if (item.identity_applied === true) return p._label("Assist used {name}", { name: p._userName(item.user_id) });
   if (item.identity_applied === false) return p._label("Assist did not use a voice identity");
   return p._label(item.conversation_entry_id ? "Assist identity unconfirmed" : "No Conversation result");

@@ -1316,6 +1316,9 @@ test("the test page separates source, recognition and identity and hides single-
   };
   p._render();
   const content = () => p.shadowRoot.getElementById("liveResult").textContent;
+  assert.match(content(), /Source not confirmed/);
+  p._status.live_test_active = { session_id: "one" };
+  p._render();
   assert.match(content(), /Waiting for source confirmation/);
   assert.doesNotMatch(content(), /Alice/);
   Object.assign(result, { source_confirmed: true, satellite_id: "assist_satellite.kitchen", accepted: false,
@@ -1375,4 +1378,56 @@ test("local cleanup sends the displayed impact and its snapshot token", async t 
   assert.match(question, /26 decisions, 2 review clips, 4 drafts/);
   assert.equal(sent.confirmation, "exact-preview");
   assert.deepEqual(sent.expected_counts, counts);
+});
+
+test("the optional panel binds labels to the displayed trial and does not interfere with Test", async t => {
+  const { p, w } = setup(t, true);
+  const root = p.shadowRoot;
+  const engine = { candidate_user_id: "alice", similarity: .84 };
+  p._comparison = {
+    running: true, shadow_status: { ready: true, configured_users: ["alice", "bob"] },
+    pending: { trial_id: "take-1", authoritative: engine, shadow: engine },
+  };
+  p._activate("evaluation");
+  const save = root.getElementById("evaluationSaveGroundTruthBtn");
+  assert.ok(save.disabled);
+  changeField(w, root.getElementById("evaluationGroundTruthSelect"), "bob");
+  assert.ok(!save.disabled);
+  const sent = [];
+  p._hass = { states: {} };
+  p._call = async msg => {
+    sent.push(msg);
+    return { ...p._comparison, pending: { ...p._comparison.pending, trial_id: "take-2" } };
+  };
+  save.click();
+  await tick();
+  assert.equal(sent[0].trial_id, "take-1");
+  assert.equal(sent[0].actual_user_id, "bob");
+  assert.equal(root.getElementById("evaluationGroundTruthSelect").value, "");
+  root.getElementById("evaluationDiscardBtn").click();
+  await tick();
+  assert.equal(sent[1].trial_id, "take-2");
+  p._status.live_test_result = { session_id: "test", source_confirmed: true, utterance_sequence: 4 };
+  p._activate("recognition");
+  assert.ok(root.getElementById("compareAudio"));
+});
+
+test("guest counts exclude wrong residents and terminal tests do not promise more results", t => {
+  const { p } = setup(t);
+  twoProxies(p);
+  const analysis = p._calibration.conversation_entries[0].analysis;
+  analysis.current_metrics = { false_accepts: 3, guest_false_accepts: 1, wrong_speaker: 2, missed_speakers: 3 };
+  p._activate("calibration");
+  assert.match(p.shadowRoot.getElementById("identityCalibration").textContent, /2 wrong person · 1 guests accepted/);
+  const result = p._status.live_test_result = { source_confirmed: true, conversation_checked: false, session_id: "test" };
+  p._activate("recognition");
+  const content = () => p.shadowRoot.getElementById("liveResult").textContent;
+  assert.match(content(), /No Conversation result/);
+  p._status.live_test_active = { session_id: "test" };
+  p._render();
+  assert.match(content(), /Waiting for the Conversation proxy/);
+  result.recognition_reason = "provider_failure";
+  p._render();
+  assert.doesNotMatch(content(), /Waiting for the Conversation proxy/);
+  assert.match(content(), /Transcription failed/);
 });

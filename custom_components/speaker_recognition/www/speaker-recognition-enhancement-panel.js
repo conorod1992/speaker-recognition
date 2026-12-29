@@ -64,7 +64,7 @@ class SpeakerRecognitionTestPanel extends BasePanel {
     }
   }
 
-  _comparison(result) {
+  _renderEnhancementComparison(result) {
     const t = this._label.bind(this);
     if (!result.source_confirmed || !result.utterance_sequence) return "";
     const preview = this._enhancementPreview;
@@ -131,7 +131,8 @@ class SpeakerRecognitionTestPanel extends BasePanel {
     const confirmed = result.source_confirmed;
     const reason = reasonFor(result);
     const wrong = result.expected_user_id && result.identity_applied && result.expected_user_id !== result.user_id;
-    const status = !confirmed ? t("Waiting for source confirmation")
+    const pending = this._liveBusy || (this._status.live_test_active?.session_id && this._status.live_test_active.session_id === result.session_id);
+    const status = !confirmed ? t(pending ? "Waiting for source confirmation" : "Source not confirmed")
       : wrong ? t("Assist used a different voice")
         : reason ? reasonLabel(this, reason)
           : recognitionOutcome(this, result);
@@ -143,7 +144,7 @@ class SpeakerRecognitionTestPanel extends BasePanel {
         <h2 role="status">${status}</h2>
         ${time ? `<small>${t("Last checked {when}", { when: time })}</small>` : ""}
       </div>
-      ${!confirmed ? `<p>${t("A speech-to-text turn arrived. Its room and speaker are still unverified.")}</p>` : `
+      ${!confirmed ? `<p>${t("A speech-to-text turn arrived. Its room and speaker are unverified.")}</p>` : `
         <p>${t("Confirmed source · {name}", { name: this._sourceName(result) })}</p>
         <p><b>${appliedOutcome(this, result)}</b></p>
         ${result.expected_user_id ? `<p>${t("Expected {name}", { name: this._userName(result.expected_user_id) })}</p>` : ""}
@@ -154,7 +155,7 @@ class SpeakerRecognitionTestPanel extends BasePanel {
               duration: this._formatMs(result.recognition_seconds) })}</p></div>`}
         ${renderDetails(this, result)}
         ${this._whisperDetails(result)}
-        ${this._comparison(result)}
+        ${this._renderEnhancementComparison(result)}
       `}
     </section>`;
   }
