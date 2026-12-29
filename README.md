@@ -143,31 +143,37 @@ Replace `192.168.1.100` with the IP address of your Home Assistant system.
 > machine, this is still the address of the Speaker Recognition service — not
 > a web page you need to use during normal operation.
 
-Once Home Assistant successfully connects, a **Speaker Recognition** panel is
-available in the Home Assistant sidebar.
+Open **Speaker Recognition** in the Home Assistant sidebar as an administrator.
+The panel follows the Home Assistant theme. Its main controls support English
+and German.
+Enrollment prompts keep their original wording.
+
+| Where | What you can do |
+| --- | --- |
+| **Voices** | Enroll someone, resume a draft, check the active profile or replace one recording. |
+| **Review** | Play recent requests, correct matches and see whether different thresholds would help. |
+| **Test** | Follow a real satellite request from transcription to the identity Assist used. |
+| **Settings** | Choose providers, adjust the speaker wait, change retention or delete local data. |
+
+![Voices during enrollment with three saved takes](docs/images/voices.png)
 
 ---
 
 # Enrolling a speaker
 
-Speaker Recognition needs several short recordings of each person before it
-can identify them.
-
-For the easiest enrollment flow:
-
-1. Open **Speaker Recognition** from the Home Assistant sidebar.
-2. Under **Enroll or retrain a voice**, select the Home Assistant user.
-3. Read the displayed phrase naturally.
-4. Capture or import the sample:
-   - **Record with this device**, when your browser allows microphone access; or
-   - **Record with a voice satellite**, preferably the one you normally use.
-   - **Import WAV**, for an uncompressed 16-bit PCM WAV recording.
-5. Repeat for the remaining phrases.
-6. When at least five samples are staged, select **Train**.
-7. Select **Test this voice on a satellite** and use a fresh, harmless command.
-
-Five recordings are sufficient. A sixth phrase is available if you want an
-extra sample.
+1. Open **Voices**. Choose a Home Assistant user from the name at the top
+   or from **Household voices**.
+2. Select **This device**, **Satellite** or **WAV file**. Use the satellite
+   you normally speak to when possible.
+3. Read the displayed phrase naturally. For a browser recording, select
+   **Start recording**, then **Stop**. Play the take, then choose **Retake**
+   or **Use this take**. The latter saves the draft to Home Assistant.
+4. Save any five clear, distinct takes. Vary distance and speaking volume
+   within your normal range. Select a numbered phrase to retake it. A sixth
+   phrase is optional. Repeated audio at the same sample rate does not count
+   twice, even if the WAV container differs.
+5. Choose **Create profile**. After training, try **Test this voice on a
+   satellite** with a fresh request.
 
 ### Browser microphone enrollment
 
@@ -175,31 +181,34 @@ Browser recording uses the normal browser microphone permission. Most browsers
 only expose microphone APIs in a secure context, normally **HTTPS** or
 `localhost`.
 
-**Import WAV** also works when the browser cannot access a microphone. You can
-play, use or test the imported recording. The integration options still support
-selecting existing local WAVs.
+The level meter shows microphone input. If you switch tabs after recording
+starts, **Stop** and **Cancel** stay visible with the original name and phrase.
+Changing tabs while permission is pending cancels the request. Recording stops
+after 30 seconds or when you leave the panel.
+
+**WAV file** works without a browser microphone. Choose an uncompressed
+16-bit PCM WAV at 8–96 kHz, up to 16 MiB. Select **Use this take** after
+checking playback. You can also select local media in the integration options.
 
 ### Satellite enrollment
 
-Wait for the selected Assist satellite to be idle, then prompt it from the
-panel. The integration checks the satellite and exact Assist turn. If transcription
-cannot establish the source, the Conversation proxy must confirm the same turn
-before HA saves any recording. Use both proxies on that satellite. On a failed,
-short or cancelled turn, select the same phrase and start a fresh capture. Use
-**Cancel capture** to stop waiting. A prompt expires after 90 seconds. It also
-ends if the satellite goes offline or stops listening before the proxy receives
-the turn.
+Wait for the satellite to be idle and choose **Prompt satellite**. Repeat
+the phrase once. Use both proxies on that satellite. When the transcription
+step cannot verify the room, the Conversation proxy must confirm the same
+turn before Home Assistant saves it. Verified enrollment replies stay out of
+command handling even if a recording cannot be saved.
 
-For useful training data, speak naturally rather than deliberately changing
-your voice. Recording conditions reasonably similar to normal Assist use are
-usually preferable.
+Select **Cancel** to stop waiting. The prompt expires after 90 seconds or if
+the satellite disconnects or stops listening before the proxy receives the
+turn. If a recording fails, select that phrase and try again. A new recording
+in another browser can change the draft. Review any conflict before saving.
 
 ### Retraining a user
 
-In **Voices**, select the person and use **Replace one profile recording** to
+In **Voices**, select the person and use **Replace one recording** to
 choose a recording to retake. Record or import a replacement, then select
-**Train with replacement**. The browser and satellite use the original
-guided phrase when it is available. You can also repeat the full enrollment.
+**Apply replacement**. The browser and satellite use the original
+guided phrase when it is available. Use **Start a new draft** to replace the full set.
 
 Retraining updates only the selected person. A duplicate warning means at least
 two clips have the same decoded audio. Use different takes for better coverage.
@@ -227,7 +236,7 @@ replacement. Use a separate backend for each installation.
 
 ### Removing a profile
 
-In **Voices**, choose **Remove selected voice** or find a former user under
+In **Voices**, open **Manage profile → Remove selected voice** or find a former user under
 **Inactive or deleted accounts**. Review the counts and confirm. HA removes the
 local profile, its managed WAVs, unfinished recordings and pending training
 copies. The integration requests removal of the paired embedding and its
@@ -242,7 +251,7 @@ enrollment, use **Discard recordings** under **Inactive or deleted accounts** to
 remove their draft. Profile removal remains an explicit administrator action.
 If an engine is offline, check the panel for cleanup status. A disabled shadow
 engine must be enabled again to reconcile its stored copies. An independently
-changed copy is preserved. Use **Clear all review audio** separately to
+changed copy is preserved. Use **Clear review audio** separately to
 remove retained review clips.
 
 If a managed WAV is locked or storage is unavailable, the panel reports
@@ -254,32 +263,31 @@ referenced by an active profile.
 
 # Testing a profile
 
-## Test profile
+## Test an unsaved take
 
-After recording a sample in the sidebar panel, select **Test profile** to run it
-against the trained profiles without changing enrollment.
-
-The result shows the accepted person or reports that no confident match was
-found. Testing a file leaves live Assist evaluation trials untouched.
+Choose **Test against active voices** after recording or importing a sample.
+The test compares it with the active profiles and leaves drafts and live
+evaluation trials unchanged. Use a fresh recording to check how well an
+existing profile performs.
 
 The first recognition after the backend starts can be slower while the
 recognition engine becomes warm. Later recognitions are normally faster.
 
 ## Live satellite test
 
-A browser recording cannot tell you how well a real satellite performs across
-a room, with its own microphone and acoustics. The **Live satellite test** is
-intended for that.
+1. In Home Assistant **Settings → Voice assistants**, choose the assistant
+   assigned to your satellite. Select both Speaker Recognition proxies.
+2. Open **Speaker Recognition → Test**. Choose the satellite and expected
+   person, then select **Start test**.
+3. Use the wake word within 90 seconds. Ask a harmless question your
+   Conversation agent can handle, such as “Suggest three names for a garden
+   shed.” The request runs normally.
 
-1. Open **Speaker Recognition → Settings** and follow the setup checklist.
-   In **Settings → Voice assistants**, edit the assistant assigned to your
-   satellite and select the Speaker Recognition STT and Conversation proxies.
-2. Select **Open satellite test**, then choose the satellite and expected speaker.
-3. Select **Start live test** and have that person address the satellite with
-   its wake word within 90 seconds.
-4. Ask a question that your chosen Conversation agent will handle, such as
-   **“Suggest three names for a garden shed.”** Setup is verified when both
-   proxies handle the turn and Assist applies the expected speaker's identity.
+A transcription on its own can be provisional. The result names the satellite
+once the Assist task or Conversation source confirms it. Setup is verified
+when both proxies handle the turn and Assist applies the expected identity.
+A signed-in request keeps its existing user. Repeat the test after changing
+the profiles.
 
 Sentence triggers and preferred local intents can answer a question such as
 “What time is it?” before the Conversation proxy runs. Those paths do not
@@ -287,40 +295,29 @@ receive the identity from this proxy, even if STT recognised the speaker.
 The proxies follow registered provider renames and forward provider audio
 preferences, agent preparation and Home Assistant control support.
 
-The normal Assist request still runs. The test only observes the exact speaker
-recognition result from that turn.
+Open **Why this result?** to see similarity, the lead over the next voice,
+the applicable thresholds and timings. Similarity measures how closely voices
+match. A score of 0.8 does not mean an 80% chance of being right.
+**Added to Assist** measures the wait after speech-to-text (STT) finishes.
+Most recognition time can overlap with transcription.
 
-The frontend reports information including:
-
-- recognised user / candidate;
-- similarity and runner-up margin;
-- Home Assistant confidence threshold;
-- recognition time;
-- STT time;
-- audio duration; and
-- **added Assist latency** — the time speaker recognition actually kept Assist
-  waiting after STT had already finished.
-
-This distinction matters because recognition can take measurable CPU time while
-adding no perceived delay if it finishes before STT.
-
-By default, Assist waits up to **300 ms** after speech-to-text finishes and
-continues without a speaker identity if the deadline expires. You can change
-**Maximum wait for speaker identity** in each STT proxy's panel settings.
+Assist waits up to **300 ms** by default. Change it in the STT service under
+**Settings → Audio processing and speaker wait**. If transcription fails or
+returns blank text, HA cancels the identity wait immediately. Inference already
+running on the service may finish.
 
 Some providers, including Home Assistant Cloud's new speech-to-text engine,
 detect the end of speech and return before the audio stream ends. On a
 successful early return, speaker recognition starts with the audio the
 provider read. The full recognition time then counts towards the wait limit.
 
-If the live test repeatedly shows **Speaker identity timed out**, try
-**1,000 ms** on the affected proxy and repeat the same command a few times.
-Use **added Assist latency** to choose the shortest wait that reliably
-identifies the speaker. A longer wait can delay Assist when recognition is
-slow. Increasing the wait won't help with **Insufficient speech**.
+If **Speaker wait expired** repeats, check **Review → Observed performance**
+and try one 50 ms increase. Check both the number of correct identities
+delivered to Assist and the extra wait. A busy service, a network timeout,
+a stale profile, too little speech or a failed transcriber need different
+remedies. See the suggestion beside each result.
 
-The live test shows **Insufficient speech** when Resemblyzer preprocessing
-leaves no usable signal. Whisper analysis runs separately and may arrive after
+Whisper analysis runs separately and may arrive after
 the identity result. Automations that use whisper detection can listen for
 `speaker_recognition_whisper_detected` and correlate it by `entity_id` and
 `utterance_sequence`. The existing `speaker_recognition_detected` event still
@@ -332,23 +329,36 @@ turns.
 
 # Recognition calibration
 
-The panel stores up to 200 recent Assist decisions as metadata (scores,
-timing, and feedback), without transcripts. **Separately, it retains up to ten
-recent playable audio clips** in Home Assistant storage to support explicit
-review and optional promotion to training material. These clips are retained
-across restarts and may be included in Home Assistant backups. Older clips
-are replaced as new results arrive. Ignoring a pending review deletes its clip.
-Home Assistant confirms the dismissal after saving the decision and checking
-that the recording was removed. If interrupted between writes, it finishes
-the removal at startup. Ignoring all pending reviews keeps reviewed clips.
-Administrators can review or ignore these decisions under **Improve accuracy**.
+Open **Review** to see pending requests. The badge counts the entire queue.
+Use **Older** and **Newer** to move through it. **Reviewed** shows past labels.
+Home Assistant keeps up to 200 recent decisions with scores, timings and
+feedback. It does not store transcripts in decision history.
+
+- For **Matched**, choose **Correct** or **Wrong person**. If the person
+  has no profile, choose **Unenrolled guest** when correcting the result.
+- For **No match**, choose **Unenrolled guest** or **Missed speaker** and
+  select the actual person. Judge who spoke, even if a signed-in user kept
+  their identity.
+- Use **Undo** to reverse the latest feedback edit. To revisit an older
+  label, open **Reviewed → Change feedback**. Labels cannot change who
+  handled an earlier command.
+- **Ignore** dismisses a pending decision and deletes any retained review
+  audio. **Ignore these …** applies to the displayed page. Check the count
+  and how many clips will be deleted before confirming. Audio removal is final.
+
+![The Review tab with a match and an unknown voice](docs/images/review.png)
+
+Home Assistant retains up to ten playable review clips separately. Clips
+survive restarts and may be included in backups. A clip can expire before
+its decision does. Dismissal is confirmed after the decision is saved and
+the audio removal is checked. An interrupted removal is retried at startup.
 
 Under **Settings → Review audio**, choose whether to keep clips, a count of
 1–10 and a maximum age of 0–3650 days. Each clip contains at most 30 seconds.
 The existing default is ten clips and no age limit (0 days). The first limit
 reached applies. Age expiry runs even when no new commands arrive and is checked
 again at startup. Turning retention off clears review audio and prevents new
-review clips. **Clear all review audio** clears pending and reviewed recordings
+review clips. **Clear review audio** clears pending and reviewed recordings
 without changing future retention. Neither action removes metadata, labels,
 training copies or recordings in backups. HA still processes live speech for
 recognition and any enabled diagnostics. Live audio comparisons use the same
@@ -367,25 +377,11 @@ select the same person to resume the draft after a Home Assistant restart.
 If media was unavailable at startup, restore access and reload the integration.
 Unavailable recordings stay in the draft and are marked in **Voices**. You can
 record the affected phrases again or discard the draft.
-You can select **Discard unfinished recordings** without deleting an existing
-voice profile. Files abandoned by interrupted enrollment are cleaned during
-later integration startup after a 24-hour grace period; files still referenced
-by configured enrollment, a saved draft, or pending promoted samples are preserved.
-
-For recent decisions you can mark the result as:
-
-- **Correct**;
-- **Wrong speaker**; or
-- **Should have recognised me**.
-
-For wrong or missed recognitions, choose the actual Home Assistant user so the
-feedback contains useful ground truth.
-
-For a turn marked **Recognised as … (identity not applied)**, confirm the
-speaker you hear. This confirms recognition only. It cannot grant an identity
-to an earlier command. Choose **Wrong person** and **Someone not enrolled** to
-label a guest. Ambiguous older confirmations need review before calibration
-can use them.
+Choose **Manage draft → Discard unfinished recordings** to keep an existing
+profile and remove the draft. Home Assistant cleans up abandoned enrollment
+files at startup after a 24-hour grace period. Recordings referenced by
+active profiles, recovery journals, saved drafts or pending promotions are
+protected. Finish interrupted updates before editing the affected drafts.
 
 **Observed performance** suggests a speaker wait per STT proxy after 20
 evaluated turns. It rounds the measured 95th percentile of added delay up
@@ -414,13 +410,18 @@ as more serious than failing to recognise somebody. It also distinguishes
 misses that were already rejected by the backend, because changing the Home
 Assistant threshold cannot rescue those cases.
 
-A suggested threshold is **never applied automatically**. If the evidence
-supports a different value, an administrator can explicitly select **Apply
-suggested threshold**. HA rechecks the evidence and policy before applying it. If they
-changed while the panel was open, refresh the analysis. The calculation runs in
-HA's executor and concurrent requests share the same result. It replays the
-current backend gates before testing each Conversation threshold. Scores from
-other engine or profile revisions and unrelated proxies are excluded.
+Go to **Review → Improve accuracy** and select the Conversation proxy.
+Choose **Apply recommendation** to save a verified change. If the evidence
+or policy changed, refresh the analysis. Only anonymous turns with an
+observed Conversation outcome for that proxy inform the identity threshold.
+Signed-in turns can still inform acoustic matching.
+
+Home Assistant runs the calculation in its executor and shares the cached
+result across concurrent requests. It replays the current backend gates before
+testing each Conversation threshold. It excludes other engines, unrelated
+proxies and scores from different profile revisions. Saving an unrelated
+provider edit keeps the new thresholds. The panel asks before overwriting
+conflicting unsaved edits.
 
 **Observed performance** summarizes the last 200 retained turns across settings.
 It separates backend results from voice identity applied to anonymous Assist
@@ -441,8 +442,9 @@ there is enough evidence to change them.
 
 ### Advanced recognition thresholds
 
-In the panel's **Settings → Advanced recognition thresholds**, administrators can
-set minimum accepted similarity (default **0.55**) and minimum accepted margin
+Under **Settings**, expand **Recognition service connection** and then
+**Advanced recognition thresholds**. Administrators can set minimum accepted
+similarity (default **0.55**) and minimum accepted margin
 (default **0.05**). Both accept values from 0 to 1. With margin set to zero, any
 positive gap is sufficient. Exact ties remain unknown. A single profile has no
 competing margin. Lowering either threshold can increase incorrect identities.
@@ -465,37 +467,34 @@ against the existing bounded labelled history, including rejected decisions.
 It uses the same earlier-day tuning and later-day validation as the conversation
 recommendation, with usable raw similarity, margin, and candidate evidence.
 Records with missing raw scores are omitted.
-A fixed grid at 0.05 increments (plus the exact current policy) has at most 484
-pairs. It counts correct identities, wrong identities, enrolled-speaker misses
-and correctly rejected unknowns, with wrong identities costing five times a miss.
-Ties favour fewer wrong identities, then proximity to the current policy, then
-stricter gates. This is guidance from your labels, not a guarantee of future accuracy.
+The search checks hundredth increments and the exact saved values. A wrong
+identity costs five times as much as a miss. Ties favor fewer wrong identities,
+then proximity to the current policy and finally stricter gates.
 
-**Apply recommended backend thresholds** is an explicit administrator action.
-The server checks the analysis ID, history revision, engine, roster, proxy and
-policy before saving. Changed inputs invalidate the cached calculation.
-Both threshold recommendations require administrator approval. The analysis uses
-saved scores and labels from the existing decision history.
+Expand **Compare on the same later recordings** to see the validation counts.
+The analysis replays each proxy's identity minimum on applicable turns. A
+setting that increases wrong speakers, guest accepts or weighted error for a
+proxy on this evidence is rejected. **No better setting verified** leaves the
+policy unchanged. Recommendations always require administrator approval.
 
 ### Improve a profile with reviewed Assist clips
 
-After explicitly labelling a retained calibration clip for an active enrolled HA
-user, choose **Add to voice profile**. A confirmed "Correct" identity is an explicit
-label; a prediction alone is never sufficient. Unknown/not-enrolled speakers and
-expired audio cannot be promoted. The target comes from the label, even when the
-predicted candidate was someone else. Each decision can be promoted only once.
+In **Review → Reviewed**, choose **Add to voice profile** on a retained
+recording you explicitly confirmed for an active resident. Check the source
+and date. Select different real requests from the rooms that matter. A
+prediction alone cannot add a recording.
 
-Promotion copies audio to integration-managed enrollment media. It does not
-train immediately. In **Voices**, select the user and choose **Update with
-confirmed recordings** to append clips to the existing recordings, or finish a
-full set of replacement phrases to train them together. An uncertain update
-keeps the recordings until the server confirms the revision. A rejected update
-leaves the draft available for a retake.
+Promotion saves a separate training copy. To train, open **Voices**, choose
+the person and select **Update with confirmed clips**, or finish a full
+enrollment draft to train both sets together. A single-recording replacement
+leaves the queue pending. A rejected update leaves the original profile in
+place. Some older backends need an update before they can verify every
+queued clip in a batch.
 
-To correct a conflicting label, first choose **Discard recordings** for the
-pending copy. A decision can only be promoted once. For a clip already in a
-trained profile, replace that recording or rebuild the set before changing
-its label. Removing a profile also removes its pending managed copies.
+A training copy survives expiry of the playable review clip. If its label
+leaves the 200-decision history or becomes invalid, select **Discard** beside
+that copy. The other queued clips and draft stay intact. To change a label
+used by an active profile, replace that recording or rebuild the set first.
 
 The staged media index uses a small versioned Home Assistant Store so pending clips
 survive restart without entering the live voice-sample configuration prematurely.
@@ -506,14 +505,12 @@ and metadata is limited to 200 decisions. No automatic self-training is performe
 
 ### Advisory enrollment embedding checks
 
-Each staged enrollment recording is saved first, then analysed asynchronously by
-the authoritative local embedding engine. A clip with no usable signal is marked
-**Insufficient speech** so you can replace it before training. Once three usable
-staged samples exist, the panel shows **Good sample**, **Inconsistent sample — retake
-recommended**, or **Insufficient evidence yet**. Details show internal consistency
-and, when available, similarity to that user's existing profile. Preview never
-writes a trained profile. Failure or an older backend without the preview endpoint
-leaves the recording usable and shows analysis unavailable.
+**Recording quality** shows the optional background check for each saved take.
+Record a new take for missing, repeated or unusable audio. A take that sounds
+different from the others is a suggestion to listen again. The details include
+internal consistency and, when available, similarity to the existing profile.
+If the backend cannot preview a take, it remains available for training.
+Preview never writes a trained profile.
 
 The preview reuses training's normalization and outlier diagnostics. An additional
 average-consistency cutoff of 0.5 is only a conservative advisory heuristic, not a
@@ -527,19 +524,22 @@ normal Assist recognition and no audio is retained in this cache.
 Analysis is on capture only, coalesces rapid retakes, ignores stale results, and is
 cancelled on integration unload. Each request handles at most six phrase samples plus six explicitly promoted clips.
 Promoted Assist clips are labelled separately and analysed when promoted, too.
-It uses the backend's existing authoritative lock; busy analysis degrades gracefully
-and at most one waiting recognition request gets up to 60 ms to acquire
-the model lock. Further contention returns HTTP 503 so Assist can proceed
-without identity. Basic streaming DSP runs off the Home Assistant event loop.
+Live recognition gets priority between preview and training samples on one
+model worker. One live request can wait up to 60 ms for admission at the worker.
+A full slot or an expired wait produces HTTP 503. A newer preview for the same
+speaker supersedes an older one. The service rechecks profile revisions before
+publishing training results. See
+[CPU thread tuning and service timings](speaker_recognition_addon/README.md#cpu-threads).
 
 ### Cross-speaker profile health
 
-The panel's **Diagnostics → Profiles → Profile health** compares already stored
-embeddings. Refresh it after profile changes to see internal consistency, the
-nearest other enrolled HA user, and separation (`1 - cosine similarity`, from
-0 to 2; higher means farther apart). One-user installations show “No other
-enrolled speakers to compare”. Missing legacy sample embeddings leave centroid
-comparisons available and mark sample diagnostics incomplete.
+Choose a person under **Voices** and open the details under **Voice check**.
+The comparison uses only currently eligible profiles and their revisions. It
+shows consistency, the nearest other voice and separation (one minus cosine
+similarity, from 0 to 2). Higher separation means the voices are farther apart.
+The panel identifies unavailable checks, including a paused voice or no other
+enrolled voice. A flagged recording can be replaced individually when its
+original position is known.
 
 A separation below 0.10 prompts a cautious review warning. Stored samples are
 flagged when another profile's similarity is at least 0.80 and the sample's
@@ -689,7 +689,7 @@ panel. The warning clears on recovery. Setup failures use Home Assistant's
 normal retry schedule.
 
 Before uninstalling, use **Voices** to remove any profiles you no longer need.
-Then open **Voices → Settings → Delete local data** and confirm. This admin-only
+Then open **Settings → Delete local data**. Check the counts before confirming. This admin-only
 action clears decisions, labels, review audio, experimental model comparisons,
 draft recordings, pending training copies and obsolete recovery journals for
 all users. It disables review recording. New commands can still create decision
@@ -774,7 +774,7 @@ For better results:
 - avoid recordings that are extremely quiet or distorted;
 - use enrollment recordings made in conditions reasonably similar to normal
   voice use;
-- use **Live satellite test** to check the real microphone/path; and
+- use **Test** to check the real microphone/path; and
 - retrain the affected user if their original samples were poor.
 
 If a missed recognition was already rejected by the backend, lowering only the
@@ -1124,6 +1124,23 @@ container acceptance and HA bridge on the dispatch commit. Master must still
 match that commit before building release artifacts. Both add-on architectures
 are checked before the version bump. Keep tracked versions unchanged in feature
 branches.
+
+## Testing the panel
+
+Use the Node version in `package.json` and an installed Chrome browser. Set
+`CHROME_PATH` to an alternative Chromium executable if needed.
+
+```bash
+npm ci
+npm test
+npm run test:browser
+```
+
+The Chrome suite loads the registered modules with a simulated Home Assistant
+connection and browser-generated audio. Set `PANEL_SCREENSHOTS` to an output
+directory to save the tested views. The Integration Quality workflow keeps
+these images as a short-lived artifact. To add a panel language, start with
+`speaker-recognition-locales.js` in the integration's `www` directory.
 
 ## Running the server locally
 
