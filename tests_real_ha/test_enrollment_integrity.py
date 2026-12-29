@@ -170,6 +170,88 @@ async def test_commit_confirms_latest_queue_and_requires_each_promoted_position(
     assert payload["transaction"]["required_samples"] == [6, 7]
 
 
+@pytest.mark.parametrize("reject", [False, True])
+async def test_protocol_one_enforces_a_single_append_after_an_inconclusive_preview(
+    hass, promotion_environment, reject,
+):
+    alice, _, entry, backend, _, decision, send = promotion_environment
+    before = entry.options
+    revision = backend.revisions[alice.id]
+    runtime = entry.runtime_data
+    assert runtime.versioned and not runtime.supports_required_samples
+    post = runtime._async_post
+
+    async def preview(path, payload, **kwargs):
+        if path == "/enrollment/quality":
+            # A clip previewed alone can still be an outlier in the full profile.
+            return {"samples": [{"sample_index": 1, "assessment": "insufficient_evidence"}]}
+        return await post(path, payload, **kwargs)
+
+    with patch.object(runtime, "_async_post", side_effect=preview):
+        assert (await send("promote_decision", decision_id=decision(actual=alice.id)))["success"]
+        queued = pending_promotions(hass, alice.id)
+        backend.fail_training = reject
+        reply = await send("commit_enrollment", user_id=alice.id)
+    await hass.async_block_till_done()
+    payload, = [payload for name, payload in backend.requests if name == "POST /train"]
+    transaction = payload["transaction"]
+    assert transaction["required_sample"] == 6 and "required_samples" not in transaction
+    assert transaction["expected_revision"] == revision
+    if reject:
+        assert reply["error"]["code"] == "training_failed"
+        assert "queued" in reply["error"]["message"]
+        assert entry.options["voice_samples"] == before["voice_samples"]
+        assert backend.revisions[alice.id] == revision
+        assert pending_promotions(hass, alice.id) == queued
+    else:
+        assert reply["success"] and not pending_promotions(hass, alice.id)
+        assert backend.revisions[alice.id] == transaction["operation_id"]
+
+
+@pytest.mark.parametrize(("versioned", "count"), [(False, 1), (True, 2)])
+async def test_unsupported_queued_commit_keeps_options_and_pending_media(
+    hass, promotion_environment, versioned, count,
+):
+    alice, _, entry, backend, _, decision, send = promotion_environment
+    before = entry.options
+    for _ in range(count):
+        assert (await send("promote_decision", decision_id=decision(actual=alice.id)))["success"]
+    queued = pending_promotions(hass, alice.id)
+    entry.runtime_data.versioned = versioned
+    reply = await send("commit_enrollment", user_id=alice.id)
+    assert reply["error"]["code"] == "update_required"
+    assert entry.options == before
+    assert pending_promotions(hass, alice.id) == queued
+    assert not any(name == "POST /train" for name, _ in backend.requests)
+
+
+async def test_queued_training_rechecks_support_before_sending_saved_intent(
+    hass, promotion_environment,
+):
+    alice, _, entry, backend, _, decision, send = promotion_environment
+    before = entry.options
+    runtime = entry.runtime_data
+    runtime.supports_required_samples = True
+    for _ in range(2):
+        assert (await send("promote_decision", decision_id=decision(actual=alice.id)))["success"]
+    queued = pending_promotions(hass, alice.id)
+    train = runtime.async_train
+
+    async def lost_capability(users):
+        assert runtime.profiles.change["required_samples"] == [6, 7]
+        runtime.supports_required_samples = False
+        return await train(users)
+
+    with patch.object(runtime, "async_train", side_effect=lost_capability):
+        reply = await send("commit_enrollment", user_id=alice.id)
+    await hass.async_block_till_done()
+    assert reply["error"]["code"] == "training_failed"
+    assert "Update the backend" in reply["error"]["message"]
+    assert not any(name == "POST /train" for name, _ in backend.requests)
+    assert pending_promotions(hass, alice.id) == queued
+    assert entry.options["voice_samples"] == before["voice_samples"]
+
+
 async def test_pending_quality_cannot_race_promoted_training(hass, promotion_environment):
     alice, _, entry, backend, _, decision, send = promotion_environment
     started, release = asyncio.Event(), asyncio.Event()

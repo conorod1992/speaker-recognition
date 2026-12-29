@@ -771,9 +771,9 @@ async def websocket_commit_enrollment(
             and not previous_runtime.supports_required_samples
             and user_id not in hass.data[DOMAIN].get("enrollment_quality", {})
             and validate_promoted_labels(hass, previous_queue, user_id)):
-        # A reload or discarded draft drops advisory results. Older backends
-        # cannot enforce required positions during training, so retry that
-        # missing check once on explicit submission. Modern ones do it inline.
+        # A reload or discarded draft drops advisory results. Recover an
+        # actionable warning once for older backends. Training still has to
+        # enforce every required position on the final recording set.
         from .enrollment_quality import schedule_quality_analysis
 
         schedule_quality_analysis(hass, user_id)
@@ -845,6 +845,12 @@ async def websocket_commit_enrollment(
     if not single_replacement and not validate_promoted_labels(hass, promoted, user_id):
         connection.send_error(msg["id"], "promotion_conflict", "A pending label changed or expired. Discard just that copy and retry.")
         return
+    if not single_replacement and promoted and not runtime.can_require_recordings(len(promoted)):
+        connection.send_error(
+            msg["id"], "update_required",
+            "Update the backend to validate all queued recordings. Your queue is saved.",
+        )
+        return
     preview = domain_data.get("enrollment_quality", {}).get(user_id, {})
     if preview.get("state") == "analyzing":
         connection.send_error(msg["id"], "not_ready", "Wait for the latest recording check, then retry.")
@@ -892,7 +898,7 @@ async def websocket_commit_enrollment(
         if row.get(CONF_USER) == user_id:
             base_samples = row.get(CONF_SAMPLES, [])
             base_samples = base_samples if isinstance(base_samples, list) else [base_samples]
-            if promoted and runtime.supports_required_samples:
+            if promoted:
                 options["profile_change"]["required_samples"] = list(
                     range(len(base_samples) + 1, len(base_samples) + len(promoted) + 1)
                 )

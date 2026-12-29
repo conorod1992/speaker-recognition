@@ -632,6 +632,10 @@ class SpeakerRecognition:
             _LOGGER.warning("Experimental shadow engine is unavailable")
         return self._trained
 
+    def can_require_recordings(self, count: int) -> bool:
+        """Protocol 1 originally supported one mandatory position per transaction."""
+        return count == 0 or (self.versioned and (count == 1 or self.supports_required_samples))
+
     async def async_train(self, user_ids: set[str] | None = None) -> bool:
         """Durably record intent before a train request and verify its receipt."""
         rows = index_profiles(self.voice_samples)
@@ -658,30 +662,35 @@ class SpeakerRecognition:
                 and current["row"] == row and user not in self._uncertain
                 and user in self._enrolled_users):
             return True
-        if state.change.get("user") == user and state.change.get("required_sample") and not self.versioned:
-            self.training_error = "Update the backend to support safe recording replacement."
-            return False
         operation = state.begin(row, self._revisions.get(user))
+        required = operation.get("required_samples", [])
+        required_count = len(required) + int(bool(operation.get("required_sample")))
         self.training_details.pop(user, None)
         sent = False
         try:
+            # A saved operation may resume against a different backend version.
+            if not self.can_require_recordings(required_count):
+                raise ValueError("Backend cannot enforce required recording positions")
             samples, expected = await self._async_training_payload({user})
             if not samples:
                 raise ValueError("No recordings")
             # Recheck the actual bytes after media resolution. A source may be
             # edited after staging, or a retained WAV may have been offline then.
-            fresh = set(operation.get("required_samples", []))
+            fresh = set(required)
             if operation.get("required_sample"):
                 fresh.add(operation["required_sample"])
             if state.requested_user == user:
                 retained = set(_recording_ids(current.get("row", {})))
                 fresh.update(i for i, media in enumerate(_recording_ids(row), 1) if media not in retained)
             duplicates = await self.hass.async_add_executor_job(duplicate_positions, samples, fresh)
-            if operation.get("required_samples") and not self.supports_required_samples:
-                raise ValueError("Update the backend to validate all queued recordings.")
             payload: dict[str, Any] = {"voice_samples": samples}
             if self.versioned:
-                payload["transaction"] = state.transaction(user)
+                transaction = state.transaction(user)
+                if required and not self.supports_required_samples:
+                    # Preserve the queue intent in the journal. Only translate
+                    # the wire field for servers with the original strict schema.
+                    transaction["required_sample"], = transaction.pop("required_samples")
+                payload["transaction"] = transaction
             await state.save()
             sent = True
             response = await self._async_post("/train", payload)
@@ -729,8 +738,11 @@ class SpeakerRecognition:
                     self.training_error = str(error)
                 elif isinstance(error, ProfileWriteError):
                     self.training_error = "Could not save the profile update. Check Home Assistant storage and retry."
-                elif operation.get("required_samples") and not self.supports_required_samples:
-                    self.training_error = "Update the backend to validate all queued recordings."
+                elif not self.can_require_recordings(required_count):
+                    self.training_error = (
+                        "Update the backend to validate all queued recordings." if required
+                        else "Update the backend to support safe recording replacement."
+                    )
                 if operation.get("required_sample") and status == 400:
                     self.training_error = "The replacement was rejected. Record it again. The original is unchanged."
                 if operation.get("required_samples") and status == 400:
