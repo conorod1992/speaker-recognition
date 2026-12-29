@@ -5,7 +5,7 @@ import asyncio
 from dataclasses import dataclass
 from uuid import uuid4
 
-from .assist_metrics import summarize_assist
+from .assist_metrics import summarize_assist, summarize_speakers
 from .calibration import analyze_backend_thresholds, analyze_thresholds
 from .const import (
     CONF_CONVERSATION_ENTITY, CONF_ENTRY_TYPE, CONF_MIN_CONFIDENCE, CONF_VOICE_SAMPLES,
@@ -26,6 +26,7 @@ class CalibrationInputs:
     similarity: float
     margin: float
     proxies: tuple[tuple[str, str, str | None, float], ...]
+    active_users: frozenset[str] = frozenset()
 
 
 class CalibrationChanged(RuntimeError):
@@ -47,11 +48,13 @@ async def _inputs(hass, history) -> CalibrationInputs:
             ))
     runtime = getattr(main, "runtime_data", None)
     engine, profiles = "resemblyzer", None
+    active_users: frozenset[str] = frozenset()
     policy = _DEFAULT_POLICY
     if isinstance(runtime, SpeakerRecognition):
         engine = runtime.engine_id
         eligible = await runtime._eligible_users()
-        profiles = runtime.profile_signature(eligible & runtime.enrolled_users)
+        active_users = frozenset(eligible & runtime.enrolled_users)
+        profiles = runtime.profile_signature(set(active_users))
         policy = runtime.backend_policy
     elif main is not None and main.options.get(CONF_VOICE_SAMPLES):
         profiles = "unavailable"
@@ -60,7 +63,7 @@ async def _inputs(hass, history) -> CalibrationInputs:
     return CalibrationInputs(
         history.revision if history else -1, main.entry_id if main else None,
         engine, profiles, float(policy["min_similarity"]), float(policy["min_margin"]),
-        tuple(proxies),
+        tuple(proxies), active_users,
     )
 
 
@@ -97,6 +100,7 @@ def _calculate(inputs: CalibrationInputs, records: list[dict]) -> dict:
         backend = {"entry_id": inputs.main, "analysis": analysis}
     return {
         "conversation_entries": entries, "backend": backend,
+        "speakers": summarize_speakers(comparable, set(inputs.active_users)),
         "observed": observed, "analysis_id": uuid4().hex,
     }
 

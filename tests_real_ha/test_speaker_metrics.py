@@ -3,6 +3,7 @@
 import pytest
 
 from custom_components.speaker_recognition.assist_metrics import summarize_assist, summarize_speakers
+from custom_components.speaker_recognition.calibration_runtime import CalibrationInputs, _calculate
 
 
 @pytest.mark.asyncio
@@ -34,3 +35,22 @@ async def test_speaker_metrics_follow_actual_speaker_and_known_application_only(
     report = summarize_assist(rows)
     assert report["reasons"] == {"queue_busy": 1, "post_stt_deadline": 1}
     assert all(user not in repr(report) for user in ("alice", "bob", "deleted"))
+
+
+@pytest.mark.asyncio
+async def test_admin_breakdown_excludes_inactive_and_superseded_profiles():
+    base = dict(candidate_user_id="alice", user_id="alice", accepted=True,
+                feedback="correct", identity_applied=True, identity_eligible=True,
+                engine_id="resemblyzer", profile_signature="current")
+    rows = [
+        base,
+        dict(base, profile_signature="old"),
+        dict(base, engine_id="other"),
+        dict(base, user_id="inactive", candidate_user_id="inactive"),
+    ]
+    snapshot = CalibrationInputs(1, None, "resemblyzer", "current", .55, .05, (), frozenset({"alice"}))
+    result = _calculate(snapshot, rows)
+    assert set(result["speakers"]) == {"alice"}
+    assert result["speakers"]["alice"]["application"]["correct"]["total"] == 1
+    assert "alice" not in repr(result["observed"])
+    assert "inactive" not in repr(result)
