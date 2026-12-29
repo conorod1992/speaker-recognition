@@ -8,7 +8,7 @@ from ipaddress import ip_address
 import logging
 import os
 import secrets
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 from time import perf_counter
 from typing import Optional
 
@@ -18,6 +18,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from speaker_recognition.const import MAX_REQUEST_BODY_BYTES
 from speaker_recognition.engines import InsufficientSpeechError
+from speaker_recognition.model_access import ModelAccess, PreviewBusy, PreviewQueue
 from speaker_recognition.models import (
     ErrorResponse,
     EnrollmentQualityResult,
@@ -39,9 +40,12 @@ from speaker_recognition.shadow import shadow_service
 from speaker_recognition.warmup import WarmupStatus, warm_encoder
 
 _LOGGER = logging.getLogger(__name__)
-_RECOGNIZER_LOCK = Lock()
-# Only one extra Assist turn can wait, even while training holds the model.
-_RECOGNITION_WAITER = Lock()
+_RECOGNIZER_LOCK = ModelAccess()
+# One active train and at most one queued retry. A burst of heavy jobs
+# must not occupy every sync request worker needed by Assist or /health.
+_TRAINING_SLOTS = BoundedSemaphore(2)
+_TRAINING_LOCK = Lock()
+_PREVIEWS = PreviewQueue()
 _RECOGNITION_GRACE_SECONDS = 0.060
 _SHADOW_LOCK = Lock()
 _WARMUP_STATUS: WarmupStatus = warm_encoder(recognizer)
@@ -227,7 +231,7 @@ def health_check() -> HealthResponse:
         profile_protocol=1,
         scoped_diagnostics=True,
         supports_required_samples=True,
-        profiles_busy=not acquired,
+        profiles_busy=not acquired or _TRAINING_LOCK.locked(),
         profile_revisions=revisions,
         invalid_profile_count=invalid,
         shadow_profile_revisions=shadow_service.recognizer.profile_revisions if shadow_service.enabled else {},
@@ -279,30 +283,36 @@ def _diagnostics(scope: Optional[dict[str, str]]) -> ProfileHealthResult:
 @app.post("/enrollment/quality", response_model=EnrollmentQualityResult, tags=["Training"])
 def enrollment_quality(request: TrainingRequest) -> EnrollmentQualityResult:
     """Bounded, on-demand advisory analysis using the authoritative engine."""
-    if not _RECOGNIZER_LOCK.acquire(blocking=False):
-        raise HTTPException(status_code=503, detail="Enrollment analysis is temporarily busy")
     try:
-        return recognizer.enrollment_quality(request)
+        epoch = recognizer.sync_epoch
+        with _PREVIEWS.claim(recognizer.preview_target(request)) as cancelled:
+            return recognizer.enrollment_quality(
+                request, access=_RECOGNIZER_LOCK, cancelled=cancelled, submitted_sync_epoch=epoch,
+            )
+    except PreviewBusy as error:
+        raise HTTPException(status_code=503, detail="Enrollment analysis is temporarily busy") from error
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     except Exception as error:
         _LOGGER.exception("Enrollment analysis unavailable")
         raise HTTPException(status_code=503, detail="Enrollment analysis unavailable") from error
-    finally:
-        _RECOGNIZER_LOCK.release()
 
 
 @app.post(
     "/train",
     response_model=TrainingResult,
-    responses={400: {"model": ErrorResponse}, 409: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
+    responses={400: {"model": ErrorResponse}, 409: {"model": ErrorResponse},
+               500: {"model": ErrorResponse}, 503: {"model": ErrorResponse}},
     tags=["Training"],
 )
 def train(request: TrainingRequest) -> TrainingResult:
     """Train the authoritative speaker recognition model."""
+    if not _TRAINING_SLOTS.acquire(blocking=False):
+        raise HTTPException(status_code=503, detail="Speaker training is temporarily busy")
     try:
-        with _RECOGNIZER_LOCK:
-            return recognizer.train(request)
+        epoch = recognizer.sync_epoch
+        with _TRAINING_LOCK:
+            return recognizer.train(request, access=_RECOGNIZER_LOCK, submitted_sync_epoch=epoch)
     except ValueError as error:
         if isinstance(error, RevisionConflict):
             raise HTTPException(status_code=409, detail=str(error)) from error
@@ -314,6 +324,8 @@ def train(request: TrainingRequest) -> TrainingResult:
             status_code=500,
             detail="Speaker recognition training failed",
         ) from error
+    finally:
+        _TRAINING_SLOTS.release()
 
 
 @app.post(
@@ -421,13 +433,7 @@ def sync_shadow_profiles(request: ProfileSyncRequest) -> ProfileSyncResult:
 def recognize(request: RecognitionRequest) -> RecognitionResult:
     """Give one overlapping turn a brief chance to finish within Assist's budget."""
     started = perf_counter()
-    acquired = _RECOGNIZER_LOCK.acquire(blocking=False)
-    if not acquired and _RECOGNITION_WAITER.acquire(blocking=False):
-        try:
-            acquired = _RECOGNIZER_LOCK.acquire(timeout=_RECOGNITION_GRACE_SECONDS)
-        finally:
-            _RECOGNITION_WAITER.release()
-    if not acquired:
+    if not _RECOGNIZER_LOCK.acquire_live(_RECOGNITION_GRACE_SECONDS):
         raise HTTPException(
             status_code=503,
             detail="Speaker recognition is temporarily busy",

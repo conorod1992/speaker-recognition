@@ -127,6 +127,19 @@ the roster after HTTP 409. The response echoes the checked revisions.
 Link a warning to an original recording only when the corresponding
 profile has `original_sample_numbers` set to true.
 
+The primary encoder runs one operation at a time. Live recognition gets
+priority between preview and training recordings. One live request can
+wait up to 60 ms for the encoder. A full wait slot or an expired wait
+returns HTTP 503. After two live calls the next queued enrollment or
+sync step gets a turn. A newer preview for the same speaker supersedes the
+older one. A training job can have one queued successor.
+
+Until a successful training commit, recognition sees the previous complete
+profiles. If a removal overtakes training, refresh the roster and check
+the desired profiles before retrying HTTP 409. A scoped sync with
+`remove_revisions` set to an empty map is read-only and leaves pending
+work alone.
+
 To remove a paired voice use **Voices → Remove selected voice** in HA. Direct
 API clients should always pass `remove_revisions` with `desired_users` to
 `/profiles/sync`. An empty map preserves everything. Omitting the map requests

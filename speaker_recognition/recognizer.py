@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from collections import OrderedDict, defaultdict
+from contextlib import nullcontext
 import hashlib
 from uuid import uuid4
 from zipfile import BadZipFile
@@ -11,7 +12,8 @@ from zlib import error as ZlibError
 import logging
 from pathlib import Path
 from time import monotonic
-from typing import Any, BinaryIO, Optional
+from threading import Event
+from typing import Any, BinaryIO, ContextManager, Optional
 
 import numpy as np
 from numpy.typing import NDArray
@@ -19,6 +21,7 @@ from numpy.typing import NDArray
 from speaker_recognition import profile_storage
 from speaker_recognition.const import DEFAULT_ENGINE_ID
 from speaker_recognition.engines import InsufficientSpeechError, SpeakerEmbeddingEngine, create_engine
+from speaker_recognition.model_access import PreviewBusy
 from speaker_recognition.models import (
     AudioInput,
     Config,
@@ -65,6 +68,8 @@ class SpeakerRecognizer:
         self._reference_embeddings: dict[str, NDArray[np.float32]] = {}
         self._sample_embeddings: dict[str, NDArray[np.float32]] = {}
         self._preview_embeddings: OrderedDict[str, tuple[float, NDArray[np.float32]]] = OrderedDict()
+        self._profile_epoch = 0
+        self._sync_epoch = 0
         self._is_trained = False
         self._config = config
         self._embeddings_directory = Path(config.embeddings_directory)
@@ -137,6 +142,11 @@ class SpeakerRecognizer:
         """Opaque committed IDs, never derived from HA user names alone."""
         return dict(self._revisions)
 
+    @property
+    def sync_epoch(self) -> int:
+        """Invalidate requests queued before a removal, even for an absent voice."""
+        return self._sync_epoch
+
     def _load_profile(self, path: Path, dimension: Optional[int]) -> Optional[int]:
         with np.load(path, allow_pickle=False) as profile:
             version = int(profile["schema_version"].item())
@@ -183,6 +193,8 @@ class SpeakerRecognizer:
 
     def _load_embeddings(self) -> None:
         """Recover interrupted updates, then validate each archive independently."""
+        self._profile_epoch += 1
+        self._preview_embeddings.clear()
         self._reference_embeddings = {}
         self._sample_embeddings = {}
         self._sample_numbers: dict[str, tuple[int, ...]] = {}
@@ -450,6 +462,12 @@ class SpeakerRecognizer:
             obsolete.intersection_update(remove_revisions)
             if any(self._revisions[user] != remove_revisions[user] for user in obsolete):
                 raise RevisionConflict("Profile changed before removal")
+        if remove_revisions is None or remove_revisions:
+            # A pending create can have an empty committed roster. A removal
+            # targeting that roster must still fence off the pending writer.
+            self._sync_epoch += 1
+            self._profile_epoch += 1
+            self._preview_embeddings.clear()
         removed: list[str] = []
         for user_id in sorted(obsolete):
             path = self._profile_path(user_id)
@@ -463,7 +481,6 @@ class SpeakerRecognizer:
             self._sample_numbers.pop(user_id, None)
             self._revisions.pop(user_id, None)
             self._receipts.pop(user_id, None)
-            self._preview_embeddings.clear()
             removed.append(user_id)
         self._is_trained = bool(self._reference_embeddings)
         return removed
@@ -506,12 +523,34 @@ class SpeakerRecognizer:
                 self._preview_embeddings.popitem(last=False)
         return embedding
 
-    def enrollment_quality(self, request: TrainingRequest) -> EnrollmentQualityResult:
-        """Assess staged recordings without changing or persisting any profile."""
+    @staticmethod
+    def preview_target(request: TrainingRequest) -> str:
+        """Validate a preview before allowing it to supersede an earlier job."""
         users = {sample.user for sample in request.voice_samples}
         if len(users) != 1 or len(request.voice_samples) > 12:
             raise ValueError("Quality preview requires one user and at most twelve staged samples")
-        user_id = next(iter(users))
+        return next(iter(users))
+
+    def enrollment_quality(
+        self, request: TrainingRequest, *,
+        access: ContextManager[Any] = nullcontext(),
+        cancelled: Optional[Event] = None,
+        submitted_sync_epoch: Optional[int] = None,
+    ) -> EnrollmentQualityResult:
+        """Assess each take separately without changing any committed profile."""
+        user_id = self.preview_target(request)
+        with access:
+            if submitted_sync_epoch is not None and submitted_sync_epoch != self._sync_epoch:
+                raise PreviewBusy
+            epoch = self._profile_epoch
+            reference = self._reference_embeddings.get(user_id)
+            dimension = (next(iter(self._reference_embeddings.values())).size
+                         if self._reference_embeddings else None)
+
+        def check_current() -> None:
+            if self._profile_epoch != epoch or (cancelled and cancelled.is_set()):
+                raise PreviewBusy
+
         assessments = []
         embedded = []
         seen: dict[str, int] = {}
@@ -524,17 +563,20 @@ class SpeakerRecognizer:
                 continue
             seen[key] = index
             try:
-                embedding = self._normalize_embedding(self._staged_embedding(sample.audio, key, preview=True))
+                with access:
+                    check_current()
+                    embedding = self._normalize_embedding(
+                        self._staged_embedding(sample.audio, key, preview=True)
+                    )
             except InsufficientSpeechError:
                 assessment.assessment = "insufficient_speech"
                 continue
             embedded.append((assessment, embedding))
 
-        reference = self._reference_embeddings.get(user_id)
         consistency = None
         if embedded:
             embeddings = np.stack([embedding for _, embedding in embedded])
-            if self._reference_embeddings and embeddings.shape[1] != next(iter(self._reference_embeddings.values())).size:
+            if dimension is not None and embeddings.shape[1] != dimension:
                 raise ValueError("Sample embedding dimensions do not match profiles")
             if len(embeddings) >= MIN_PROFILE_SAMPLES:
                 consistency, outliers = self._profile_diagnostics(embeddings)
@@ -544,13 +586,18 @@ class SpeakerRecognizer:
             if reference is not None:
                 for assessment, embedding in embedded:
                     assessment.profile_similarity = float(np.dot(embedding, reference))
+        with access:
+            check_current()
         return EnrollmentQualityResult(
             engine_id=self.engine_id,
             consistency=consistency,
             samples=assessments,
         )
 
-    def train(self, request: TrainingRequest) -> TrainingResult:
+    def train(
+        self, request: TrainingRequest, *, access: ContextManager[Any] = nullcontext(),
+        submitted_sync_epoch: Optional[int] = None,
+    ) -> TrainingResult:
         """Build all requested profiles first, then commit them as one transaction."""
         if not request.voice_samples:
             raise ValueError("No voice samples provided")
@@ -568,14 +615,30 @@ class SpeakerRecognizer:
             serialized = (request.model_dump_json() if transaction.required_samples else
                           request.model_dump_json(exclude={"transaction": {"required_samples"}}))
             digest = hashlib.sha256(serialized.encode()).hexdigest()
-            current = self._revisions.get(user)
-            if current == transaction.operation_id:
-                receipt = self._receipts.get(user)
-                if receipt and receipt[0] == digest:
-                    return receipt[1].model_copy(deep=True)
-                raise RevisionConflict("Operation ID already used for different training data")
-            if current != transaction.expected_revision:
-                raise RevisionConflict("The speaker profile has changed. Refresh before retraining.")
+            del serialized
+
+        # Capture preconditions once. All proposals stay private while live
+        # readers continue to score the last complete committed roster.
+        with access:
+            if submitted_sync_epoch is not None and submitted_sync_epoch != self._sync_epoch:
+                raise RevisionConflict("Profiles changed while training was queued")
+            if transaction:
+                current = self._revisions.get(user)
+                if current == transaction.operation_id:
+                    receipt = self._receipts.get(user)
+                    if receipt and receipt[0] == digest:
+                        return receipt[1].model_copy(deep=True)
+                    raise RevisionConflict("Operation ID already used for different training data")
+                if current != transaction.expected_revision:
+                    raise RevisionConflict("The speaker profile has changed. Refresh before retraining.")
+            epoch = self._profile_epoch
+            revisions = self.profile_revisions
+            count = len(set(self._reference_embeddings).union(samples_by_user))
+            request_dimension: Optional[int] = (
+                next(iter(self._reference_embeddings.values())).size
+                if self._reference_embeddings
+                else getattr(self._engine, "embedding_dimension", None)
+            )
 
         failed_samples: dict[str, list[int]] = {}
         duplicate_samples: dict[str, list[int]] = {}
@@ -584,12 +647,6 @@ class SpeakerRecognizer:
         profile_consistency: dict[str, float] = {}
         outlier_samples: dict[str, list[int]] = {}
         proposed: dict[str, tuple[NDArray[np.float32], NDArray[np.float32]]] = {}
-        existing_dimension = (
-            next(iter(self._reference_embeddings.values())).size
-            if self._reference_embeddings
-            else getattr(self._engine, "embedding_dimension", None)
-        )
-        request_dimension: Optional[int] = existing_dimension
 
         for user_id, audio_inputs in samples_by_user.items():
             embeddings: list[NDArray[np.float32]] = []
@@ -608,12 +665,19 @@ class SpeakerRecognizer:
                         repeated.update((seen[key], sample_number))
                         continue
                     seen[key] = sample_number
-                    embedding = self._staged_embedding(audio_input, key)
+                    with access:
+                        # Removal clears the cache. An interrupted writer
+                        # must never reuse it or republish a removed profile.
+                        if self._profile_epoch != epoch:
+                            raise RevisionConflict("Profiles changed during training")
+                        embedding = self._staged_embedding(audio_input, key)
                     if request_dimension is not None and embedding.size != request_dimension:
                         raise ValueError("sample embedding dimensions do not match profiles")
                     request_dimension = embedding.size
                     embeddings.append(embedding)
                     numbers.append(sample_number)
+                except RevisionConflict:
+                    raise
                 except Exception as error:
                     failed_samples[user_id].append(sample_number)
                     _LOGGER.error(
@@ -661,7 +725,7 @@ class SpeakerRecognizer:
         result = TrainingResult(
             status="success",
             trained_users=sorted(proposed),
-            count=len(set(self._reference_embeddings).union(proposed)),
+            count=count,
             failed_samples=failed_samples,
             duplicate_samples=duplicate_samples,
             profile_revisions={
@@ -673,11 +737,16 @@ class SpeakerRecognizer:
             profile_consistency=profile_consistency,
             outlier_samples=outlier_samples,
         )
-        self._persist_profiles_transactionally(proposed, result, digest)
-        for user_id, (centroid, normalized_samples) in proposed.items():
-            self._reference_embeddings[user_id] = centroid
-            self._sample_embeddings[user_id] = normalized_samples
-        self._is_trained = bool(self._reference_embeddings)
+        with access:
+            # The epoch also catches removal and recreation with the same ID.
+            if self._profile_epoch != epoch or self._revisions != revisions:
+                raise RevisionConflict("Profiles changed during training")
+            self._persist_profiles_transactionally(proposed, result, digest)
+            for user_id, (centroid, normalized_samples) in proposed.items():
+                self._reference_embeddings[user_id] = centroid
+                self._sample_embeddings[user_id] = normalized_samples
+            self._is_trained = bool(self._reference_embeddings)
+            self._profile_epoch += 1
         return result
 
     def score(self, request: RecognitionRequest) -> RecognitionScores:

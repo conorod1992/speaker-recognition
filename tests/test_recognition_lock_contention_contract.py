@@ -12,7 +12,7 @@ def test_live_recognition_limits_contention() -> None:
     source = API.read_text(encoding="utf-8")
     recognize_body = source.split("def recognize(", 1)[1].split("\n\n@app.post(", 1)[0]
 
-    assert "_RECOGNIZER_LOCK.acquire(blocking=False)" in recognize_body
+    assert "_RECOGNIZER_LOCK.acquire_live(_RECOGNITION_GRACE_SECONDS)" in recognize_body
     assert "status_code=503" in recognize_body
     assert "_RECOGNIZER_LOCK.release()" in recognize_body
 
@@ -38,12 +38,14 @@ def test_one_waiter_can_succeed_and_excess_turns_fail_fast(monkeypatch):
     monkeypatch.setattr(api, "_RECOGNITION_GRACE_SECONDS", 2)
     lock = api._RECOGNIZER_LOCK
 
-    def acquire(**kwargs):
-        if "timeout" in kwargs:
-            started.set()
-        return lock.acquire(**kwargs)
+    wait = lock._changed.wait
 
-    monkeypatch.setattr(api, "_RECOGNIZER_LOCK", SimpleNamespace(acquire=acquire, release=lock.release))
+    def observe_wait(timeout=None):
+        if timeout is not None:
+            started.set()
+        return wait(timeout)
+
+    monkeypatch.setattr(lock._changed, "wait", observe_wait)
     with ThreadPoolExecutor(max_workers=1) as pool:
         with lock:
             second = pool.submit(api.recognize, None)
@@ -52,7 +54,8 @@ def test_one_waiter_can_succeed_and_excess_turns_fail_fast(monkeypatch):
                 api.recognize(None)
             assert exc.value.status_code == 503
         assert second.result(timeout=1).processing_seconds > 0
-    assert not lock.locked() and not api._RECOGNITION_WAITER.locked()
+    assert lock.acquire_live(0)
+    lock.release()
 
 
 def test_training_cannot_hold_an_assist_turn_indefinitely():
@@ -67,4 +70,5 @@ def test_training_cannot_hold_an_assist_turn_indefinitely():
             api.recognize(None)
         assert exc.value.status_code == 503
         assert .04 < perf_counter() - start < .5
-    assert not api._RECOGNITION_WAITER.locked()
+    assert api._RECOGNIZER_LOCK.acquire_live(0)
+    api._RECOGNIZER_LOCK.release()
