@@ -55,7 +55,8 @@ from .const import (
 )
 from .correlation import take_correlated_recognition
 from .diagnostics import record_live_test_result
-from .enrollment import async_capture_satellite_sample, consume_completed_enrollment_turn
+from .audio import DuplicateSampleError
+from .enrollment import async_capture_satellite_sample
 from .recognition import SpeakerRecognition
 from .telemetry import get_decision_history
 
@@ -272,6 +273,31 @@ class SpeakerRecognitionConversationEntity(
 
     async def async_process(self, user_input: ConversationInput) -> ConversationResult:
         """Process a conversation turn."""
+        speaker_data = take_correlated_recognition()
+        if speaker_data is not None and (prompt := speaker_data.enrollment) is not None:
+            confirmed = prompt.captured is not None or user_input.satellite_id == prompt.satellite_id
+            if prompt.captured is None:
+                # Only this exact turn can prove the provisional source. Even a
+                # cancelled or superseded prompt must never become a command.
+                try:
+                    captured = await async_capture_satellite_sample(
+                        self.hass, user_input.satellite_id, speaker_data.utterance_sequence,
+                        prompt.session_id,
+                    )
+                    prompt = replace(prompt, captured=captured)
+                except DuplicateSampleError as exc:
+                    prompt = replace(prompt, captured=False, retry_message=str(exc))
+                except (ValueError, OSError) as exc:
+                    _LOGGER.warning("Unable to stage satellite sample (%s)", type(exc).__name__)
+            if confirmed:
+                response = IntentResponse(language=user_input.language)
+                response.async_set_speech(prompt.reply)
+                return ConversationResult(
+                    response=response, conversation_id=user_input.conversation_id,
+                )
+            # A different satellite or browser still owns its ordinary command.
+            speaker_data = None
+
         source_agent = conversation.async_get_agent(
             self.hass, self._conversation_entity_id
         )
@@ -285,37 +311,6 @@ class SpeakerRecognitionConversationEntity(
             return ConversationResult(response=response, conversation_id=None)
 
         enriched_user_id: str | None = None
-        speaker_data = take_correlated_recognition()
-        if speaker_data is not None and consume_completed_enrollment_turn(
-            self.hass, speaker_data.utterance_sequence
-        ):
-            self.hass.data.setdefault(DOMAIN, {}).setdefault(
-                "utterance_audio", {}
-            ).pop(speaker_data.utterance_sequence, None)
-            response = IntentResponse(language=user_input.language)
-            response.async_set_speech("Voice sample recorded.")
-            return ConversationResult(
-                response=response,
-                conversation_id=user_input.conversation_id,
-            )
-        if speaker_data is not None and speaker_data.enrollment_session_id:
-            try:
-                captured = await async_capture_satellite_sample(
-                    self.hass, user_input.satellite_id, speaker_data.utterance_sequence,
-                    speaker_data.enrollment_session_id,
-                )
-            except (ValueError, OSError) as exc:
-                _LOGGER.warning("Unable to stage satellite sample (%s)", type(exc).__name__)
-                captured = False
-            if captured:
-                response = IntentResponse(language=user_input.language)
-                response.async_set_speech("Voice sample recorded.")
-                return ConversationResult(
-                    response=response, conversation_id=user_input.conversation_id,
-                )
-            # Mismatched sources remain ordinary commands. Do not retain
-            # provisional enrollment material as a review decision.
-            speaker_data = None
         if speaker_data is not None:
             min_confidence = self.min_confidence
             identity_eligible = bool(

@@ -57,16 +57,7 @@ from .recognition import SpeakerRecognition
 from .audio import (
     EnrollmentSampleRateError, decode_wav, read_bounded_wav, take_key, validate_enrollment_pcm,
 )
-
-ENROLLMENT_PHRASES = (
-    "The morning light is warm across the kitchen table.",
-    "Please turn on the hallway lamp before it gets dark.",
-    "My favorite music sounds best on a quiet afternoon.",
-    "A small bird landed beside the open garden gate.",
-    "Tomorrow I will remember to water all the plants.",
-    "Home should feel comfortable, calm, and welcoming.",
-)
-MIN_ENROLLMENT_SAMPLES = 5
+from .enrollment import ENROLLMENT_PHRASES, MIN_ENROLLMENT_SAMPLES
 
 
 async def _build_user_selector(hass: HomeAssistant) -> selector.SelectSelector:

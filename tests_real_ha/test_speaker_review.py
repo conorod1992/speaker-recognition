@@ -73,7 +73,7 @@ async def test_corrected_label_cannot_train_original_user(hass, promotion_enviro
     )
 
 
-@pytest.mark.parametrize("source", ["same", "other", "rearmed", "expired"])
+@pytest.mark.parametrize("source", ["same", "other", "browser", "rearmed", "expired"])
 async def test_provisional_satellite_capture_requires_matching_turn(hass, tmp_path, source):
     hass.config.media_dirs = {"local": str(tmp_path)}
     user = await hass.auth.async_create_user("Review test")
@@ -94,9 +94,9 @@ async def test_provisional_satellite_capture_requires_matching_turn(hass, tmp_pa
         assert result.result == assist.stt.SpeechResultState.SUCCESS
         assert not enrollment.staged_samples(hass, user.id)
         turn = assist._conversation_input("turn on the light")
-        if source == "other":
+        if source in ("other", "browser"):
             from dataclasses import replace
-            turn = replace(turn, satellite_id=None)
+            turn = replace(turn, satellite_id="assist_satellite.hall" if source == "other" else None)
         if source == "rearmed":
             newer = enrollment.start_satellite_session(hass, user.id, satellite, 1)
         if source == "expired":
@@ -104,7 +104,8 @@ async def test_provisional_satellite_capture_requires_matching_turn(hass, tmp_pa
         await chat.async_process(turn)
     assert (first in enrollment.completed_satellite_capture_ids(hass)) == (source == "same")
     assert len(enrollment.staged_samples(hass, user.id)) == int(source == "same")
-    assert len(agent.received) == int(source != "same")
+    # Even an expired or superseded prompt is training speech from this room.
+    assert len(agent.received) == int(source in ("other", "browser"))
     if source == "rearmed":
         assert enrollment._satellite_sessions(hass)[satellite].session_id == newer
 

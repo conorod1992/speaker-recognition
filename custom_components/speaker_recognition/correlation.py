@@ -9,6 +9,22 @@ from weakref import ReferenceType, ref
 
 
 @dataclass(frozen=True)
+class EnrollmentTurn:
+    """Keep the capture outcome with its utterance even after the session expires."""
+
+    session_id: str
+    satellite_id: str
+    captured: bool | None  # None until the Conversation source is confirmed.
+    retry_message: str | None = None
+
+    @property
+    def reply(self) -> str:
+        if self.captured:
+            return "Voice sample recorded."
+        return self.retry_message or "Voice sample not saved. Please try recording it again."
+
+
+@dataclass(frozen=True)
 class CorrelatedRecognition:
     """Speaker and speech-style decision produced by one specific Assist STT turn."""
 
@@ -34,7 +50,7 @@ class CorrelatedRecognition:
     timed_out: bool = False
     insufficient_speech: bool = False
     whisper_pending: bool = False
-    enrollment_session_id: str | None = None
+    enrollment: EnrollmentTurn | None = None
     profile_signature: str | None = None
 
     @property

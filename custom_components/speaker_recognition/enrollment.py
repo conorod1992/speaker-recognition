@@ -28,7 +28,7 @@ from .profile_state import ENROLLMENT_DIRECTORY, managed_recording_name, managed
 
 ENROLLMENT_PHRASES = (
     "The morning light is warm across the kitchen table.",
-    "Please turn on the hallway lamp before it gets dark.",
+    "The hallway lamp casts a soft glow after dark.",
     "My favorite music sounds best on a quiet afternoon.",
     "A small bird landed beside the open garden gate.",
     "Tomorrow I will remember to water all the plants.",
@@ -670,21 +670,6 @@ def _satellite_sessions(hass: HomeAssistant) -> dict[str, SatelliteEnrollmentSes
     return _domain_data(hass).setdefault("enrollment_satellite_sessions", {})
 
 
-_TURN_MARKER_TTL = 10 * 60.0
-
-
-def _completed_enrollment_turns(hass: HomeAssistant) -> dict[int, float]:
-    """Keep time-bounded completion markers until their conversation consumes them."""
-    return _domain_data(hass).setdefault("completed_enrollment_turns", {})
-
-
-def consume_completed_enrollment_turn(hass: HomeAssistant, sequence: int) -> bool:
-    """Consume only a recent capture marker from the same Assist turn."""
-    turns = _completed_enrollment_turns(hass)
-    timestamp = turns.pop(sequence, None)
-    return timestamp is not None and time.monotonic() - timestamp <= _TURN_MARKER_TTL
-
-
 def _completed_satellite_captures(hass: HomeAssistant) -> dict[str, float]:
     """Return recent satellite capture completions and prune stale entries."""
     completed = _domain_data(hass).setdefault("completed_satellite_captures", {})
@@ -862,13 +847,6 @@ async def async_capture_claimed_satellite_sample(
         )
     finally:
         retire_satellite_turn(hass, session)
-    if not from_conversation:
-        completed_turns = _completed_enrollment_turns(hass)
-        now = time.monotonic()
-        for sequence, timestamp in list(completed_turns.items()):
-            if now - timestamp > _TURN_MARKER_TTL:
-                completed_turns.pop(sequence, None)
-        completed_turns[utterance_sequence] = now
     return True
 
 

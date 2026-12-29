@@ -25,7 +25,7 @@ from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_state_change_event
 
-from .audio import prepare_live_pcm
+from .audio import DuplicateSampleError, prepare_live_pcm
 from .proxy import effective_proxy_source
 from .const import (
     CONF_ENTRY_TYPE,
@@ -41,6 +41,7 @@ from .const import (
 )
 from .correlation import (
     CorrelatedRecognition,
+    EnrollmentTurn,
     begin_stt_turn,
     prepare_assist_turn,
     set_correlated_recognition,
@@ -273,6 +274,8 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
         enrollment_turn_claimed = claim_satellite_enrollment_turn(
             self.hass, utterance_sequence, pipeline_task=turn.owner() if turn else None
         )
+        captured = False
+        retry_message = None
         if source_entity is None:
             if enrollment_turn_claimed:
                 retire_satellite_turn(self.hass, enrollment_turn_claimed)
@@ -410,9 +413,11 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
                 insufficient_speech = False
             elif enrollment_turn_claimed and prepared_audio is not None:
                 try:
-                    await async_capture_claimed_satellite_sample(
+                    captured = await async_capture_claimed_satellite_sample(
                         self.hass, enrollment_turn_claimed, utterance_sequence, *prepared_audio
                     )
+                except DuplicateSampleError as exc:
+                    retry_message = str(exc)
                 except (ValueError, OSError) as exc:
                     _LOGGER.warning("Unable to stage satellite sample (%s)", type(exc).__name__)
         finally:
@@ -460,8 +465,12 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
                 audio_seconds=audio_seconds,
                 timed_out=recognition_timed_out,
                 insufficient_speech=insufficient_speech,
-                enrollment_session_id=(enrollment_turn_claimed.session_id
-                                       if enrollment_turn_claimed else None),
+                enrollment=EnrollmentTurn(
+                    enrollment_turn_claimed.session_id,
+                    enrollment_turn_claimed.satellite_id,
+                    captured if enrollment_turn_claimed.source_verified else None,
+                    retry_message,
+                ) if enrollment_turn_claimed else None,
             )
         else:
             correlated = CorrelatedRecognition(
@@ -494,6 +503,11 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
             # Prompted audio and placeholder decisions stay out of event
             # listeners, review history, diagnostics and model evaluation.
             set_correlated_recognition(correlated, turn)
+            # Local intents may run before our Conversation proxy. Once the
+            # source is proven, never hand the training transcript to them.
+            if (correlated.enrollment is not None and correlated.enrollment.captured is not None
+                    and _usable_transcript(result)):
+                return SpeechResult(correlated.enrollment.reply, SpeechResultState.SUCCESS)
             return result
 
         if live_test_claimed:

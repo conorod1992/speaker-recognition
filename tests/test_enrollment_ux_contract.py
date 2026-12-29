@@ -131,13 +131,13 @@ def test_panel_advances_to_the_next_incomplete_phrase() -> None:
     assert "Math.min(staged.length" not in panel
 
 
-def test_successful_stt_enrollment_is_consumed_before_original_conversation_agent() -> None:
-    """Captured enrollment audio must not execute normal agent commands."""
+def test_prompt_catalogue_is_shared_and_free_of_the_old_command() -> None:
+    """Keep the native flow and the panel on the same safe prompt catalogue."""
     enrollment_source = (ROOT / "enrollment.py").read_text(encoding="utf-8")
-    conversation_source = (ROOT / "conversation.py").read_text(encoding="utf-8")
-    assert "completed_turns[utterance_sequence] = now" in enrollment_source
-    assert "consume_completed_enrollment_turn(" in conversation_source
-    assert conversation_source.index("consume_completed_enrollment_turn(") < conversation_source.index("return await source_agent.async_process(user_input)")
+    flow_source = (ROOT / "config_flow.py").read_text(encoding="utf-8")
+    assert "Please turn on" not in enrollment_source
+    assert "from .enrollment import ENROLLMENT_PHRASES" in flow_source
+    assert "ENROLLMENT_PHRASES =" not in flow_source
 
 
 def test_unfinished_enrollment_discard_is_wired_end_to_end() -> None:
