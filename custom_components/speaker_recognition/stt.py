@@ -60,6 +60,7 @@ from .enrollment import (
     retire_satellite_turn,
 )
 from .recognition import InsufficientSpeechError, SpeakerRecognition
+from .live_evaluation import get_live_model_evaluation
 from .stream import async_process_buffered_stream
 from .streaming_enhancement import async_enhance_stt_stream
 
@@ -388,7 +389,8 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
 
                 try:
                     return await recognition.async_recognize(
-                        pcm_audio, sample_rate=sample_rate, diagnostics=diagnostics
+                        pcm_audio, sample_rate=sample_rate, diagnostics=diagnostics,
+                        utterance_sequence=utterance_sequence,
                     )
                 except InsufficientSpeechError:
                     insufficient_speech = True
@@ -439,10 +441,13 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
                 except (ValueError, OSError) as exc:
                     _LOGGER.warning("Unable to stage satellite sample (%s)", type(exc).__name__)
         except BaseException:
+            prepared_audio = None
             if live_test_claimed:
                 discard_live_test_turn(self.hass, utterance_sequence)
             raise
         finally:
+            if prepared_audio is None and (evaluation := get_live_model_evaluation(self.hass)):
+                evaluation.abandon_utterance(utterance_sequence)
             if enrollment_turn_claimed and enrollment_turn_claimed.awaiting_conversation is None:
                 retire_satellite_turn(self.hass, enrollment_turn_claimed)
 

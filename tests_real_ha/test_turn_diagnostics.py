@@ -1,6 +1,7 @@
 """Verify that late or unsuccessful recognition is distinguishable on the actual HA bus."""
 
 import asyncio
+from time import perf_counter
 
 from aiohttp import ClientError
 import pytest
@@ -10,6 +11,7 @@ from homeassistant.setup import async_setup_component
 from custom_components.speaker_recognition import conversation, diagnostics, stt
 from custom_components.speaker_recognition.const import DOMAIN
 from custom_components.speaker_recognition.correlation import take_correlated_recognition
+from custom_components.speaker_recognition.live_evaluation import LiveModelEvaluation, get_live_model_evaluation
 from custom_components.speaker_recognition.recognition import InsufficientSpeechError
 from custom_components.speaker_recognition.runtime import LiveEvaluationSpeakerRecognition
 from custom_components.speaker_recognition.telemetry import get_decision_history
@@ -34,6 +36,11 @@ async def test_reason_and_acknowledged_timing_survive_history_merge(hass, monkey
     main.runtime_data = runtime
     runtime._trained = True
     runtime._enrolled_users = {user.id}
+    evaluation = get_live_model_evaluation(hass)
+    if cause in ("provider", "empty"):
+        evaluation.start()
+        runtime._shadow_engine_id = "ecapa_tdnn"
+        runtime._shadow_enrolled_users = {user.id}
     speech = assist._stt_entity(hass, main)
     speech.entity_id = "stt.proxy"
     chat = assist._conversation_entity(hass, main)
@@ -94,6 +101,8 @@ async def test_reason_and_acknowledged_timing_survive_history_merge(hass, monkey
             await chat.async_process(assist._conversation_input(result.text))
             assert agent.received[0].context.user_id == (user.id if cause == "success" else None)
     await hass.async_block_till_done()
+    if cause in ("provider", "empty"):
+        assert evaluation.status()["waiting_for_utterance"]
     assert len(events) == 1
     history = get_decision_history(hass)
     assert history.count == 1
@@ -127,3 +136,42 @@ async def test_history_drops_unknown_diagnostic_values(hass):
     assert "private" not in repr(row)
     assert row["queue_seconds"] is row["embedding_seconds"] is None
     assert row["backend_thresholds"] == {"min_similarity": .5, "min_margin": .1}
+
+
+async def test_live_trial_uses_exact_sequence_and_prep_overrun(hass):
+    evaluation = LiveModelEvaluation(hass)
+    evaluation.start()
+
+    def begin(sequence):
+        return evaluation.begin_pair(
+            audio_data=b"same pcm", started_at=perf_counter(), utterance_sequence=sequence
+        )
+
+    abandoned = begin(1)
+    evaluation.abandon_utterance(1)
+    current = begin(2)
+    assert current and current != abandoned
+    evaluation.abandon_utterance(1)
+    evaluation.record_authoritative_result(abandoned, None, call_seconds=.1)
+    timing = dict(stt_seconds=.2, added_latency_seconds=.15, preparation_seconds=.05,
+                  recognition_seconds=.15, utterance_sequence=2)
+    assert not evaluation.attach_assist_timing(b"same pcm", dict(timing, utterance_sequence=1))
+    assert not evaluation.attach_assist_timing(b"other pcm", timing)
+    assert evaluation.attach_assist_timing(b"same pcm", timing)
+    assert not evaluation.attach_assist_timing(b"same pcm", timing)
+    assert "authoritative_error" not in evaluation._current
+
+    # STT finished before preparation began. The active engine retains actual
+    # pipeline delay and the simulated model still incurs the 50 ms overrun.
+    active = {"call_seconds": .099}
+    shadow = {"call_seconds": .120}
+    timing["authoritative"] = active
+    evaluation._apply_effective_latency(timing, active)
+    evaluation._apply_effective_latency(timing, shadow)
+    assert active["effective_added_latency_seconds"] == .15
+    assert shadow["effective_added_latency_seconds"] == pytest.approx(.17)
+    assert shadow["effective_added_latency_upper_bound"] is False
+    timing["added_latency_seconds"] = 0.0
+    evaluation._apply_effective_latency(timing, shadow)
+    assert shadow["effective_added_latency_seconds"] == pytest.approx(.02)
+    assert shadow["effective_added_latency_upper_bound"] is True

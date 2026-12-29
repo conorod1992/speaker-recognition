@@ -957,6 +957,7 @@ class SpeakerRecognition:
     async def async_recognize(
         self, audio_data: bytes, sample_rate: int = 16000, *,
         diagnostics: RecognitionDiagnostics | None = None,
+        utterance_sequence: int | None = None,
     ) -> RecognitionResult | None:
         """Recognize speaker from audio data without delaying Assist indefinitely."""
         details = diagnostics if diagnostics is not None else RecognitionDiagnostics()

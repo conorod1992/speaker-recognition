@@ -115,7 +115,7 @@ class FakeRecognition:
         self.received: tuple[bytes, int] | None = None
 
     async def async_recognize(
-        self, audio_data: bytes, sample_rate: int = 16000, *, diagnostics=None
+        self, audio_data: bytes, sample_rate: int = 16000, *, diagnostics=None, utterance_sequence=None
     ) -> RecognitionResult | None:
         self.received = (audio_data, sample_rate)
         return self.result
@@ -398,7 +398,7 @@ async def test_no_pcm_or_identity_survives_an_unsuccessful_transcription(hass, o
     recognized = asyncio.Event()
 
     class CompletedRecognition(FakeRecognition):
-        async def async_recognize(self, audio_data, sample_rate=16000, *, diagnostics=None):
+        async def async_recognize(self, audio_data, sample_rate=16000, *, diagnostics=None, utterance_sequence=None):
             recognized.set()
             return self.result
 
