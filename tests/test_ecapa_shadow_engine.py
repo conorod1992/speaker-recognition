@@ -6,6 +6,7 @@ import base64
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from speaker_recognition.const import DEFAULT_SHADOW_ENGINE, ECAPA_ENGINE_ID
 from speaker_recognition.engines import EcapaTdnnEngine, available_engines
@@ -50,3 +51,38 @@ def test_ecapa_runtime_import_is_lazy() -> None:
     load_start = source.index("    def _load_classifier", class_start)
     speechbrain_import = source.index("from speechbrain.inference.classifiers", load_start)
     assert speechbrain_import > load_start
+
+
+def test_damaged_shadow_journal_is_isolated_and_preserved(tmp_path, monkeypatch):
+    from speaker_recognition import api
+    from speaker_recognition.shadow import ShadowRecognitionService
+
+    config = Config(embeddings_directory=str(tmp_path), shadow_engine=ECAPA_ENGINE_ID)
+    shadow = ShadowRecognitionService()
+    monkeypatch.setattr(api, "shadow_service", shadow)
+    before = api.health_check()
+    shadow.configure(config)
+    assert shadow.enabled
+    directory = tmp_path / "shadow" / ECAPA_ENGINE_ID
+    directory.mkdir(parents=True)
+    journal = directory / ".speaker-transaction.json"
+    journal.write_bytes(b"{")
+    shadow.configure(config)
+    assert not shadow.enabled
+    after = api.health_check()
+    assert after.shadow_error == "JSONDecodeError"
+    assert after.shadow_engine_id is None and not after.shadow_trained
+    assert after.status == before.status
+    assert after.profile_revisions == before.profile_revisions
+    assert journal.read_bytes() == b"{"
+    journal.write_text("{}", encoding="utf-8")
+    shadow.configure(config)
+    assert shadow.enabled and shadow.last_error is None
+
+
+def test_damaged_primary_journal_still_fails_startup(tmp_path):
+    from speaker_recognition.recognizer import SpeakerRecognizer, recognizer
+
+    (tmp_path / ".speaker-transaction.json").write_bytes(b"{")
+    with pytest.raises(ValueError):
+        SpeakerRecognizer(Config(embeddings_directory=str(tmp_path)), engine=recognizer.engine)

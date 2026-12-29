@@ -69,7 +69,19 @@ class ShadowRecognitionService:
             embeddings_directory=str(shadow_directory),
             model_cache_directory=config.model_cache_directory,
         )
-        self._recognizer = SpeakerRecognizer(config=shadow_config, engine=engine)
+        try:
+            self._recognizer = SpeakerRecognizer(config=shadow_config, engine=engine)
+        except (OSError, ValueError) as error:
+            # Never discard a recovery journal just to make the comparison
+            # available. An administrator can repair storage and restart.
+            self._recognizer = None
+            self.record_error(error)
+            _LOGGER.error(
+                "Experimental profile recovery failed (%s). Shadow scoring is "
+                "disabled until the storage issue is resolved and the service restarts.",
+                self._last_error,
+            )
+            return
         self._last_error = None
         _LOGGER.info(
             "Configured experimental shadow engine %s with %d persisted profiles",

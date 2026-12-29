@@ -93,6 +93,12 @@ The `/health` response includes `status`, `trained`, `enrolled_users`, and encod
 warm-up information. The profile fields let the integration restore recognition
 availability without retraining on each Home Assistant restart.
 
+If recovery of the optional ECAPA profiles fails, the service keeps the
+primary model available. Check `shadow_error` in `/health` and the app log.
+Back up the shadow folder and repair its storage or restore a known-good
+backup before restarting. Avoid deleting a pending transaction journal.
+An error recovering the primary journal still prevents startup.
+
 Update the app before the integration and verify `profile_protocol` is 1.
 The `profile_revisions` map identifies committed profile versions. A busy
 snapshot cannot confirm whether training finished. HA retries from its saved
