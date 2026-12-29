@@ -21,7 +21,7 @@ def backend(tmp_path, monkeypatch):
     monkeypatch.setattr(type(recognizer.engine), "embedding_dimension", 2)
     model = SpeakerRecognizer(Config(embeddings_directory=str(tmp_path)), engine=recognizer.engine)
 
-    def embed(audio):
+    def embed(audio, timing=None):
         if audio.audio_data == "AAA=":
             raise InsufficientSpeechError("synthetic unusable sample")
         pcm = base64.b64decode(audio.audio_data)

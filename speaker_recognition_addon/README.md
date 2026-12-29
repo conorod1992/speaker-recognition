@@ -140,6 +140,13 @@ the desired profiles before retrying HTTP 409. A scoped sync with
 `remove_revisions` set to an empty map is read-only and leaves pending
 work alone.
 
+`/health` counts primary encoder admission attempts in `recognition_requests`
+and busy responses in `recognition_busy_count`. Both counts reset at service
+startup. Successful `/recognize` responses include queue wait, preprocessing,
+embedding and scoring times in `queue_seconds`, `preprocessing_seconds`,
+`embedding_seconds` and `scoring_seconds`. Their total is part of
+`processing_seconds`. Network and Home Assistant delays are measured separately.
+
 To remove a paired voice use **Voices → Remove selected voice** in HA. Direct
 API clients should always pass `remove_revisions` with `desired_users` to
 `/profiles/sync`. An empty map preserves everything. Omitting the map requests

@@ -171,6 +171,12 @@ async def test_train_and_recognize_speakers(api_server: str):
             f"with confidence {recognition_result_1.confidence}. "
             f"All scores: {recognition_result_1.all_scores}"
         )
+        phases = (
+            recognition_result_1.queue_seconds, recognition_result_1.preprocessing_seconds,
+            recognition_result_1.embedding_seconds, recognition_result_1.scoring_seconds,
+        )
+        assert all(t is not None and t >= 0 for t in phases)
+        assert 0 < sum(phases) <= recognition_result_1.processing_seconds
 
         speaker2_recognition_audio, speaker2_rec_rate = read_audio_file_as_base64(
             speaker2_recognition_file

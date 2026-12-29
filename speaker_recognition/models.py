@@ -264,6 +264,9 @@ class RecognitionScores(BaseModel):
     similarity: float
     margin: Optional[float] = None
     all_scores: dict[str, float]
+    preprocessing_seconds: Optional[float] = None
+    embedding_seconds: Optional[float] = None
+    scoring_seconds: Optional[float] = None
 
 
 class ShadowRecognitionScores(RecognitionScores):
@@ -281,6 +284,7 @@ class RecognitionResult(RecognitionScores):
     confidence: float
     accepted: bool
     processing_seconds: float = 0.0
+    queue_seconds: Optional[float] = None
 
 
 class DenoiseRequest(BaseModel):
@@ -308,6 +312,8 @@ class HealthResponse(BaseModel):
     scoped_diagnostics: bool = False
     supports_required_samples: bool = False
     profiles_busy: bool = False
+    recognition_requests: int = 0
+    recognition_busy_count: int = 0
     profile_revisions: dict[str, str] = Field(default_factory=dict)
     shadow_profile_revisions: dict[str, str] = Field(default_factory=dict)
     invalid_profile_count: int = 0

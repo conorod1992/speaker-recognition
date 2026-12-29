@@ -22,6 +22,13 @@ class ModelAccess:
         self._live_waiting = False
         self._background: deque[object] = deque()
         self._live_burst = 0
+        self._requests = 0
+        self._busy = 0
+
+    def live_counts(self) -> tuple[int, int]:
+        """Return process-local admission attempts and refusals, without user data."""
+        with self._changed:
+            return self._requests, self._busy
 
     def _live_turn(self) -> bool:
         return self._live_waiting and (not self._background or self._live_burst < 2)
@@ -29,13 +36,16 @@ class ModelAccess:
     def acquire_live(self, timeout: float) -> bool:
         """Only one request can wait for the current model operation."""
         with self._changed:
+            self._requests += 1
             if self._live_waiting:
+                self._busy += 1
                 return False
             self._live_waiting = True
             try:
                 if not self._changed.wait_for(
                     lambda: not self._active and self._live_turn(), timeout=timeout
                 ):
+                    self._busy += 1
                     return False
                 self._active = True
                 self._live_burst += 1

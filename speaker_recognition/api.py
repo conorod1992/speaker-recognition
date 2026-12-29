@@ -225,6 +225,7 @@ def health_check() -> HealthResponse:
         shadow_trained = False
         shadow_enrolled_users = []
     shadow_error = shadow_service.last_error
+    attempts, busy = _RECOGNIZER_LOCK.live_counts()
 
     return HealthResponse(
         status="healthy" if _WARMUP_STATUS.ready else "degraded",
@@ -232,6 +233,8 @@ def health_check() -> HealthResponse:
         scoped_diagnostics=True,
         supports_required_samples=True,
         profiles_busy=not acquired or _TRAINING_LOCK.locked(),
+        recognition_requests=attempts,
+        recognition_busy_count=busy,
         profile_revisions=revisions,
         invalid_profile_count=invalid,
         shadow_profile_revisions=shadow_service.recognizer.profile_revisions if shadow_service.enabled else {},
@@ -440,6 +443,7 @@ def recognize(request: RecognitionRequest) -> RecognitionResult:
         )
 
     try:
+        acquired_at = perf_counter()
         try:
             result = recognizer.recognize(request)
         except RevisionConflict as error:
@@ -461,6 +465,7 @@ def recognize(request: RecognitionRequest) -> RecognitionResult:
     finally:
         _RECOGNIZER_LOCK.release()
 
+    result.queue_seconds = acquired_at - started
     result.processing_seconds = perf_counter() - started
     return result
 
@@ -501,5 +506,8 @@ def recognize_shadow(request: RecognitionRequest) -> ShadowRecognitionScores:
         similarity=scores.similarity,
         margin=scores.margin,
         all_scores=scores.all_scores,
+        preprocessing_seconds=scores.preprocessing_seconds,
+        embedding_seconds=scores.embedding_seconds,
+        scoring_seconds=scores.scoring_seconds,
         processing_seconds=perf_counter() - started,
     )

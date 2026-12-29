@@ -11,7 +11,7 @@ from zipfile import BadZipFile
 from zlib import error as ZlibError
 import logging
 from pathlib import Path
-from time import monotonic
+from time import monotonic, perf_counter
 from threading import Event
 from typing import Any, BinaryIO, ContextManager, Optional
 
@@ -53,6 +53,14 @@ _INVALID_ARCHIVE = (OSError, EOFError, AttributeError, RuntimeError, BadZipFile,
 
 class RevisionConflict(ValueError):
     """A saved profile changed since the caller observed it."""
+
+
+class _InferenceTiming:
+    """Local to one inference. Never stored in a profile or the preview cache."""
+
+    def __init__(self) -> None:
+        self.preprocessing_seconds = 0.0
+        self.embedding_seconds = 0.0
 
 
 class SpeakerRecognizer:
@@ -489,12 +497,20 @@ class SpeakerRecognizer:
         """Prepare audio using the active embedding engine."""
         return self._engine.prepare_audio(audio_input)
 
-    def _embed_audio(self, audio_input: AudioInput) -> NDArray[np.float32]:
+    def _embed_audio(
+        self, audio_input: AudioInput, timing: Optional[_InferenceTiming] = None
+    ) -> NDArray[np.float32]:
         """Return a validated embedding from the active engine."""
+        started = perf_counter()
         waveform = self.process_audio_input(audio_input)
-        return self._validate_embedding(
+        prepared = perf_counter()
+        result = self._validate_embedding(
             np.asarray(self._engine.embed_prepared(waveform), dtype=np.float32)
         )
+        if timing is not None:
+            timing.preprocessing_seconds = prepared - started
+            timing.embedding_seconds = perf_counter() - prepared
+        return result
 
     def _preview_key(self, audio: AudioInput) -> str:
         """Compare decoded mono PCM, even when base64 padding or whitespace differs."""
@@ -760,7 +776,10 @@ class SpeakerRecognizer:
             raise RevisionConflict("Recognition roster has changed")
         if not self._is_trained or not self._reference_embeddings:
             raise RuntimeError("Model not trained")
-        chunk_embedding = self._normalize_embedding(self._embed_audio(request.audio))
+        timing = _InferenceTiming()
+        embedding = self._embed_audio(request.audio, timing)
+        scoring_started = perf_counter()
+        chunk_embedding = self._normalize_embedding(embedding)
         expected_dimension = next(iter(self._reference_embeddings.values())).size
         if chunk_embedding.size != expected_dimension:
             raise ValueError("Recognition embedding dimension does not match profiles")
@@ -786,6 +805,9 @@ class SpeakerRecognizer:
             similarity=best_score,
             margin=margin,
             all_scores=scores,
+            preprocessing_seconds=timing.preprocessing_seconds,
+            embedding_seconds=timing.embedding_seconds,
+            scoring_seconds=perf_counter() - scoring_started,
         )
 
     def recognize(self, request: RecognitionRequest) -> RecognitionResult:
@@ -805,6 +827,9 @@ class SpeakerRecognizer:
             margin=scores.margin,
             accepted=accepted,
             all_scores=scores.all_scores,
+            preprocessing_seconds=scores.preprocessing_seconds,
+            embedding_seconds=scores.embedding_seconds,
+            scoring_seconds=scores.scoring_seconds,
         )
 
 

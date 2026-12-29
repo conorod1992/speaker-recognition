@@ -261,3 +261,27 @@ def test_foreground_burst_cannot_starve_background(monkeypatch):
         for task in [job, *calls]:
             task.result(timeout=2)
     assert order == [0, 1, "background", 2]
+
+
+def test_phase_timings_and_admission_counts_are_request_local(model, monkeypatch):
+    from importlib import import_module
+
+    request = RecognitionRequest(audio=audio(7))
+    with api._RECOGNIZER_LOCK:
+        monkeypatch.setattr(api, "_RECOGNITION_GRACE_SECONDS", 0)
+        with pytest.raises(HTTPException) as busy:
+            api.recognize(request)
+        assert busy.value.status_code == 503
+    stamps = iter([1.0, 1.1, 1.6])
+    model_stamps = iter([1.1, 1.2, 1.4, 1.4, 1.5])
+    monkeypatch.setattr(api, "perf_counter", lambda: next(stamps))
+    monkeypatch.setattr(import_module("speaker_recognition.recognizer"), "perf_counter",
+                        lambda: next(model_stamps))
+    result = api.recognize(request)
+    assert result.queue_seconds == pytest.approx(.1)
+    assert result.preprocessing_seconds == pytest.approx(.1)
+    assert result.embedding_seconds == pytest.approx(.2)
+    assert result.scoring_seconds == pytest.approx(.1)
+    assert result.processing_seconds == pytest.approx(.6)
+    status = api.health_check()
+    assert status.recognition_requests == 2 and status.recognition_busy_count == 1
