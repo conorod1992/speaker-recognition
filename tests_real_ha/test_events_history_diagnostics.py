@@ -110,12 +110,13 @@ async def test_live_test_requires_conversation_on_the_same_satellite_turn(hass, 
         conversation_checked=True, identity_applied=True,
     )
     assert record_live_test_result(
-        hass, satellite, replace(decision, utterance_sequence=2), threshold=0,
+        hass, satellite, replace(decision, utterance_sequence=2, profile_signature="verified"), threshold=0,
         identity_eligible=True, conversation_checked=True, identity_applied=True,
     )
     session, result = live_test_status(hass)
     assert session is None
     assert result["conversation_checked"] is True
+    assert result["profile_signature"] == "verified"
     assert result["identity_applied"] is True
     assert result["source_confirmed"] is True
     assert result["satellite_id"] == satellite

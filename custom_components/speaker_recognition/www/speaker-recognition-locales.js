@@ -332,7 +332,7 @@ const de = {
   "High-band energy": "Energie im oberen Frequenzband",
   "Zero crossing rate": "Nulldurchgangsrate",
   "Difference ratio": "Differenzverhältnis",
-  "Whispering detected": "Flüstern erkannt",
+  "Whisper detection": "Flüstererkennung",
   "Diagnostic score {n}. Strong normal voicing can lower this score.": "Diagnosewert {n}. Eine deutlich stimmhafte Aussprache kann diesen Wert senken.",
   "Waiting for source confirmation": "Quelle wird bestätigt…",
   "Source not confirmed": "Quelle nicht bestätigt",
@@ -349,7 +349,7 @@ const de = {
   "Satellite": "Satellit",
   "Expected person": "Erwartete Person",
   "Anyone": "Beliebig",
-  "A normal Assist request will run. Use the wake word and ask something harmless, such as the time.": "Assist führt die Anfrage regulär aus. Verwenden Sie das Aktivierungswort und fragen Sie zum Beispiel nach der Uhrzeit.",
+  "A normal Assist request will run. Try asking for three garden shed names. Local commands can bypass the Conversation proxy.": "Assist führt die Anfrage regulär aus. Fragen Sie zum Beispiel nach drei Namen für ein Gartenhaus. Lokale Befehle können den Konversations-Proxy umgehen.",
   "Listening…": "Hört zu…",
   "Start test": "Test starten",
   "No satellite is available. You can still record or import audio and test your profile in Voices.": "Kein Satellit verfügbar. Unter „Stimmen“ können Sie Audio aufnehmen oder importieren und Ihr Profil testen.",
@@ -358,7 +358,7 @@ const de = {
   "The speech-to-text proxy checks the voice. The Conversation proxy decides whether Assist can use that identity.": "Der STT-Proxy prüft die Stimme. Der Konversations-Proxy entscheidet, ob Assist diese Identität verwenden darf.",
   "A signed-in request keeps its existing user. A voice match is not authentication.": "Bei einer angemeldeten Anfrage bleibt das bestehende Konto erhalten. Ein Stimmabgleich ist kein Identitätsnachweis.",
   "Open review": "Prüfliste öffnen",
-  "Use the satellite’s wake word and ask for the time.": "Verwenden Sie das Aktivierungswort des Satelliten und fragen Sie nach der Uhrzeit.",
+  "Use the satellite’s wake word, then ask a question your Conversation agent can answer.": "Verwenden Sie das Aktivierungswort des Satelliten und stellen Sie eine Frage, die Ihr Konversationsagent beantworten kann.",
 
   // Turn diagnostics
   "Try a longer request, closer to the microphone.": "Versuchen Sie eine längere Anfrage aus geringerem Abstand zum Mikrofon.",
@@ -493,6 +493,7 @@ const de = {
   "Refresh to check what will be deleted.": "Aktualisieren Sie die Ansicht, um zu prüfen, was gelöscht wird.",
   "Tied scores cannot identify a speaker.": "Bei Gleichstand ist keine Zuordnung möglich.",
   "Both proxies responded. Assist kept the signed-in user. Test from a satellite without a signed-in user to verify voice identity.": "Beide Proxys haben geantwortet. Assist hat den angemeldeten Benutzer beibehalten. Testen Sie die Zuordnung mit einem Satelliten ohne angemeldeten Benutzer.",
+  "Voice profiles have changed since the last test. Test the updated voices on the satellite.": "Die Stimmprofile haben sich seit dem letzten Test geändert. Testen Sie die aktualisierten Stimmen am Satelliten.",
 };
 
 export function translate(language, pattern, values = {}) {

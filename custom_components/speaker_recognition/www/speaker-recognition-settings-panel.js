@@ -113,6 +113,7 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     const satellite = s.satellites?.some(item => item.available);
     const test = s.live_test_result;
     const checked = Boolean(test?.conversation_checked && test.source_confirmed && test.identity_applied &&
+      (!s.profile_signature || test.profile_signature === s.profile_signature) &&
       test.expected_user_id && test.user_id === test.expected_user_id && voices.includes(test.user_id) &&
       s.satellites?.some(item => item.available && item.entity_id === test.satellite_id));
     let message = "", action = "";
@@ -127,7 +128,9 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
       message = t(!stt ? "Add a speech-to-text proxy so Assist can check voices." : "Add a Conversation proxy so Assist can use matched identities.");
       action = `<a href="/config/integrations/integration/speaker_recognition">${t("Devices & services")}</a>`;
     } else if (satellite && !checked) {
-      message = test?.source_confirmed && test.conversation_checked && test.signed_in_context
+      message = test?.source_confirmed && test.profile_signature && s.profile_signature && test.profile_signature !== s.profile_signature
+        ? t("Voice profiles have changed since the last test. Test the updated voices on the satellite.")
+        : test?.source_confirmed && test.conversation_checked && test.signed_in_context
         ? t("Both proxies responded. Assist kept the signed-in user. Test from a satellite without a signed-in user to verify voice identity.")
         : t("Select both Speaker Recognition proxies in the satellite’s pipeline. Test with the expected person selected.");
       action = `<div class="row"><a href="/config/voice-assistants">${t("Voice assistants")}</a>

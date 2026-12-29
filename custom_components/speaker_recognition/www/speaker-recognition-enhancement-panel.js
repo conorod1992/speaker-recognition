@@ -122,7 +122,7 @@ class SpeakerRecognitionTestPanel extends BasePanel {
       ["Difference ratio", d.difference_ratio],
     ];
     return `<details data-key="whisper">
-      <summary>${t("Whispering detected")} · ${value}</summary>
+      <summary>${t("Whisper detection")} · ${value}</summary>
       ${result.whisper_available ? `<p>${t("Diagnostic score {n}. Strong normal voicing can lower this score.", { n: Number(result.whisper_score).toFixed(2) })}</p>
         <dl class="facts">${rows.filter(([, n]) => n != null).map(([label, n, unit]) => `<dt>${t(label)}</dt>
           <dd>${unit === "%" ? Math.round(n * 100) + "%" : unit ? Math.round(n) + " Hz" : Number(n).toFixed(2)}</dd>`).join("")}</dl>`
@@ -187,7 +187,7 @@ class SpeakerRecognitionTestPanel extends BasePanel {
                 ${this._escape(this._userName(user))}</option>`).join("")}
             </select></label>
           </div>
-          <p>${t("A normal Assist request will run. Use the wake word and ask something harmless, such as the time.")}</p>
+          <p>${t("A normal Assist request will run. Try asking for three garden shed names. Local commands can bypass the Conversation proxy.")}</p>
           <button class="primary" id="liveTestBtn" ${locked ? "disabled" : disabled}>${icon("test")}${t(this._liveBusy ? "Listening…" : "Start test")}</button>`
             : `<p>${t("No satellite is available. You can still record or import audio and test your profile in Voices.")}</p>
               <button data-section="enrollment">${t("Open Voices")}</button>`}

@@ -157,6 +157,12 @@ test("setup requires evidence from the conversation proxy", t => {
   p._status.live_test_result.source_confirmed = true;
   p._render();
   assert.match(setupStatus(), /Last verified test · Alice/);
+  p._status.live_test_result.profile_signature = "verified";
+  p._status.profile_signature = "changed";
+  p._render();
+  assert.match(setupStatus(), /profiles have changed/);
+  assert.doesNotMatch(setupStatus(), /Last verified test/);
+  p._status.profile_signature = "verified";
   p._status.live_test_result.expected_user_id = "bob";
   p._render();
   assert.match(setupStatus(), /expected person selected/);
@@ -647,6 +653,10 @@ test("one resident's restore problem stays visible after another profile succeed
   p._status.shadow_cleanup_deferred = true;
   p._render();
   assert.match(p.shadowRoot.getElementById("trainingStatus").textContent, /Choose fewer/);
+  // A rejected update can leave the prior profile active.
+  assert.equal(p._voiceState("alice"), "active");
+  p._status.restore_failures = ["alice"];
+  assert.equal(p._voiceState("alice"), "paused");
   assert.match(p.shadowRoot.textContent, /Re-enable the experimental engine/);
   p._userId = "bob";
   p._render();

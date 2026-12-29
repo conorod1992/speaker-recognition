@@ -228,7 +228,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
     if (!enrolled.includes(user)) return "new";
     if (status.backend_loaded === false || status.backend_unavailable || status.profile_conflicts?.[user]) return "paused";
     if (this._trainingBlocked() && (!status.training_status?.user_id || status.training_status.user_id === user)) return "checking";
-    if (!(status.backend_profiles || enrolled).includes(user) || status.training_errors?.[user]) return "paused";
+    if (!(status.backend_profiles || enrolled).includes(user) || status.restore_failures?.includes(user)) return "paused";
     return "active";
   }
 
@@ -888,7 +888,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
     this._clearEnhancementPreview?.();
     const request = this._liveStart = {};
     this._liveBusy = true;
-    this._liveMessage = this._t("Use the satellite’s wake word and ask for the time.");
+    this._liveMessage = this._t("Use the satellite’s wake word, then ask a question your Conversation agent can answer.");
     this._render();
     try {
       const started = await this._call({
