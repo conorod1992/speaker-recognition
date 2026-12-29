@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 import logging
 import time
 from typing import Any
@@ -248,6 +248,8 @@ def record_live_test_result(
         "identity_applied": identity_applied,
         "expected_user_id": session.expected_user_id,
         "recognition_status": recognition.recognition_status,
+        "backend_processing_seconds": recognition.backend_processing_seconds,
+        **asdict(recognition.diagnostics),
         "whispering": recognition.whispering,
         "whisper_score": recognition.whisper_score,
         "whisper_available": recognition.whisper_available,

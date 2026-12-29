@@ -20,6 +20,7 @@ from .profile_state import (
     ProfileState, ProfileWriteError, TrainingPending, fingerprint, index_profiles, shadow_revision,
 )
 from .audio import DuplicateSampleError, decode_persisted_training_wav, read_bounded_wav
+from .correlation import RecognitionDiagnostics
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -954,10 +955,13 @@ class SpeakerRecognition:
         return True
 
     async def async_recognize(
-        self, audio_data: bytes, sample_rate: int = 16000
+        self, audio_data: bytes, sample_rate: int = 16000, *,
+        diagnostics: RecognitionDiagnostics | None = None,
     ) -> RecognitionResult | None:
         """Recognize speaker from audio data without delaying Assist indefinitely."""
+        details = diagnostics if diagnostics is not None else RecognitionDiagnostics()
         if not self._trained:
+            details.recognition_reason = "backend_unavailable" if self.backend_unavailable else "no_profiles"
             return None
         try:
             audio_base64 = base64.b64encode(audio_data).decode("utf-8")
@@ -967,10 +971,12 @@ class SpeakerRecognition:
             }
             eligible = await self._eligible_users()
             if not eligible:
+                details.recognition_reason = "stale_revision" if self.conflicts or self._uncertain else "no_profiles"
                 return None
             if self.versioned:
                 payload["profile_revisions"] = {u: self._revisions[u] for u in eligible if u in self._revisions}
                 if not payload["profile_revisions"]:
+                    details.recognition_reason = "stale_revision"
                     return None
             if policy is not None:
                 payload["acceptance_thresholds"] = policy
@@ -1034,6 +1040,7 @@ class SpeakerRecognition:
             configured = await self._eligible_users()
             if self.versioned and (set(all_scores) != set(payload["profile_revisions"])
                                     or any(self._revisions.get(u) != v for u, v in payload["profile_revisions"].items())):
+                details.recognition_reason = "stale_revision"
                 raise ValueError("Profile revisions changed during recognition")
             if candidate_user_id not in configured:
                 raise ValueError("Backend returned an unconfigured speaker candidate")
@@ -1046,6 +1053,15 @@ class SpeakerRecognition:
             if not accepted and raw_user_id is not None:
                 raise ValueError("Rejected recognition result unexpectedly has a user_id")
 
+            details.backend_thresholds = (
+                {key: float(acknowledged[key]) for key in ("min_similarity", "min_margin")}
+                if acknowledged is not None else None
+            )
+            metrics = RecognitionDiagnostics.from_values(response)
+            details.queue_seconds = metrics.queue_seconds
+            details.preprocessing_seconds = metrics.preprocessing_seconds
+            details.embedding_seconds = metrics.embedding_seconds
+            details.scoring_seconds = metrics.scoring_seconds
             result = RecognitionResult(
                 engine_id=engine_id,
                 user_id=raw_user_id,
@@ -1059,13 +1075,24 @@ class SpeakerRecognition:
                 profile_signature=self.profile_signature(set(all_scores)),
             )
         except asyncio.TimeoutError:
+            details.recognition_reason = "request_timeout"
             _LOGGER.warning(
                 "Speaker recognition exceeded %.1fs; continuing Assist without identity",
                 RECOGNITION_TIMEOUT_SECONDS,
             )
             return None
         except (ClientError, OSError, ValueError, TypeError) as error:
-            if (self.versioned and getattr(error, "status", None) == 409
+            status = getattr(error, "status", None)
+            if status in (429, 503):
+                details.recognition_reason = "queue_busy"
+            elif status == 409:
+                details.recognition_reason = "stale_revision"
+            elif not details.recognition_reason:
+                details.recognition_reason = (
+                    "invalid_response" if isinstance(error, (ValueError, TypeError))
+                    else "backend_unavailable"
+                )
+            if (self.versioned and status == 409
                     and self.on_revision_conflict is not None):
                 # Stop using this snapshot immediately. Coalesce concurrent
                 # stale turns and leave reconciliation off the Assist path.

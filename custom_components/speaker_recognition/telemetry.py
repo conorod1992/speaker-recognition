@@ -16,7 +16,7 @@ from homeassistant.util import dt as dt_util
 from homeassistant.helpers.storage import Store
 
 from .const import DOMAIN
-from .correlation import CorrelatedRecognition
+from .correlation import CorrelatedRecognition, RecognitionDiagnostics
 
 _STORAGE_VERSION = 1
 _STORAGE_KEY = f"{DOMAIN}.decision_history"
@@ -54,6 +54,12 @@ class DecisionRecord:
     utterance_sequence: int | None
     stt_entity_id: str | None
     recognition_status: str = "evaluated"
+    recognition_reason: str | None = None
+    backend_thresholds: dict[str, float] | None = None
+    queue_seconds: float | None = None
+    preprocessing_seconds: float | None = None
+    embedding_seconds: float | None = None
+    scoring_seconds: float | None = None
     engine_id: str = "resemblyzer"
     profile_signature: str | None = None
     conversation_entry_id: str | None = None
@@ -525,6 +531,7 @@ class DecisionHistory:
             backend_processing_seconds=float(
                 data.get("backend_processing_seconds", 0.0) or 0.0
             ),
+            **asdict(RecognitionDiagnostics.from_values(data)),
         )
         return self._append(record)
 
@@ -579,6 +586,7 @@ class DecisionHistory:
                     "margin": recognition.margin,
                     "accepted": recognition.accepted,
                     "recognition_status": recognition.recognition_status,
+                    **asdict(recognition.diagnostics),
                     "identity_eligible": identity_eligible,
                     "threshold": threshold,
                     "all_scores": dict(recognition.all_scores),
@@ -628,6 +636,7 @@ class DecisionHistory:
             utterance_sequence=recognition.utterance_sequence,
             stt_entity_id=recognition.stt_entity_id,
             recognition_status=recognition.recognition_status,
+            **asdict(recognition.diagnostics),
             engine_id=recognition.engine_id,
             backend_processing_seconds=recognition.backend_processing_seconds,
         )
@@ -774,7 +783,7 @@ class DecisionHistory:
     def calibration_snapshot(self) -> list[dict[str, Any]]:
         """Detach mutable metadata from the worker. No review audio goes with it."""
         return [dict(row, **{
-            key: dict(row[key]) for key in ("all_scores", "shadow_all_scores")
+            key: dict(row[key]) for key in ("all_scores", "shadow_all_scores", "backend_thresholds")
             if isinstance(row.get(key), dict)
         }) for row in self._records]
 

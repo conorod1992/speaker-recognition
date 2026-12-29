@@ -14,6 +14,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 
 from .const import DOMAIN
+from .correlation import RecognitionDiagnostics
 from .live_evaluation_analysis import analyze_live_evaluation
 from .recognition import (
     RecognitionResult,
@@ -424,7 +425,8 @@ class LiveEvaluationSpeakerRecognition(SpeakerRecognition):
     """SpeakerRecognition runtime that timestamps opt-in A/B trials."""
 
     async def async_recognize(
-        self, audio_data: bytes, sample_rate: int = 16000
+        self, audio_data: bytes, sample_rate: int = 16000, *,
+        diagnostics: RecognitionDiagnostics | None = None,
     ) -> RecognitionResult | None:
         evaluation = get_live_model_evaluation(self.hass)
         started = perf_counter()
@@ -438,7 +440,9 @@ class LiveEvaluationSpeakerRecognition(SpeakerRecognition):
         )
         result = None
         try:
-            result = await super().async_recognize(audio_data, sample_rate=sample_rate)
+            result = await super().async_recognize(
+                audio_data, sample_rate=sample_rate, diagnostics=diagnostics
+            )
         finally:
             if key is not None and evaluation is not None:
                 evaluation.record_authoritative_result(

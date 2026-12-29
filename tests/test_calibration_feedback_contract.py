@@ -46,7 +46,10 @@ def test_enrollment_turns_are_excluded_from_stt_calibration_history() -> None:
 
     stt = (ROOT / "stt.py").read_text(encoding="utf-8")
     assert "session.awaiting_conversation" in enrollment_source
-    assert stt.index("set_correlated_recognition(correlated, turn)\n            return result") < stt.index("self.hass.bus.async_fire(")
+    prompt = stt.rsplit("if enrollment_turn_claimed:", 1)[1].split("if live_test_claimed:", 1)[0]
+    assert "set_correlated_recognition(correlated, turn)" in prompt
+    assert "return result" in prompt
+    assert "self.hass.bus.async_fire(" not in prompt
     assert '"calibration_excluded_utterances"' in init_source
     assert "excluded.discard(sequence)" in init_source
     assert "history.record_event" in init_source

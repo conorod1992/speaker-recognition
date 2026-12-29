@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterable
+from dataclasses import asdict, replace
 import logging
 from time import perf_counter
 
@@ -42,6 +43,7 @@ from .const import (
 from .correlation import (
     CorrelatedRecognition,
     EnrollmentTurn,
+    RecognitionDiagnostics,
     begin_stt_turn,
     prepare_assist_turn,
     set_correlated_recognition,
@@ -281,10 +283,7 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
         )
         captured = False
         retry_message = None
-        if source_entity is None:
-            if enrollment_turn_claimed:
-                retire_satellite_turn(self.hass, enrollment_turn_claimed)
-            return SpeechResult(None, SpeechResultState.ERROR)
+        provider_error: Exception | None = None
         prepared_audio: tuple[bytes, int] | None = None
         live_test_claimed = False
         if not enrollment_turn_claimed:
@@ -301,10 +300,13 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
         recognition_started_at: float | None = None
         recognition_timed_out = False
         insufficient_speech = False
+        diagnostics = RecognitionDiagnostics()
 
         async def process_stt(buffered_stream: AsyncIterable[bytes]) -> SpeechResult:
-            nonlocal stt_seconds, stt_completed_at
+            nonlocal stt_seconds, stt_completed_at, provider_error
             stt_started = perf_counter()
+            if source_entity is None:
+                return SpeechResult(None, SpeechResultState.ERROR)
             stt_stream = buffered_stream
             if self._use_basic_dsp:
                 if (
@@ -326,6 +328,11 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
                 return await source_entity.async_process_audio_stream(
                     metadata, stt_stream
                 )
+            except Exception as exc:
+                # Discard recognition and publish a content-free failure reason
+                # before propagating the original provider exception to Assist.
+                provider_error = exc
+                return SpeechResult(None, SpeechResultState.ERROR)
             finally:
                 stt_completed_at = perf_counter()
                 stt_seconds = stt_completed_at - stt_started
@@ -346,6 +353,7 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
                     or metadata.codec != AudioCodecs.PCM
                     or metadata.bit_rate != AudioBitRates.BITRATE_16
                 ):
+                    diagnostics.recognition_reason = "unsupported_audio"
                     _LOGGER.warning(
                         "Skipping speaker and whisper analysis for unsupported STT audio: "
                         "format=%s codec=%s bit_rate=%s",
@@ -364,6 +372,7 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
                 )
                 preparation_seconds = perf_counter() - preparation_started
                 if sample_rate <= 0:
+                    diagnostics.recognition_reason = "unsupported_audio"
                     return None
                 audio_seconds = len(pcm_audio) / (sample_rate * 2)
                 _LOGGER.debug(
@@ -378,7 +387,9 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
                     return None
 
                 try:
-                    return await recognition.async_recognize(pcm_audio, sample_rate=sample_rate)
+                    return await recognition.async_recognize(
+                        pcm_audio, sample_rate=sample_rate, diagnostics=diagnostics
+                    )
                 except InsufficientSpeechError:
                     insufficient_speech = True
                     return None
@@ -454,6 +465,15 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
         )
 
         if recognition_result is None:
+            # Do not publish a mutable object that cancelled work can still update.
+            if not _usable_transcript(result):
+                reason = "provider_failure"
+            elif recognition_timed_out:
+                reason = "post_stt_deadline"
+            elif insufficient_speech:
+                reason = "insufficient_speech"
+            else:
+                reason = diagnostics.recognition_reason or "backend_unavailable"
             _LOGGER.debug(
                 "Speaker recognition produced no result for utterance %d",
                 utterance_sequence,
@@ -468,6 +488,7 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
                 all_scores={},
                 stt_entity_id=self.entity_id,
                 utterance_sequence=utterance_sequence,
+                diagnostics=RecognitionDiagnostics(recognition_reason=reason),
                 whisper_pending=whisper_pending,
                 stt_seconds=stt_seconds,
                 recognition_seconds=recognition_seconds,
@@ -486,6 +507,7 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
         else:
             correlated = CorrelatedRecognition(
                 user_id=recognition_result.user_id,
+                diagnostics=replace(diagnostics),
                 profile_signature=getattr(recognition_result, "profile_signature", None),
                 engine_id=getattr(recognition_result, "engine_id", "resemblyzer"),
                 backend_processing_seconds=getattr(recognition_result, "processing_seconds", 0.0),
@@ -513,6 +535,8 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
         if enrollment_turn_claimed:
             # Prompted audio and placeholder decisions stay out of event
             # listeners, review history, diagnostics and model evaluation.
+            if provider_error is not None:
+                raise provider_error
             set_correlated_recognition(correlated, turn)
             # Local intents may run before our Conversation proxy. Once the
             # source is proven, never hand the training transcript to them.
@@ -535,7 +559,8 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
                 ),
             )
 
-        set_correlated_recognition(correlated, turn)
+        if provider_error is None and source_entity is not None:
+            set_correlated_recognition(correlated, turn)
         self.hass.bus.async_fire(
             "speaker_recognition_detected",
             {
@@ -546,6 +571,7 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
                 "margin": correlated.margin,
                 "accepted": correlated.accepted,
                 "recognition_status": correlated.recognition_status,
+                **asdict(correlated.diagnostics),
                 "all_scores": correlated.all_scores,
                 "profile_signature": correlated.profile_signature,
                 "engine_id": correlated.engine_id,
@@ -564,4 +590,6 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
             },
         )
 
+        if provider_error is not None:
+            raise provider_error
         return result

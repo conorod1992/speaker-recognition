@@ -4,8 +4,51 @@ from __future__ import annotations
 
 import asyncio
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from weakref import ReferenceType, ref
+
+
+RECOGNITION_REASONS = frozenset({
+    "backend_unavailable", "insufficient_speech", "invalid_response", "no_profiles",
+    "post_stt_deadline", "provider_failure", "queue_busy", "request_timeout",
+    "stale_revision", "unsupported_audio",
+})
+
+
+@dataclass
+class RecognitionDiagnostics:
+    """Optional metadata for one call. Never include request text or error bodies."""
+
+    recognition_reason: str | None = None
+    backend_thresholds: dict[str, float] | None = None
+    queue_seconds: float | None = None
+    preprocessing_seconds: float | None = None
+    embedding_seconds: float | None = None
+    scoring_seconds: float | None = None
+
+    @classmethod
+    def from_values(cls, values: dict) -> RecognitionDiagnostics:
+        """Only copy bounded numeric metadata from a service response or bus event."""
+        def seconds(name: str) -> float | None:
+            value = values.get(name)
+            return float(value) if type(value) in (float, int) and 0 <= value < 86400 else None
+
+        thresholds = None
+        limits = values.get("backend_thresholds")
+        if isinstance(limits, dict):
+            minimum, margin = limits.get("min_similarity"), limits.get("min_margin")
+            if (type(minimum) in (float, int) and 0 <= minimum <= 1
+                    and type(margin) in (float, int) and 0 <= margin <= 2):
+                thresholds = {"min_similarity": float(minimum), "min_margin": float(margin)}
+        reason = values.get("recognition_reason")
+        return cls(
+            recognition_reason=reason if isinstance(reason, str) and reason in RECOGNITION_REASONS else None,
+            backend_thresholds=thresholds,
+            queue_seconds=seconds("queue_seconds"),
+            preprocessing_seconds=seconds("preprocessing_seconds"),
+            embedding_seconds=seconds("embedding_seconds"),
+            scoring_seconds=seconds("scoring_seconds"),
+        )
 
 
 @dataclass(frozen=True)
@@ -52,6 +95,7 @@ class CorrelatedRecognition:
     whisper_pending: bool = False
     enrollment: EnrollmentTurn | None = None
     profile_signature: str | None = None
+    diagnostics: RecognitionDiagnostics = field(default_factory=RecognitionDiagnostics)
 
     @property
     def recognition_status(self) -> str:

@@ -178,7 +178,7 @@ class MarkerRecognition:
         self.fail_marker = fail_marker
 
     async def async_recognize(
-        self, audio_data: bytes, sample_rate: int = 16000
+        self, audio_data: bytes, sample_rate: int = 16000, *, diagnostics=None
     ) -> RecognitionResult | None:
         del sample_rate
         await asyncio.sleep(0)
