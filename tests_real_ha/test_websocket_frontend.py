@@ -390,3 +390,33 @@ async def test_sidebar_native_stt_round_trip_retains_wait_and_dsp(hass, hass_ws_
     await client.send_json_auto_id({"type": f"{DOMAIN}/settings"})
     stt = (await client.receive_json())["result"]["stt_entries"][0]
     assert stt["speaker_wait_ms"] == 250 and stt["use_basic_dsp"] is True
+
+
+@pytest.mark.asyncio
+async def test_partial_provider_edit_keeps_calibration_and_rejects_stale_thresholds(hass, hass_ws_client):
+    proxy = _entry(
+        hass, entry_type=ENTRY_TYPE_CONVERSATION, title="Voice",
+        data={CONF_CONVERSATION_ENTITY: "conversation.first", CONF_MIN_CONFIDENCE: .73},
+    )
+    await _setup_integration(hass)
+    client = await hass_ws_client(hass)
+    hass.config_entries.async_update_entry(proxy, options={CONF_MIN_CONFIDENCE: .84})
+
+    async def update(**values):
+        await client.send_json_auto_id({
+            "type": f"{DOMAIN}/update_settings", "entry_id": proxy.entry_id, **values,
+        })
+        return await client.receive_json()
+
+    response = await update(conversation_entity="conversation.second",
+                            expected={"conversation_entity": "conversation.first"})
+    assert response["result"]["values"] == {
+        "conversation_entity": "conversation.second", "min_confidence": .84
+    }
+    assert proxy.options[CONF_MIN_CONFIDENCE] == .84
+    conflict = await update(min_confidence=.75, expected={"min_confidence": .73})
+    assert conflict["error"]["code"] == "settings_changed"
+    assert proxy.options[CONF_MIN_CONFIDENCE] == .84
+    assert (await update(min_confidence=.72, expected={"min_confidence": .84}))["success"]
+    assert proxy.options[CONF_CONVERSATION_ENTITY] == "conversation.second"
+    assert proxy.options[CONF_MIN_CONFIDENCE] == .72

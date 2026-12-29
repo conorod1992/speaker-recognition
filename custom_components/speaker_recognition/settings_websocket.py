@@ -90,6 +90,32 @@ def _conversation_threshold(entry: ConfigEntry) -> float:
     return float(value)
 
 
+def _editable_settings(entry: ConfigEntry) -> dict[str, Any]:
+    """Return only the public fields that may be edited on a single form."""
+    kind = entry.data.get(CONF_ENTRY_TYPE, ENTRY_TYPE_MAIN)
+    if kind == ENTRY_TYPE_MAIN:
+        return {
+            CONF_BACKEND_URL: effective_backend_url(entry.data, entry.options),
+            "acceptance_thresholds": entry.options.get(
+                "acceptance_thresholds", {"min_similarity": 0.55, "min_margin": 0.05}
+            ),
+        }
+    if kind == ENTRY_TYPE_STT:
+        return {
+            CONF_STT_ENTITY: entry.options.get(CONF_STT_ENTITY, entry.data.get(CONF_STT_ENTITY)),
+            CONF_USE_BASIC_DSP: effective_use_basic_dsp(entry.data, entry.options),
+            CONF_SPEAKER_WAIT_MS: effective_speaker_wait_ms(entry.options),
+        }
+    if kind == ENTRY_TYPE_CONVERSATION:
+        return {
+            CONF_CONVERSATION_ENTITY: entry.options.get(
+                CONF_CONVERSATION_ENTITY, entry.data.get(CONF_CONVERSATION_ENTITY)
+            ),
+            CONF_MIN_CONFIDENCE: _conversation_threshold(entry),
+        }
+    return {}
+
+
 def _validate_proxy_setting(
     hass: HomeAssistant,
     connection: websocket_api.ActiveConnection,
@@ -144,46 +170,28 @@ def websocket_settings(
 
     for entry in _entries(hass):
         entry_type = entry.data.get(CONF_ENTRY_TYPE, ENTRY_TYPE_MAIN)
+        fields = _editable_settings(entry)
+        row = {"entry_id": entry.entry_id, "title": entry.title, **fields}
         if entry_type == ENTRY_TYPE_MAIN:
-            main = {
-                "entry_id": entry.entry_id,
-                "title": entry.title,
-                "backend_url": effective_backend_url(entry.data, entry.options),
-                "acceptance_thresholds": entry.options.get(
-                    "acceptance_thresholds", {"min_similarity": 0.55, "min_margin": 0.05}
-                ),
-            }
+            main = row
         elif entry_type == ENTRY_TYPE_STT:
-            stt_entity = entry.options.get(
-                CONF_STT_ENTITY, entry.data.get(CONF_STT_ENTITY)
-            )
+            stt_entity = fields[CONF_STT_ENTITY]
             stt_entries.append(
                 {
-                    "entry_id": entry.entry_id,
-                    "title": entry.title,
-                    "stt_entity": stt_entity,
+                    **row,
                     "stt_options": _available_proxy_sources(
                         hass,
                         ENTRY_TYPE_STT,
                         exclude_entry_id=entry.entry_id,
                         current=stt_entity if isinstance(stt_entity, str) else None,
                     ),
-                    "use_basic_dsp": effective_use_basic_dsp(
-                        entry.data, entry.options
-                    ),
-                    CONF_SPEAKER_WAIT_MS: effective_speaker_wait_ms(entry.options),
                 }
             )
         elif entry_type == ENTRY_TYPE_CONVERSATION:
-            conversation_entity = entry.options.get(
-                CONF_CONVERSATION_ENTITY,
-                entry.data.get(CONF_CONVERSATION_ENTITY),
-            )
+            conversation_entity = fields[CONF_CONVERSATION_ENTITY]
             conversation_entries.append(
                 {
-                    "entry_id": entry.entry_id,
-                    "title": entry.title,
-                    "conversation_entity": conversation_entity,
+                    **row,
                     "conversation_options": _available_proxy_sources(
                         hass,
                         ENTRY_TYPE_CONVERSATION,
@@ -194,7 +202,6 @@ def websocket_settings(
                             else None
                         ),
                     ),
-                    "min_confidence": _conversation_threshold(entry),
                 }
             )
 
@@ -215,6 +222,7 @@ def websocket_settings(
     {
         vol.Required("type"): f"{DOMAIN}/update_settings",
         vol.Required("entry_id"): str,
+        vol.Optional("expected"): {str: object},
         vol.Optional("backend_url"): str,
         vol.Optional("acceptance_thresholds"): {
             vol.Required("min_similarity"): vol.All(vol.Coerce(float), vol.Range(min=0.0, max=1.0)),
@@ -244,6 +252,17 @@ def websocket_update_settings(
 
     entry_type = entry.data.get(CONF_ENTRY_TYPE, ENTRY_TYPE_MAIN)
     options = dict(entry.options)
+    fields = _editable_settings(entry)
+    # Native options and calibration can change while a browser has an open
+    # form. Only compare the public fields the user actually edited.
+    if "expected" in msg and msg["expected"] != {
+        key: value for key, value in fields.items() if key in msg
+    }:
+        connection.send_error(msg["id"], "settings_changed", "Settings changed. Review the current values.")
+        return
+    if fields and fields.keys().isdisjoint(msg):
+        connection.send_error(msg["id"], "empty_update", "No settings to update.")
+        return
 
     if entry_type == ENTRY_TYPE_MAIN:
         if profile_update_busy(hass.data.get(DOMAIN, {})):
@@ -251,13 +270,14 @@ def websocket_update_settings(
                 msg["id"], "commit_in_progress", "Wait for the profile update before changing backend settings."
             )
             return
-        backend_url = msg.get(CONF_BACKEND_URL)
+        backend_url = msg.get(CONF_BACKEND_URL, fields[CONF_BACKEND_URL])
         if not isinstance(backend_url, str) or backend_origin(backend_url.strip()) is None:
             connection.send_error(
                 msg["id"], "invalid_backend_url", "Enter an HTTP or HTTPS base URL without credentials, query or fragment."
             )
             return
-        options = backend_options(entry.data, options, backend_url.strip())
+        if CONF_BACKEND_URL in msg:
+            options = backend_options(entry.data, options, backend_url.strip())
         policy = msg.get("acceptance_thresholds")
         if policy is not None:
             if not all(math.isfinite(value) for value in policy.values()):
@@ -272,11 +292,12 @@ def websocket_update_settings(
             msg,
             entry,
             ENTRY_TYPE_STT,
-            msg.get("stt_entity"),
+            msg.get("stt_entity", fields[CONF_STT_ENTITY]),
         )
         if stt_entity is None:
             return
-        options[CONF_STT_ENTITY] = stt_entity
+        if CONF_STT_ENTITY in msg:
+            options[CONF_STT_ENTITY] = stt_entity
         if CONF_USE_BASIC_DSP in msg:
             options[CONF_USE_BASIC_DSP] = msg[CONF_USE_BASIC_DSP]
         if CONF_SPEAKER_WAIT_MS in msg:
@@ -289,18 +310,18 @@ def websocket_update_settings(
             msg,
             entry,
             ENTRY_TYPE_CONVERSATION,
-            msg.get("conversation_entity"),
+            msg.get("conversation_entity", fields[CONF_CONVERSATION_ENTITY]),
         )
         if conversation_entity is None:
             return
-        options[CONF_CONVERSATION_ENTITY] = conversation_entity
-        threshold = msg.get("min_confidence")
-        if not isinstance(threshold, (int, float)):
-            connection.send_error(
-                msg["id"], "invalid_threshold", "Confidence threshold is required"
-            )
-            return
-        options[CONF_MIN_CONFIDENCE] = float(threshold)
+        if CONF_CONVERSATION_ENTITY in msg:
+            options[CONF_CONVERSATION_ENTITY] = conversation_entity
+        if CONF_MIN_CONFIDENCE in msg:
+            threshold = msg[CONF_MIN_CONFIDENCE]
+            if not math.isfinite(threshold):
+                connection.send_error(msg["id"], "invalid_threshold", "Use a finite threshold.")
+                return
+            options[CONF_MIN_CONFIDENCE] = float(threshold)
 
     else:
         connection.send_error(
@@ -308,11 +329,11 @@ def websocket_update_settings(
         )
         return
 
-    if entry_type == ENTRY_TYPE_MAIN:
+    if entry_type == ENTRY_TYPE_MAIN and CONF_BACKEND_URL in msg:
         save_backend_connection(hass, entry, options)
     else:
         hass.config_entries.async_update_entry(entry, options=options)
-    connection.send_result(msg["id"], {"saved": True})
+    connection.send_result(msg["id"], {"saved": True, "values": _editable_settings(entry)})
 
 
 def async_register_settings_websocket(hass: HomeAssistant) -> None:
