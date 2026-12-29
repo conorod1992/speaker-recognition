@@ -259,3 +259,27 @@ async def test_live_evaluation_rechecks_paired_profiles_before_labelling_and_on_
     assert stale["excluded_trial_count"] == stale["saved_trial_count"] == 1
     assert stale["authoritative"] is stale["shadow"] is None
     assert all(value is None for value in stale["shadow_prefixes"].values())
+
+
+@pytest.mark.parametrize(("error", "retry"), [
+    ("EngineLoadError", True), ("ValueError", False), ("PermissionError", False), (None, True),
+])
+async def test_setup_only_retries_transient_shadow_loading(hass, monkeypatch, error, retry):
+    """Retry a missing optional profile on reload without blocking primary Assist."""
+    user = await hass.auth.async_create_user("Optional engine")
+    runtime = LiveEvaluationSpeakerRecognition(hass, [{"user": user.id, "samples": []}])
+    scheduled = []
+
+    async def health(path):
+        assert path == "/health"
+        return {
+            "trained": True, "enrolled_users": [user.id],
+            "shadow_engine_id": "ecapa_tdnn", "shadow_enrolled_users": [],
+            "shadow_error": error,
+        }
+
+    monkeypatch.setattr(runtime, "_async_get", health)
+    monkeypatch.setattr(runtime, "_schedule_shadow_training", scheduled.append)
+    assert await runtime.async_refresh_status()
+    assert runtime.enrolled_users == {user.id}
+    assert scheduled == ([{user.id}] if retry else [])

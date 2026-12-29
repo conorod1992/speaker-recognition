@@ -626,7 +626,9 @@ class SpeakerRecognition:
                 if remote == target:
                     item["shadow_owned"] = [target]
             await self.profiles.save()
-        if self._shadow_engine_id and missing_shadow and not shadow_error:
+        # A failed lazy model load may recover on the next setup. Never retry
+        # training on top of a failed storage or journal recovery.
+        if self._shadow_engine_id and missing_shadow and shadow_error in (None, "EngineLoadError"):
             self._schedule_shadow_training(missing_shadow - self.shadow_conflicts)
         elif self._shadow_engine_id and shadow_error:
             _LOGGER.warning("Experimental shadow engine is unavailable")
