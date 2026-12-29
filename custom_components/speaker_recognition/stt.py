@@ -46,7 +46,12 @@ from .correlation import (
     prepare_assist_turn,
     set_correlated_recognition,
 )
-from .diagnostics import claim_live_test_turn, record_live_test_result, schedule_whisper_analysis
+from .diagnostics import (
+    claim_live_test_turn,
+    discard_live_test_turn,
+    record_live_test_result,
+    schedule_whisper_analysis,
+)
 from .enrollment import (
     async_capture_claimed_satellite_sample,
     claim_satellite_enrollment_turn,
@@ -283,7 +288,9 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
         prepared_audio: tuple[bytes, int] | None = None
         live_test_claimed = False
         if not enrollment_turn_claimed:
-            live_test_claimed = claim_live_test_turn(self.hass, utterance_sequence)
+            live_test_claimed = claim_live_test_turn(
+                self.hass, utterance_sequence, pipeline_task=turn.owner() if turn else None
+            )
 
         stt_seconds = 0.0
         recognition_seconds = 0.0
@@ -420,6 +427,10 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
                     retry_message = str(exc)
                 except (ValueError, OSError) as exc:
                     _LOGGER.warning("Unable to stage satellite sample (%s)", type(exc).__name__)
+        except BaseException:
+            if live_test_claimed:
+                discard_live_test_turn(self.hass, utterance_sequence)
+            raise
         finally:
             if enrollment_turn_claimed and enrollment_turn_claimed.awaiting_conversation is None:
                 retire_satellite_turn(self.hass, enrollment_turn_claimed)
