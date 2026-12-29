@@ -248,9 +248,9 @@ async def test_live_evaluation_rechecks_paired_profiles_before_labelling_and_on_
     assert "shadow_error" not in pending
     profile("revision2")
     assert (await call("status"))["pending"]["shadow_error"]
-    await call("label", actual_user_id=user.id, success=False)
+    await call("label", trial_id=pending["trial_id"], actual_user_id=user.id, success=False)
     profile("revision1")
-    result = await call("label", actual_user_id=user.id)
+    result = await call("label", trial_id=pending["trial_id"], actual_user_id=user.id)
     assert result["trial_count"] == 1
     assert result["shadow_prefixes"]["1.5"]["paired_full"]["trials"] == 1
     profile("revision2")

@@ -172,6 +172,7 @@ async def websocket_evaluation_stop(
 @websocket_api.websocket_command(
     {
         vol.Required("type"): f"{DOMAIN}/evaluation_label",
+        vol.Required("trial_id"): str,
         vol.Required("actual_user_id"): vol.Any(str, None),
     }
 )
@@ -191,18 +192,24 @@ async def websocket_evaluation_label(
         )
         return
     evaluation = get_live_model_evaluation(hass)
+    # Compare after the last await. Another panel may already have labelled
+    # the displayed trial and the next speaker may have finished talking.
     if (evaluation is None or not evaluation.pending
+            or evaluation.pending.get("trial_id") != msg["trial_id"]
             or not matches_scope(evaluation.pending, scope)
             or evaluation.label_pending(actual_user_id) is None):
         connection.send_error(
-            msg["id"], "no_pending_trial", "There is no completed paired trial to label"
+            msg["id"], "no_pending_trial", "This trial is no longer available to label. Refresh evaluation."
         )
         return
     connection.send_result(msg["id"], await _live_status(hass))
 
 
 @websocket_api.websocket_command(
-    {vol.Required("type"): f"{DOMAIN}/evaluation_discard"}
+    {
+        vol.Required("type"): f"{DOMAIN}/evaluation_discard",
+        vol.Required("trial_id"): str,
+    }
 )
 @websocket_api.require_admin
 @websocket_api.async_response
@@ -212,9 +219,11 @@ async def websocket_evaluation_discard(
     msg: dict[str, Any],
 ) -> None:
     evaluation = get_live_model_evaluation(hass)
-    if evaluation is None or not evaluation.discard_pending():
+    if (evaluation is None or not evaluation.pending
+            or evaluation.pending.get("trial_id") != msg["trial_id"]
+            or not evaluation.discard_pending()):
         connection.send_error(
-            msg["id"], "no_pending_trial", "There is no completed trial to discard"
+            msg["id"], "no_pending_trial", "This trial is no longer available to discard. Refresh evaluation."
         )
         return
     connection.send_result(msg["id"], await _live_status(hass))
