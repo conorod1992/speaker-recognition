@@ -403,6 +403,7 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     if (!settings) return `<section class="card">${message}${this._inFlight.has("settings") ?
       t("Loading…") : `<button id="retrySettingsBtn">${t("Retry connection")}</button>`}</section>`;
     return `<div id="settingsCard">
+      <h2 class="visuallyHidden">${t("Settings")}</h2>
       ${message}
       <div class="grid" data-key="services">
         <div class="stack">

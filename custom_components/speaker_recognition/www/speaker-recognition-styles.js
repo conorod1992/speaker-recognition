@@ -35,6 +35,7 @@ export const styles = `
   }
   *, *::before, *::after { box-sizing: border-box; }
   [hidden] { display: none !important; }
+  .visuallyHidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   main {
     width: min(100% - 44px, 1024px);
     margin: 32px auto;

@@ -1788,3 +1788,22 @@ test("a private profile test never stages or promotes a recording and rejects st
   assert.deepEqual(p._status.staged, {});
   assert.ok(el("openRecordingTest"));
 });
+
+test("Settings and the live result preserve heading navigation and polite updates", t => {
+  const { p } = setup(t);
+  p._activate("settings");
+  const headings = [...p.shadowRoot.querySelectorAll("h1, h2, h3")];
+  assert.deepEqual(headings.slice(0, 3).map(el => el.tagName), ["H1", "H2", "H3"]);
+  assert.equal(headings[1].textContent, "Settings");
+  p._status.live_test_result = { session_id: "one", source_confirmed: true, accepted: false };
+  p._activate("recognition");
+  const title = p.shadowRoot.querySelector("#liveResult h2");
+  assert.equal(title.getAttribute("role"), null);
+  assert.equal(title.getAttribute("aria-live"), "polite");
+  assert.equal(title.getAttribute("aria-atomic"), "true");
+  p._status.live_test_result.accepted = true;
+  p._status.live_test_result.user_id = "alice";
+  p._render();
+  assert.equal(p.shadowRoot.querySelector("#liveResult h2"), title);
+  assert.match(title.textContent, /Matched Alice/);
+});

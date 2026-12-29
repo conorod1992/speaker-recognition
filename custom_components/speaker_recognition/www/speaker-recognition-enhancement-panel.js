@@ -146,7 +146,7 @@ class SpeakerRecognitionTestPanel extends BasePanel {
     const muchOverlap = added != null && result.recognition_seconds > 2 * added;
     return `<section class="card" data-key="live-${this._escape(result.session_id)}" id="liveResult">
       <div class="row between heading">
-        <h2 role="status">${status}</h2>
+        <h2 aria-live="polite" aria-atomic="true">${status}</h2>
         ${time ? `<small>${t("Last checked {when}", { when: time })}</small>` : ""}
       </div>
       ${!confirmed ? `<p>${t("A speech-to-text turn arrived. Its room and speaker are unverified.")}</p>` : `
