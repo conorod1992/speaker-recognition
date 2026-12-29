@@ -23,6 +23,7 @@ async def async_process_buffered_stream(
     recognition_wait_seconds: float | None = None,
     on_recognition_timeout: Callable[[], None] | None = None,
     accept_early_return: Callable[[SttResultT], bool] | None = None,
+    accept_final_result: Callable[[SttResultT], bool] | None = None,
 ) -> tuple[SttResultT, RecognitionResultT | None]:
     """Feed STT immediately and recognize at EOF or on an accepted early return.
 
@@ -35,12 +36,14 @@ async def async_process_buffered_stream(
     input reaches EOF. Recognition then runs on the audio the provider read,
     after it returned, if ``accept_early_return`` accepts its result; without
     the callback such an utterance is skipped.
+
+    At EOF recognition can already be in progress. A rejected final result
+    cancels that work without waiting for the speaker budget or its cleanup.
     """
     audio_buffer = bytearray()
     buffer_overflowed = False
     stream_finished = asyncio.Event()
     stream_was_fully_consumed = False
-    early_return_accepted = False
 
     async def buffered_stream() -> AsyncIterable[bytes]:
         nonlocal buffer_overflowed, stream_was_fully_consumed
@@ -63,11 +66,7 @@ async def async_process_buffered_stream(
 
     async def recognize_buffered_audio() -> RecognitionResultT | None:
         await stream_finished.wait()
-        if (
-            not (stream_was_fully_consumed or early_return_accepted)
-            or buffer_overflowed
-            or not audio_buffer
-        ):
+        if buffer_overflowed or not audio_buffer:
             return None
         try:
             return await recognition_handler(bytes(audio_buffer))
@@ -82,44 +81,34 @@ async def async_process_buffered_stream(
     try:
         stt_result = await stt_handler(buffered_stream())
     except BaseException:
-        stream_finished.set()
-        recognition_task.cancel()
-        await asyncio.gather(recognition_task, return_exceptions=True)
+        _discard_recognition(recognition_task)
         raise
-    else:
-        if not stream_was_fully_consumed:
-            # The provider returned without exhausting its input, for example
-            # because it ended the utterance itself. The buffer holds what it
-            # read; recognize it only if the caller accepts the result.
-            early_return_accepted = _accepts_early_return(
-                accept_early_return, stt_result
-            )
-        stream_finished.set()
+    check = accept_final_result if stream_was_fully_consumed else accept_early_return
+    try:
+        accepted = check(stt_result) if check is not None else stream_was_fully_consumed
+    except Exception:
+        _LOGGER.exception("Checking an STT result for recognition failed")
+        accepted = False
+    if not accepted:
+        _discard_recognition(recognition_task)
+        return stt_result, None
+    stream_finished.set()
 
     if recognition_wait_seconds is not None:
         try:
             await asyncio.wait((recognition_task,), timeout=recognition_wait_seconds)
         except asyncio.CancelledError:
-            recognition_task.cancel()
+            _discard_recognition(recognition_task)
             raise
         if not recognition_task.done():
-            recognition_task.cancel()
+            _discard_recognition(recognition_task)
             if on_recognition_timeout is not None:
                 on_recognition_timeout()
             return stt_result, None
     return stt_result, await recognition_task
 
 
-def _accepts_early_return(
-    accept_early_return: Callable[[SttResultT], bool] | None,
-    stt_result: SttResultT,
-) -> bool:
-    """Return whether audio read before an early STT return may be recognized."""
-    if accept_early_return is None:
-        return False
-    try:
-        return bool(accept_early_return(stt_result))
-    except Exception:
-        # The check is supplemental like recognition and must not break STT.
-        _LOGGER.exception("Checking an early STT return for recognition failed")
-        return False
+def _discard_recognition(task: asyncio.Task) -> None:
+    """Observe late completion even if the backend delays cancellation."""
+    task.cancel()
+    task.add_done_callback(lambda done: None if done.cancelled() else done.exception())

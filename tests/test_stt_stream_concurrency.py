@@ -58,6 +58,51 @@ async def test_recognition_overlaps_wrapped_stt_completion() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("final_result", [None, "   "])
+async def test_failed_or_blank_after_eof_returns_before_recognition_cleanup(final_result):
+    module = _load_stream_module()
+    started, cancelled = asyncio.Event(), asyncio.Event()
+    release, finished = asyncio.Event(), asyncio.Event()
+    deadlines = []
+
+    async def stream():
+        yield b"quiet"
+
+    async def transcribe(chunks):
+        assert [chunk async for chunk in chunks] == [b"quiet"]
+        await started.wait()
+        return final_result
+
+    async def recognize(audio):
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled.set()
+            await release.wait()
+            finished.set()
+            return "late match"
+
+    try:
+        result = await asyncio.wait_for(
+            module.async_process_buffered_stream(
+                stream(), transcribe, recognize,
+                recognition_wait_seconds=60,
+                accept_final_result=lambda text: bool((text or "").strip()),
+                on_recognition_timeout=lambda: deadlines.append(True),
+            ),
+            timeout=1,
+        )
+        assert result == (final_result, None)
+        assert not deadlines
+        await asyncio.wait_for(cancelled.wait(), timeout=1)
+        assert not finished.is_set()
+    finally:
+        release.set()
+    await asyncio.wait_for(finished.wait(), timeout=1)
+
+
+@pytest.mark.asyncio
 async def test_recognition_failure_preserves_stt_result() -> None:
     """Unexpected speaker failures cannot break a completed transcription."""
     stream_module = _load_stream_module()

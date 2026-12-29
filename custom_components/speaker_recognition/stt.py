@@ -58,6 +58,10 @@ from .streaming_enhancement import async_enhance_stt_stream
 _LOGGER = logging.getLogger(__name__)
 
 
+def _usable_transcript(result: SpeechResult) -> bool:
+    return result.result == SpeechResultState.SUCCESS and bool((result.text or "").strip())
+
+
 def _get_main_entry(hass: HomeAssistant) -> ConfigEntry | None:
     """Get the main config entry."""
     entries = hass.config_entries.async_entries(DOMAIN)
@@ -397,14 +401,13 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
                 # Providers with their own endpointing (Home Assistant Cloud STT v2)
                 # can return before the input ends. Only pass buffered audio to
                 # recognition or enrollment on a successful early return.
-                accept_early_return=lambda stt_result: (
-                    stt_result.result == SpeechResultState.SUCCESS
-                    and bool((stt_result.text or "").strip())
-                ),
+                accept_early_return=_usable_transcript,
+                accept_final_result=_usable_transcript,
             )
-            if result.result != SpeechResultState.SUCCESS or not (result.text or "").strip():
+            if not _usable_transcript(result):
                 prepared_audio = None
                 recognition_result = None
+                insufficient_speech = False
             elif enrollment_turn_claimed and prepared_audio is not None:
                 try:
                     await async_capture_claimed_satellite_sample(
