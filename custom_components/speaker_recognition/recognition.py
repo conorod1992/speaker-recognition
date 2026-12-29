@@ -137,6 +137,7 @@ class ShadowRecognitionResult:
     margin: float | None
     all_scores: dict[str, float]
     processing_seconds: float
+    profile_signature: str | None = None
 
 
 class SpeakerRecognition:
@@ -1104,6 +1105,19 @@ class SpeakerRecognition:
             return None
         return result
 
+    async def async_evaluation_users(self) -> set[str]:
+        """Only compare complete, current copies of the same versioned roster."""
+        if not self.versioned or not self.shadow_ready:
+            return set()
+        users = await self._eligible_users() & self._enrolled_users
+        if not users <= self._shadow_enrolled_users or any(
+            user not in self._revisions
+            or self._shadow_revisions.get(user) != shadow_revision(self._revisions[user])
+            for user in users
+        ):
+            return set()
+        return users
+
     async def async_shadow_recognize(
         self, audio_data: bytes, sample_rate: int = 16000
     ) -> ShadowRecognitionResult | None:
@@ -1159,6 +1173,7 @@ class SpeakerRecognition:
                 margin=float(margin) if margin is not None else None,
                 all_scores={user: float(score) for user, score in scores.items()},
                 processing_seconds=float(processing_seconds),
+                profile_signature=self.profile_signature(set(scores)) if self.versioned else None,
             )
         except asyncio.TimeoutError:
             _LOGGER.debug(

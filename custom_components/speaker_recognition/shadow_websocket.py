@@ -12,8 +12,9 @@ from homeassistant.core import HomeAssistant
 from .calibration import analyze_engine_comparison
 from .const import CONF_ENTRY_TYPE, DOMAIN, ENTRY_TYPE_MAIN
 from .live_evaluation import get_live_model_evaluation
-from .live_evaluation_analysis import analyze_live_evaluation
+from .live_evaluation_analysis import EvaluationScope, analyze_live_evaluation, matches_scope
 from .recognition import SpeakerRecognition
+from .shadow_evaluation import _main_recognition
 from .telemetry import get_decision_history
 
 
@@ -50,10 +51,29 @@ def _shadow_status(hass: HomeAssistant) -> dict[str, Any]:
     }
 
 
+async def _live_scope(hass: HomeAssistant) -> EvaluationScope:
+    runtime = _main_recognition(hass)
+    if runtime is not None and (users := await runtime.async_evaluation_users()):
+        return EvaluationScope(
+            runtime.engine_id, runtime.shadow_engine_id or "",
+            runtime.profile_signature(users), frozenset(users),
+        )
+    return EvaluationScope("", "", "", frozenset())
+
+
 async def _live_status(hass: HomeAssistant) -> dict[str, Any]:
     evaluation = get_live_model_evaluation(hass)
-    result = await evaluation.async_analysis() if evaluation is not None else analyze_live_evaluation([])
+    scope = await _live_scope(hass)
+    result = await evaluation.async_analysis(scope) if evaluation is not None else analyze_live_evaluation([])
+    if (scope != await _live_scope(hass)
+            or (evaluation and evaluation.status()["saved_trial_count"] != result["saved_trial_count"])):
+        # A profile was replaced or disabled while the analysis worker ran.
+        # The next poll will compute the new scope.
+        result = analyze_live_evaluation([])
+        scope = EvaluationScope("", "", "", frozenset())
     result["shadow_status"] = _shadow_status(hass)
+    result["shadow_status"]["ready"] = bool(scope.users)
+    result["shadow_status"]["configured_users"] = sorted(scope.users)
     if evaluation is None:
         result.update(
             {
@@ -66,6 +86,10 @@ async def _live_status(hass: HomeAssistant) -> dict[str, Any]:
         )
     else:
         result.update(evaluation.status())
+        result["excluded_trial_count"] = result["saved_trial_count"] - result["trial_count"]
+        pending = result["pending"]
+        if pending and not matches_scope(pending, scope):
+            pending.setdefault("shadow_error", "No paired scores for the current profiles. Discard and retry.")
     return result
 
 
@@ -112,8 +136,7 @@ async def websocket_evaluation_start(
     msg: dict[str, Any],
 ) -> None:
     """Arm continuous one-at-a-time live evaluation."""
-    status = _shadow_status(hass)
-    if not status["ready"]:
+    if not (await _live_scope(hass)).users:
         connection.send_error(
             msg["id"],
             "shadow_not_ready",
@@ -161,14 +184,16 @@ async def websocket_evaluation_label(
 ) -> None:
     """Attach independent ground truth to the pending paired turn."""
     actual_user_id = msg["actual_user_id"]
-    configured_users = set(_shadow_status(hass)["configured_users"])
-    if actual_user_id is not None and actual_user_id not in configured_users:
+    scope = await _live_scope(hass)
+    if actual_user_id is not None and actual_user_id not in scope.users:
         connection.send_error(
             msg["id"], "unknown_user", "Ground truth must be an enrolled speaker or unknown"
         )
         return
     evaluation = get_live_model_evaluation(hass)
-    if evaluation is None or evaluation.label_pending(actual_user_id) is None:
+    if (evaluation is None or not evaluation.pending
+            or not matches_scope(evaluation.pending, scope)
+            or evaluation.label_pending(actual_user_id) is None):
         connection.send_error(
             msg["id"], "no_pending_trial", "There is no completed paired trial to label"
         )

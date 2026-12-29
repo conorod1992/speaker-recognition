@@ -12,6 +12,7 @@ from custom_components.speaker_recognition import conversation, diagnostics, stt
 from custom_components.speaker_recognition.const import DOMAIN
 from custom_components.speaker_recognition.correlation import take_correlated_recognition
 from custom_components.speaker_recognition.live_evaluation import LiveModelEvaluation, get_live_model_evaluation
+from custom_components.speaker_recognition.profile_state import shadow_revision
 from custom_components.speaker_recognition.recognition import InsufficientSpeechError
 from custom_components.speaker_recognition.runtime import LiveEvaluationSpeakerRecognition
 from custom_components.speaker_recognition.telemetry import get_decision_history
@@ -175,3 +176,70 @@ async def test_live_trial_uses_exact_sequence_and_prep_overrun(hass):
     evaluation._apply_effective_latency(timing, shadow)
     assert shadow["effective_added_latency_seconds"] == pytest.approx(.02)
     assert shadow["effective_added_latency_upper_bound"] is True
+
+
+async def test_live_evaluation_rechecks_paired_profiles_before_labelling_and_on_poll(
+    hass, hass_ws_client, monkeypatch,
+):
+    """Run a versioned Assist trial through the shadow observer and admin websocket."""
+    assert await async_setup_component(hass, DOMAIN, {})
+    user = await hass.auth.async_create_user("Review test")
+    main = assist._main_entry(hass)
+    main.mock_state(hass, ConfigEntryState.LOADED)
+    runtime = LiveEvaluationSpeakerRecognition(hass, [{"user": user.id}])
+    main.runtime_data = runtime
+    runtime.versioned = runtime._trained = True
+    runtime._enrolled_users = runtime._shadow_enrolled_users = {user.id}
+    runtime._shadow_engine_id = "ecapa_tdnn"
+    speech = assist._stt_entity(hass, main)
+    speech.entity_id = "stt.proxy"
+
+    def profile(revision):
+        runtime._revisions = {user.id: revision}
+        runtime._shadow_revisions = {user.id: shadow_revision(revision)}
+
+    async def backend(path, payload, **kwargs):
+        primary = path == "/recognize"
+        assert payload["profile_revisions"] == (runtime._revisions if primary else runtime._shadow_revisions)
+        return {
+            "user_id": user.id, "candidate_user_id": user.id, "confidence": .95,
+            "all_scores": {user.id: .95}, "similarity": .95, "margin": None,
+            "accepted": True, "processing_seconds": .01,
+            "engine_id": runtime.engine_id if primary else runtime.shadow_engine_id,
+            "acceptance_thresholds": runtime.backend_policy,
+        }
+
+    async def stream():
+        yield bytes(48000)  # 1.5 s, enough for two of the three experimental prefixes.
+
+    client = await hass_ws_client(hass)
+
+    async def call(command, *, success=True, **kwargs):
+        await client.send_json_auto_id({"type": f"{DOMAIN}/evaluation_{command}", **kwargs})
+        reply = await client.receive_json()
+        assert reply["success"] is success, reply
+        return reply.get("result")
+
+    monkeypatch.setattr(runtime, "_async_post", backend)
+    monkeypatch.setattr(stt, "async_get_speech_to_text_entity", lambda *_: assist.ConcurrentSourceSTT())
+    monkeypatch.setattr(stt, "schedule_whisper_analysis", lambda *_: False)
+    profile("revision1")
+    await call("start")
+    await speech.async_process_audio_stream(assist._metadata(), stream())
+    await hass.async_block_till_done()
+    pending = (await call("status"))["pending"]
+    assert set(pending["shadow_prefixes"]) == {"1.0", "1.5"}
+    assert "shadow_error" not in pending
+    profile("revision2")
+    assert (await call("status"))["pending"]["shadow_error"]
+    await call("label", actual_user_id=user.id, success=False)
+    profile("revision1")
+    result = await call("label", actual_user_id=user.id)
+    assert result["trial_count"] == 1
+    assert result["shadow_prefixes"]["1.5"]["paired_full"]["trials"] == 1
+    profile("revision2")
+    stale = await call("status")
+    assert stale["trial_count"] == 0
+    assert stale["excluded_trial_count"] == stale["saved_trial_count"] == 1
+    assert stale["authoritative"] is stale["shadow"] is None
+    assert all(value is None for value in stale["shadow_prefixes"].values())

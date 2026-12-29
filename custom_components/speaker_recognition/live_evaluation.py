@@ -15,7 +15,7 @@ from homeassistant.helpers.storage import Store
 
 from .const import DOMAIN
 from .correlation import RecognitionDiagnostics
-from .live_evaluation_analysis import analyze_live_evaluation
+from .live_evaluation_analysis import EvaluationScope, analyze_live_evaluation
 from .recognition import (
     RecognitionResult,
     ShadowRecognitionResult,
@@ -50,6 +50,8 @@ def _shadow_payload(
 ) -> dict[str, Any]:
     return {
         "engine_id": result.engine_id,
+        "profile_signature": result.profile_signature,
+        "latency_kind": "projected",
         "candidate_user_id": result.candidate_user_id,
         "similarity": result.similarity,
         "margin": result.margin,
@@ -71,6 +73,7 @@ class LiveModelEvaluation:
         self._current: dict[str, Any] | None = None
         self._analysis_revision = 0
         self._analysis_cache: dict[str, Any] | None = None
+        self._analysis_scope: EvaluationScope | None = None
         self._analysis_lock = asyncio.Lock()
 
     async def async_load(self) -> None:
@@ -86,16 +89,18 @@ class LiveModelEvaluation:
         self._analysis_cache = None
         self._store.async_delay_save(lambda: {"records": self._records}, _SAVE_DELAY)
 
-    async def async_analysis(self) -> dict[str, Any]:
+    async def async_analysis(self, scope: EvaluationScope | None = None) -> dict[str, Any]:
         """Coalesce polls and calculate each changed snapshot outside HA's loop."""
         async with self._analysis_lock:
-            while self._analysis_cache is None:
+            while self._analysis_cache is None or self._analysis_scope != scope:
                 revision = self._analysis_revision
+                args = () if scope is None else (scope,)
                 result = await self.hass.async_add_executor_job(
-                    analyze_live_evaluation, deepcopy(self._records)
+                    analyze_live_evaluation, deepcopy(self._records), *args
                 )
                 if revision == self._analysis_revision:
                     self._analysis_cache = result
+                    self._analysis_scope = scope
             return deepcopy(self._analysis_cache)
 
     @property
@@ -189,6 +194,8 @@ class LiveModelEvaluation:
         else:
             current["authoritative"] = {
                 "engine_id": result.engine_id,
+                "profile_signature": result.profile_signature,
+                "latency_kind": "measured",
                 "candidate_user_id": result.candidate_user_id,
                 "similarity": result.similarity,
                 "margin": result.margin,
@@ -209,7 +216,8 @@ class LiveModelEvaluation:
     ) -> bool:
         """Score full and early ECAPA views after Assist without CPU interference."""
         current = self._current
-        if current is None or not current.get("_timing_attached") or current.get("_shadow_started"):
+        if (current is None or not current.get("_timing_attached") or current.get("_shadow_started")
+                or current["_audio_key"] != _audio_key(pcm_audio)):
             return False
         key = current["trial_id"]
         current["_shadow_started"] = True
@@ -432,7 +440,7 @@ class LiveModelEvaluation:
             and self._current is None,
             "scoring": self._current is not None,
             "pending": dict(self.pending) if isinstance(self.pending, dict) else None,
-            "trial_count": len(self._records),
+            "saved_trial_count": len(self._records),
         }
 
 
