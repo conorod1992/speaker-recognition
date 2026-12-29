@@ -12,9 +12,11 @@ def test_satellite_claims_require_unambiguous_listening_origin() -> None:
 
     assert 'hass.states.async_all("assist_satellite")' in enrollment
     assert "if len(listening) != 1:" in enrollment
-    assert 'hass.states.async_all("assist_satellite")' in diagnostics
-    assert "if satellite_id != session.satellite_id:" in diagnostics
-    assert "elif not claimed_match:" in diagnostics
+    assert enrollment.index("if len(matches) == 1:") < enrollment.index("if len(listening) != 1:")
+    assert "if tasks[satellite] is None or tasks[satellite] is owner:" in enrollment
+    assert "satellite_id != session.satellite_id" in diagnostics
+    assert "conversation_checked and satellite_id is None and not verified" in diagnostics
+    assert "discard_live_test_turn(hass, sequence)" in diagnostics
 
 
 def test_release_assets_use_builtin_github_token() -> None:

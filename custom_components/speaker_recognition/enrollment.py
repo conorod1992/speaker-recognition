@@ -800,20 +800,31 @@ def claim_satellite_enrollment_turn(
         if not _current_session(hass, session):
             retire_satellite_turn(hass, session)
     listening = _listening_satellite_ids(hass)
+    candidates = {
+        satellite: sessions[satellite] for satellite in listening
+        if satellite in sessions and sessions[satellite].claimed_utterance_sequence is None
+    }
+    owner = pipeline_task or asyncio.current_task()
+    tasks = {satellite: _satellite_pipeline_task(hass, satellite) for satellite in candidates}
+    matches = [satellite for satellite, task in tasks.items() if task is not None and task is owner]
+    if len(matches) == 1:
+        # A second listening room must not invalidate an exact task binding.
+        session = candidates[matches[0]]
+        session.source_verified = True
+        session.claimed_utterance_sequence = utterance_sequence
+        return session
+
     if len(listening) != 1:
-        # Never leave an ambiguous armed prompt to absorb the next command.
-        for satellite in listening:
-            if (session := sessions.get(satellite)) and session.claimed_utterance_sequence is None:
+        # Retire ambiguous prompts, never a different pipeline's known task.
+        for satellite, session in candidates.items():
+            if tasks[satellite] is None or tasks[satellite] is owner:
                 retire_satellite_turn(hass, session)
         return None
 
-    session = sessions.get(listening[0])
-    if session is None or session.claimed_utterance_sequence is not None:
+    session = candidates.get(listening[0])
+    if session is None or tasks[session.satellite_id] is not None:
         return None
-    task = _satellite_pipeline_task(hass, session.satellite_id)
-    if task is not None and task is not (pipeline_task or asyncio.current_task()):
-        return None  # A browser or a different pipeline is active.
-    session.source_verified = task is not None
+    # No task inspection is available. Conversation must confirm this room.
     session.claimed_utterance_sequence = utterance_sequence
     return session
 

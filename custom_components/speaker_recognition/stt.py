@@ -542,11 +542,14 @@ class SpeakerRecognitionSTTEntity(SpeechToTextEntity):
             # listeners, review history, diagnostics and model evaluation.
             if provider_error is not None:
                 raise provider_error
+            if not _usable_transcript(result):
+                # There is no Conversation step for a failed transcription.
+                # A later typed command on this same task must remain usable.
+                return result
             set_correlated_recognition(correlated, turn)
             # Local intents may run before our Conversation proxy. Once the
             # source is proven, never hand the training transcript to them.
-            if (correlated.enrollment is not None and correlated.enrollment.captured is not None
-                    and _usable_transcript(result)):
+            if correlated.enrollment is not None and correlated.enrollment.captured is not None:
                 return SpeechResult(correlated.enrollment.reply, SpeechResultState.SUCCESS)
             return result
 
