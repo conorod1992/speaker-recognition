@@ -31,6 +31,7 @@ from .const import (
 from .diagnostics import live_test_status, start_live_test
 from .enrollment import (
     async_discard_staged_samples,
+    DraftChangedError,
     ENROLLMENT_PHRASES,
     MIN_ENROLLMENT_SAMPLES,
     async_stage_pcm_sample,
@@ -138,6 +139,27 @@ def _replacement_target(
     return {"index": index, "media_content_id": media_id}, prompt_index
 
 
+def _draft_confirmation(hass, entry, user_id: str, profiles: dict | None = None) -> str:
+    """Bind an action to the original profile and the exact reviewed draft.
+
+    An empty draft authorizes an append or rebuild. Slot zero containing a
+    replacement instead targets one recording and leaves queued clips alone.
+    """
+    runtime = getattr(entry, "runtime_data", None)
+    if profiles is None:
+        rows = entry.options.get(CONF_VOICE_SAMPLES, []) if entry else []
+        profile = next((row for row in rows if isinstance(row, dict) and row.get(CONF_USER) == user_id), None)
+    else:
+        profile = profiles.get(user_id)
+    return fingerprint({
+        "entry": entry.entry_id if entry else None,
+        "user": user_id,
+        "profile": profile,
+        "revision": runtime.revision_token(user_id) if isinstance(runtime, SpeakerRecognition) else None,
+        "draft": staged_samples(hass, user_id),
+    })
+
+
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/status"})
 @websocket_api.require_admin
 @websocket_api.async_response
@@ -198,6 +220,7 @@ async def websocket_status(
     unavailable_drafts = {}
     replacement_drafts = {}
     profile_clips = {}
+    profile_rows = {}
     domain_data = hass.data.setdefault(DOMAIN, {})
     unavailable = domain_data.get("unavailable_recordings", set())
     promoted = pending_promotions(hass)
@@ -224,6 +247,7 @@ async def websocket_status(
     for profile in entry.options.get(CONF_VOICE_SAMPLES, []) if entry else []:
         if not isinstance(profile, dict) or not isinstance(profile.get(CONF_USER), str):
             continue
+        profile_rows[profile[CONF_USER]] = profile
         clips = []
         for index, item in enumerate(profile_recordings(profile)):
             if not isinstance(item, dict) or not isinstance(item.get("media_content_id"), str):
@@ -289,6 +313,10 @@ async def websocket_status(
             "satellites": satellites,
             "enrollment_satellites": enrollment_satellites,
             "staged": staged,
+            "draft_confirmations": {
+                user: _draft_confirmation(hass, entry, user, profile_rows)
+                for user in active | staged.keys()
+            },
             "replacement_drafts": replacement_drafts,
             "profile_clips": profile_clips,
             "enrollment_quality": domain_data.get("enrollment_quality", {}),
@@ -741,6 +769,7 @@ def websocket_start_live_test(
         vol.Required("type"): f"{DOMAIN}/commit_enrollment",
         vol.Optional("replace_backend"): str,
         vol.Optional("promotion_confirmation"): str,
+        vol.Optional("draft_confirmation"): str,
         vol.Required("user_id"): str,
     }
 )
@@ -763,10 +792,13 @@ async def websocket_commit_enrollment(
     # Re-read the entire queue and its labels after the await. The backend still
     # validates the exact audio ultimately submitted, including on legacy drafts.
     user_id = msg["user_id"]
+    draft = _draft_confirmation(hass, entry, user_id)
+    if msg.get("draft_confirmation", draft) != draft:
+        connection.send_error(msg["id"], "profile_changed", "Recordings changed. Refresh before training.")
+        return
     previous_runtime = getattr(entry, "runtime_data", None)
-    before = staged_samples(hass, user_id)
     previous_queue = pending_promotions(hass, user_id)
-    if (previous_queue and not before.get(0, {}).get("replacement")
+    if (previous_queue and not staged_samples(hass, user_id).get(0, {}).get("replacement")
             and previous_runtime is not None and entry.state is ConfigEntryState.LOADED
             and not previous_runtime.supports_required_samples
             and user_id not in hass.data[DOMAIN].get("enrollment_quality", {})
@@ -799,7 +831,7 @@ async def websocket_commit_enrollment(
     promoted = pending_promotions(hass, user_id)
     confirmation = promotion_preview(promoted)["confirmation"] if promoted else ""
     if (entry is not _main_entry(hass) or previous_runtime is not getattr(entry, "runtime_data", None)
-            or before != staged_samples(hass, user_id)
+            or draft != _draft_confirmation(hass, entry, user_id)
             or previous_queue != promoted or msg.get("promotion_confirmation", confirmation) != confirmation):
         connection.send_error(msg["id"], "profile_changed", "Recordings changed. Refresh before training.")
         return
@@ -1105,6 +1137,7 @@ async def websocket_test_sample(
 @websocket_api.websocket_command({
     vol.Required("type"): f"{DOMAIN}/discard_staged_samples",
     vol.Required("user_id"): str,
+    vol.Optional("draft_confirmation"): str,
 })
 @websocket_api.require_admin
 @websocket_api.async_response
@@ -1114,8 +1147,20 @@ async def websocket_discard_staged_samples(hass, connection, msg):
     if any(not waiter.done() for waiter in waiters.values()):
         connection.send_error(msg["id"], "commit_in_progress", "Enrollment is being saved")
         return
+
+    def is_current() -> bool:
+        # A retake may have completed while discard waited for the draft lock.
+        if "draft_confirmation" not in msg:
+            return True
+        return msg["draft_confirmation"] == _draft_confirmation(
+            hass, _main_entry(hass), msg["user_id"]
+        )
+
     try:
-        count = await async_discard_staged_samples(hass, msg["user_id"])
+        count = await async_discard_staged_samples(hass, msg["user_id"], is_current=is_current)
+    except DraftChangedError as err:
+        connection.send_error(msg["id"], "profile_changed", str(err))
+        return
     except (ValueError, OSError) as err:
         connection.send_error(msg["id"], "discard_failed", str(err))
         return

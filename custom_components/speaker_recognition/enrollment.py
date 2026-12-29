@@ -434,10 +434,19 @@ async def async_clear_drafts_locked(hass: HomeAssistant) -> None:
     await async_retry_deletions(hass, "enrollment_draft_store")
 
 
-async def async_discard_staged_samples(hass: HomeAssistant, user_id: str, *, removing: bool = False) -> int:
+class DraftChangedError(ValueError):
+    """A take changed after an administrator reviewed the draft."""
+
+
+async def async_discard_staged_samples(
+    hass: HomeAssistant, user_id: str, *, removing: bool = False,
+    is_current: Callable[[], bool] | None = None,
+) -> int:
     """Discard uncommitted audio for one user without touching active profiles."""
     async with enrollment_draft_lock(hass):
         await _load_drafts(hass)
+        if is_current is not None and not is_current():
+            raise DraftChangedError("Recordings changed. Refresh before discarding.")
         if not removing:
             _check_draft_writable(hass, user_id)
         else:

@@ -374,3 +374,69 @@ async def test_recheck_queue_after_preview_even_when_first_request_was_confirmed
     assert seen == [1, 2]
     assert len(pending_promotions(hass)) == 2
     assert not any(name == "POST /train" for name, _ in backend.requests)
+
+
+@pytest.mark.parametrize("initially_empty", [True, False])
+async def test_stale_commit_cannot_switch_between_replacement_and_append(
+    hass, promotion_environment, initially_empty,
+):
+    alice, _, entry, backend, _, decision, send = promotion_environment
+    before = list(entry.options["voice_samples"])
+    assert (await send("promote_decision", decision_id=decision(actual=alice.id)))["success"]
+    empty = (await send("status"))["result"]
+    staged = await send(
+        "stage_sample", user_id=alice.id, sample_index=0, replacement_index=1,
+        wav_base64=_wav(9),
+    )
+    assert staged["success"]
+    replacement = (await send("status"))["result"]
+    if not initially_empty:
+        discarded = await send(
+            "discard_staged_samples", user_id=alice.id,
+            draft_confirmation=replacement["draft_confirmations"][alice.id],
+        )
+        assert discarded["success"]
+    stale = empty if initially_empty else replacement
+    queue = stale["promotion_previews"][alice.id]["confirmation"]
+    reply = await send(
+        "commit_enrollment", user_id=alice.id, promotion_confirmation=queue,
+        draft_confirmation=stale["draft_confirmations"][alice.id],
+    )
+    assert reply["error"]["code"] == "profile_changed"
+    assert not any(name == "POST /train" for name, _ in backend.requests)
+    assert entry.options["voice_samples"] == before
+    assert bool(staged_samples(hass, alice.id)) is initially_empty
+    assert len(pending_promotions(hass, alice.id)) == 1
+    fresh = (await send("status"))["result"]["draft_confirmations"][alice.id]
+    reply = await send(
+        "commit_enrollment", user_id=alice.id, promotion_confirmation=queue,
+        draft_confirmation=fresh,
+    )
+    assert reply["success"]
+    assert bool(pending_promotions(hass, alice.id)) is initially_empty
+
+
+async def test_draft_confirmation_changes_on_retake_and_profile_revision(hass, promotion_environment):
+    alice, bob, entry, _, _, _, send = promotion_environment
+
+    async def confirmations():
+        return (await send("status"))["result"]["draft_confirmations"]
+
+    await async_stage_pcm_sample(hass, alice.id, 0, bytes([9, 0]) * 16000, 16000)
+    original = await confirmations()
+    latest = await async_stage_pcm_sample(hass, alice.id, 0, bytes([10, 0]) * 16000, 16000)
+    retaken = await confirmations()
+    entry.runtime_data._revisions[alice.id] = "f" * 32
+    changed = await confirmations()
+    assert original[bob.id] == retaken[bob.id] == changed[bob.id]
+    for stale in (original, retaken):
+        reply = await send(
+            "discard_staged_samples", user_id=alice.id, draft_confirmation=stale[alice.id],
+        )
+        assert reply["error"]["code"] == "profile_changed"
+        assert staged_samples(hass, alice.id)[0]["media_content_id"] == latest["media_content_id"]
+    # Inactive drafts still need a working cleanup path.
+    await hass.auth.async_update_user(alice, is_active=False)
+    token = (await confirmations())[alice.id]
+    reply = await send("discard_staged_samples", user_id=alice.id, draft_confirmation=token)
+    assert reply["result"]["discarded"] == 1
