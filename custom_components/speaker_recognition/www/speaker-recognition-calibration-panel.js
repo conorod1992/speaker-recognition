@@ -184,7 +184,7 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
           return;
         }
         const sampleRate = Number(clip.sample_rate || 0);
-        if (!sampleRate || !clip.pcm_base64) throw new Error("The saved clip is invalid");
+        if (!sampleRate || !clip.pcm_base64) throw new Error(this._t("The saved clip is invalid"));
         url = this._reviewWavUrl(this._base64ToBytes(clip.pcm_base64), sampleRate);
         this._releasePlayback(decisionId);
         this._reviewAudioUrls.set(decisionId, url);

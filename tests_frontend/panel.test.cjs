@@ -1488,3 +1488,24 @@ test("review dismissal releases local playback even on a storage error", async t
   assert.equal(audio.hasAttribute("src"), false);
   assert.match(p._historyMessage, /Disk full/);
 });
+
+test("language changes translate panel copy without reparsing names or translating recordings", t => {
+  const { p } = setup(t);
+  const root = p.shadowRoot;
+  const name = "Alice & {n} <img id=unsafe>";
+  p._status.users[0].name = name;
+  p._status.phrases[0] = "Say this exact sentence.";
+  p._hass = { language: "de-AT", states: {} };
+  p._render();
+  assert.equal(root.querySelector("h1").textContent, "Sprecherkennung");
+  assert.deepEqual([...root.querySelectorAll('[role="tab"]')].map(tab => tab.textContent.trim()),
+    ["Stimmen", "Prüfen", "Test", "Optionen"]);
+  assert.ok(root.textContent.includes(name));
+  assert.equal(root.querySelector("#unsafe"), null);
+  assert.ok(root.textContent.includes(p._status.phrases[0]));
+  assert.equal(p._t("Phrase {n} saved as a draft.", { n: 3 }), "Satz 3 als Entwurf gespeichert.");
+  assert.equal(p._t("Fallback {name}", { name }), "Fallback " + name);
+  p.hass = { language: "fr", states: {} };
+  assert.equal(root.querySelector("h1").textContent, "Speaker Recognition");
+  assert.equal(root.getElementById("tab-settings").textContent.trim(), "Settings");
+});
