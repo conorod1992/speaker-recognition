@@ -15,7 +15,7 @@ from .enrollment import (
     async_check_new_take, async_retry_deletions, async_save_recordings,
     enrollment_draft_lock, pending_deletions, prune_take_keys,
 )
-from .profile_state import fingerprint, managed_reference
+from .profile_state import fingerprint, managed_reference, profile_update_busy
 from .telemetry import get_decision_history
 
 MAX_PROMOTED_PER_USER = 6
@@ -195,12 +195,7 @@ async def async_reconcile_promotions(hass, samples) -> None:
 async def async_promote_decision(hass, entry, decision_id: str) -> dict:
     """Copy retained audio after explicit confirmation, without touching the profile."""
     async with promotion_lock(hass), enrollment_draft_lock(hass):
-        if any(
-            not waiter.done()
-            for waiter in hass.data[DOMAIN]
-            .get("enrollment_commit_waiters", {})
-            .values()
-        ):
+        if profile_update_busy(hass.data[DOMAIN]):
             raise ValueError("Training is in progress; try again after it finishes")
         history = get_decision_history(hass)
         record = (
@@ -246,7 +241,10 @@ async def async_promote_decision(hass, entry, decision_id: str) -> dict:
             for item in _items(row)
             if isinstance(item, dict)
         )
-        if total >= MAX_PROMOTED_PER_USER or len(pending) >= MAX_PENDING_PROMOTIONS:
+        # Pending options may still roll back. Only reconciliation may consume
+        # a copy that is temporarily hidden by the provisional configuration.
+        stored = list(hass.data[DOMAIN].get("promoted_samples", []))
+        if total >= MAX_PROMOTED_PER_USER or len(stored) >= MAX_PENDING_PROMOTIONS:
             raise ValueError("The bounded promoted-sample limit has been reached")
         clip = history.review_audio_for_decision(decision_id)
         if clip is None:
@@ -262,6 +260,10 @@ async def async_promote_decision(hass, entry, decision_id: str) -> dict:
             # Recheck after disk I/O: a simultaneous user/profile removal must not
             # leave a new staged recording assigned to an ineligible profile.
             user = await hass.auth.async_get_user(target)
+            if (profile_update_busy(hass.data[DOMAIN])
+                    or getattr(entry, "runtime_data", None) is not runtime
+                    or entry.options.get("voice_samples", []) != samples):
+                raise ValueError("The profile changed during promotion. Refresh and retry.")
             if (
                 not user
                 or not user.is_active
@@ -291,7 +293,7 @@ async def async_promote_decision(hass, entry, decision_id: str) -> dict:
         except (Exception, asyncio.CancelledError):
             await hass.async_add_executor_job(_delete_paths, [path])
             raise
-        await _save(hass, pending + [item], new_path=path)
+        await _save(hass, stored + [item], new_path=path)
         hass.data[DOMAIN].setdefault("pending_take_keys", {})[media_id] = key
         history.mark_promoted(decision_id, target)
         from .enrollment_quality import schedule_quality_analysis
@@ -310,12 +312,7 @@ async def async_discard_promotions(
     hass, user_id: str, *, decision_id: str | None, confirmation: str | None,
 ) -> dict:
     async with promotion_lock(hass):
-        if any(
-            not waiter.done()
-            for waiter in hass.data[DOMAIN]
-            .get("enrollment_commit_waiters", {})
-            .values()
-        ):
+        if profile_update_busy(hass.data[DOMAIN]):
             raise ValueError("Training is in progress")
         rows = list(hass.data[DOMAIN].get("promoted_samples", []))
         pending = pending_promotions(hass, user_id)

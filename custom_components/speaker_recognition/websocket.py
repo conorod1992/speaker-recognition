@@ -766,6 +766,17 @@ async def websocket_commit_enrollment(
     previous_runtime = getattr(entry, "runtime_data", None)
     before = staged_samples(hass, user_id)
     previous_queue = pending_promotions(hass, user_id)
+    if (previous_queue and not before.get(0, {}).get("replacement")
+            and previous_runtime is not None and entry.state is ConfigEntryState.LOADED
+            and not previous_runtime.supports_required_samples
+            and user_id not in hass.data[DOMAIN].get("enrollment_quality", {})
+            and validate_promoted_labels(hass, previous_queue, user_id)):
+        # A reload or discarded draft drops advisory results. Older backends
+        # cannot enforce required positions during training, so retry that
+        # missing check once on explicit submission. Modern ones do it inline.
+        from .enrollment_quality import schedule_quality_analysis
+
+        schedule_quality_analysis(hass, user_id)
     task = hass.data[DOMAIN].get("enrollment_quality_tasks", {}).get(user_id)
     if task and not task.done():
         try:

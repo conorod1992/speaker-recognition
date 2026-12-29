@@ -218,3 +218,77 @@ async def test_commit_rechecks_bytes_changed_since_admission(hass, promotion_env
     assert not any(name == "POST /train" for name, _ in backend.requests)
     assert entry.options["voice_samples"] == before
     assert pending_promotions(hass) == [queued]
+
+
+@pytest.mark.parametrize("required", [False, True])
+async def test_missing_preview_at_reload_checked_once_by_capable_backend(
+    hass, promotion_environment, required
+):
+    alice, _, entry, backend, _, decision, send = promotion_environment
+    assert (await send("promote_decision", decision_id=decision(actual=alice.id)))["success"]
+    await hass.async_block_till_done()
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    runtime = entry.runtime_data
+    runtime.supports_required_samples = required
+    post = runtime._async_post
+    checks = []
+
+    async def verify(path, payload, **kwargs):
+        if path == "/enrollment/quality":
+            checks.append(path)
+            return {"samples": [{"sample_index": 1, "assessment": "insufficient_speech"}]}
+        return await post(path, payload, **kwargs)
+
+    with patch.object(runtime, "_async_post", side_effect=verify):
+        reply = await send("commit_enrollment", user_id=alice.id)
+    training = [payload for name, payload in backend.requests if name == "POST /train"]
+    if required:
+        assert not checks and reply["success"]
+        assert training[0]["transaction"]["required_samples"] == [6]
+    else:
+        assert checks == ["/enrollment/quality"] and not training
+        assert reply["error"]["code"] == "promotion_conflict"
+
+
+async def test_new_promotion_preserves_copy_until_config_is_confirmed(hass, promotion_environment):
+    alice, bob, _, _, _, decision, send = promotion_environment
+    first = decision(actual=alice.id)
+    second = decision(actual=bob.id)
+    assert (await send("promote_decision", decision_id=first))["success"]
+    # Config options hide the first copy while its update is provisional.
+    # A rejected update must leave that existing copy available for retry.
+    with patch("custom_components.speaker_recognition.promotions._committed_ids", return_value={first}):
+        assert not pending_promotions(hass)
+        assert (await send("promote_decision", decision_id=second))["success"]
+    assert [row["decision_id"] for row in pending_promotions(hass)] == [first, second]
+
+
+async def test_recheck_queue_after_preview_even_when_first_request_was_confirmed(
+    hass, promotion_environment,
+):
+    alice, _, entry, backend, _, decision, send = promotion_environment
+    assert (await send("promote_decision", decision_id=decision(actual=alice.id)))["success"]
+    await hass.async_block_till_done()
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    second = decision(actual=alice.id)
+    seen = []
+
+    async def analyze(path, payload, **kwargs):
+        assert path == "/enrollment/quality"
+        count = len(payload["voice_samples"])
+        seen.append(count)
+        if count == 1:
+            from custom_components.speaker_recognition.promotions import async_promote_decision
+
+            await async_promote_decision(hass, entry, second)
+        return {"samples": [
+            {"sample_index": index + 1, "assessment": "good"} for index in range(count)
+        ]}
+
+    with patch.object(entry.runtime_data, "_async_post", side_effect=analyze):
+        preview = (await send("status"))["result"]["promotion_previews"][alice.id]
+        reply = await send("commit_enrollment", user_id=alice.id, promotion_confirmation=preview["confirmation"])
+    assert reply["error"]["code"] == "profile_changed"
+    assert seen == [1, 2]
+    assert len(pending_promotions(hass)) == 2
+    assert not any(name == "POST /train" for name, _ in backend.requests)
