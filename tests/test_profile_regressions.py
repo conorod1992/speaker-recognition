@@ -1,6 +1,7 @@
 """Profile preservation and identity regressions. Backends use temporary storage."""
 from __future__ import annotations
 
+import base64
 import importlib
 from io import BytesIO
 from pathlib import Path
@@ -23,7 +24,8 @@ def backend(tmp_path, monkeypatch):
     def embed(audio):
         if audio.audio_data == "AAA=":
             raise InsufficientSpeechError("synthetic unusable sample")
-        return np.array([0, 1] if audio.audio_data == "AgA=" else [1, 0], dtype=np.float32)
+        pcm = base64.b64decode(audio.audio_data)
+        return np.array([0, 1] if pcm.startswith(b"\x02\x00") else [1, 0], dtype=np.float32)
 
     monkeypatch.setattr(model, "_embed_audio", embed)
     return model
@@ -36,7 +38,13 @@ def ha(monkeypatch):
     return client.SpeakerRecognition, lifecycle
 
 
-def training(users, clips=("AQA=",) * 5):
+def distinct_clips(signal, count):
+    return [base64.b64encode(bytes((signal, 0, i, 0))).decode() for i in range(count)]
+
+
+def training(users, clips=None):
+    if clips is None:
+        clips = distinct_clips(1, 5)
     return TrainingRequest(voice_samples=[
         {"user": u, "audio": {"audio_data": clip}} for u in users for clip in clips
     ])
@@ -48,11 +56,12 @@ def media(users, count=6):
     ]} for u in users]
 
 
-async def wav(_):
+async def wav(media_id):
     data = BytesIO()
     with wave.open(data, "wb") as stream:
         stream.setparams((1, 2, 16000, 0, "NONE", ""))
-        stream.writeframes(b"\x01\x00" * 16000)
+        index = int(media_id.rsplit("-", 1)[1].split(".")[0])
+        stream.writeframes(b"\x01\x00" * 15999 + index.to_bytes(2, "little"))
     return data.getvalue()
 
 
@@ -111,7 +120,7 @@ async def test_lost_ack_does_not_silently_change_active_voice(ha, backend):
 
     async def drop_ack(path, payload, **kwargs):
         if path == "/train":
-            backend.train(training("A", ["AgA="] * 6))
+            backend.train(training("A", distinct_clips(2, 6)))
             raise OSError("response lost after successful commit")
         return await post(path, payload, **kwargs)
 
@@ -133,10 +142,83 @@ def test_damaged_archive_does_not_disable_healthy_profile(backend, tmp_path, con
 
 
 def test_outlier_uses_original_input_number(backend):
-    request = training("A", ["AAA=", "AQA=", "AQA=", "AQA=", "AgA="])
+    request = training("A", ["AAA="] + distinct_clips(1, 3) + ["AgA="])
     preview = backend.enrollment_quality(request)
     assert [s.sample_index for s in preview.samples if s.outlier] == [5]
     assert backend.train(request).outlier_samples["A"] == [5]
+
+
+def test_repeated_takes_do_not_create_a_profile(backend):
+    request = training("A", ["AQA=", "AQ A=", "AQA="])
+    preview = backend.enrollment_quality(request)
+    assert preview.consistency is None
+    assert [sample.duplicate_of for sample in preview.samples] == [None, 1, 1]
+    with pytest.raises(ValueError, match="distinct"):
+        backend.train(request)
+    assert not backend.enrolled_users
+
+
+def test_new_profile_keeps_original_ordinals_without_duplicate_votes(backend):
+    first, second, third = distinct_clips(1, 3)
+    request = versioned(["AAA=", first, first, second, third, "AgA=", second])
+    result = backend.train(request)
+    assert result.duplicate_samples == {"A": [3, 7]}
+    assert result.failed_samples == {"A": [1]}
+    assert result.outlier_samples == {"A": [6]}
+    assert result.accepted_samples == {"A": 3}
+    assert result.rejected_samples == {"A": 4}
+    backend._load_embeddings()
+    assert backend.train(request) == result
+    assert backend._sample_numbers == {"A": (2, 4, 5)}
+    assert len(backend._sample_embeddings["A"]) == 3
+
+
+def test_duplicate_comparison_includes_sample_rate_and_is_per_person(backend):
+    request = training("AB", ["AQA=", "AQA=", "AQA="])
+    for i, sample in enumerate(request.voice_samples):
+        sample.audio.sample_rate = (8000, 16000, 48000)[i % 3]
+    result = backend.train(request)
+    assert result.accepted_samples == {"A": 3, "B": 3}
+
+
+@pytest.mark.parametrize("required", [1, 4])
+def test_required_take_must_be_distinct_in_either_position(backend, required):
+    clips = distinct_clips(1, 3)
+    with pytest.raises(ValueError, match="Replacement"):
+        backend.train(versioned([*clips, clips[0]], required=required))
+    assert not backend.enrolled_users
+
+
+@pytest.mark.parametrize("extra", ["AAA=", "AgA=", distinct_clips(1, 1)[0]])
+def test_explicit_promotions_are_all_required(backend, extra):
+    backend.train(versioned())
+    request = versioned([*distinct_clips(1, 5), extra], op="2", previous="1" * 32)
+    request.transaction.required_samples = [5, 6]
+    with pytest.raises(ValueError, match="required"):
+        backend.train(request)
+    assert backend.profile_revisions == {"A": "1" * 32}
+
+
+@pytest.mark.parametrize("required", [[True], [0], [1, 1], [6], ["1"]])
+def test_required_positions_are_strict_unique_and_in_range(required):
+    payload = versioned().model_dump()
+    payload["transaction"]["required_samples"] = required
+    with pytest.raises(ValidationError):
+        TrainingRequest.model_validate(payload)
+
+
+def test_old_transaction_digest_remains_replayable(backend):
+    import hashlib
+
+    request = versioned()
+    result = backend.train(request)
+    legacy = request.model_dump_json(exclude={"transaction": {"required_samples"}})
+    assert backend._receipts["A"][0] == hashlib.sha256(legacy.encode()).hexdigest()
+    backend._load_embeddings()
+    assert backend.train(request) == result
+    request.transaction.required_samples = [1]
+    with pytest.raises(RevisionConflict):
+        backend.train(request)
 
 
 def test_exact_tie_is_not_an_identity_even_with_margin_disabled(backend):
@@ -169,7 +251,7 @@ def test_legacy_centroid_is_not_a_recorded_sample(backend, tmp_path):
     assert health.sample_data_incomplete and health.sample_count == 0
 
 
-def versioned(clips=("AQA=",) * 5, *, op="1", previous=None, required=None):
+def versioned(clips=None, *, op="1", previous=None, required=None):
     request = training("A", clips)
     request.transaction = ProfileTransaction(
         operation_id=op * 32, expected_revision=previous, required_sample=required
@@ -184,7 +266,7 @@ def test_replay_survives_restart_but_rejects_reuse_and_stale_changes(backend):
     backend._load_embeddings()
     assert backend.train(request) == result
     with pytest.raises(RevisionConflict):
-        backend.train(versioned(["AgA="] * 5))
+        backend.train(versioned(distinct_clips(2, 5)))
     with pytest.raises(RevisionConflict):
         backend.train(versioned(op="2"))
     backend.train(versioned(op="2", previous="1" * 32))
@@ -199,10 +281,10 @@ def test_required_replacement_must_be_used_or_previous_profile_is_unchanged(back
     path = backend._profile_path("A")
     prior = path.read_bytes()
     with pytest.raises(ValueError, match="Replacement"):
-        backend.train(versioned(["AQA="] * 4 + [clip], op="2", previous="1" * 32, required=5))
+        backend.train(versioned(distinct_clips(1, 4) + [clip], op="2", previous="1" * 32, required=5))
     assert path.read_bytes() == prior
     assert backend.profile_revisions == {"A": "1" * 32}
-    result = backend.train(versioned(["AAA="] + ["AQA="] * 4 + ["AgA="],
+    result = backend.train(versioned(["AAA="] + distinct_clips(1, 4) + ["AgA="],
                                      op="3", previous="1" * 32, required=3))
     assert result.failed_samples == {"A": [1]}
     assert result.outlier_samples == {"A": [6]}
@@ -250,7 +332,7 @@ def test_process_death_mid_install_rolls_back_old_and_new_users(backend, tmp_pat
     with monkeypatch.context() as patch:
         patch.setattr(Path, "replace", stop_after_replace)
         with pytest.raises(ProcessStopped):
-            backend.train(training("ABC", ["AgA="] * 5))
+            backend.train(training("ABC", distinct_clips(2, 5)))
     assert (tmp_path / ".speaker-transaction.json").exists()
     backend._load_embeddings()
     backend._load_embeddings()
@@ -304,7 +386,7 @@ async def test_malformed_decisions_never_enrich_context(ha, backend, invalid):
 
 
 def test_profile_health_preserves_sample_numbers_after_reload(backend):
-    backend.train(training("A", ["AAA="] + ["AQA="] * 4 + ["AgA="]))
+    backend.train(training("A", ["AAA="] + distinct_clips(1, 4) + ["AgA="]))
     backend.train(training("B"))
     backend._load_embeddings()
     health = backend.profile_health(backend.profile_snapshot()).profiles[0]

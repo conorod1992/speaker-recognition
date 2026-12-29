@@ -55,7 +55,11 @@ def _audio_input(samples: list[int], sample_rate: int = 16000) -> AudioInput:
 
 
 def _samples(user: str, audio: AudioInput, count: int = 3) -> list[VoiceSample]:
-    return [VoiceSample(user=user, audio=audio) for _ in range(count)]
+    pcm = base64.b64decode(audio.audio_data)
+    return [VoiceSample(user=user, audio=AudioInput(
+        audio_data=base64.b64encode(pcm + index.to_bytes(2, "little")).decode(),
+        sample_rate=audio.sample_rate,
+    )) for index in range(count)]
 
 
 def test_pcm_downmix_preserves_signed_rounding_and_frame_validation():

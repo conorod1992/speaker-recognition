@@ -144,6 +144,19 @@ with all accepted sample embeddings. Retraining one user rebuilds only that
 profile. Legacy single-embedding `.npy` files are loaded for compatibility and
 migrated when that user is retrained.
 
+New or retrained profiles require at least three distinct usable recordings.
+Repeated mono PCM at the same sample rate counts once per person, including
+when calculating outliers and the two strongest example scores. Existing
+profiles remain readable. If a replacement or rebuild lacks three distinct
+usable takes, record fresh samples. A failed replacement leaves the active
+profile intact.
+
+`duplicate_samples` lists excluded one-based positions alongside
+`failed_samples` and `outlier_samples`. When `supports_required_samples` is
+true in `/health`, a transaction may specify `required_samples` with a
+list of one-based positions. If any of those recordings duplicates another
+take or fails quality checks, the entire training request fails.
+
 ## Integration setup
 
 Install the custom integration from this repository separately, restart Home

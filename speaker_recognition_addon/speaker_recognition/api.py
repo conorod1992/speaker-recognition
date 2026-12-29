@@ -226,6 +226,7 @@ def health_check() -> HealthResponse:
         status="healthy" if _WARMUP_STATUS.ready else "degraded",
         profile_protocol=1,
         scoped_diagnostics=True,
+        supports_required_samples=True,
         profiles_busy=not acquired,
         profile_revisions=revisions,
         invalid_profile_count=invalid,

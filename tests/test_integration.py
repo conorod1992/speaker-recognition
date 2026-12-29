@@ -117,20 +117,17 @@ async def test_train_and_recognize_speakers(api_server: str):
         speaker2_audio_data, speaker2_rate = read_audio_file_as_base64(
             speaker2_training_file
         )
-        speaker1_sample = VoiceSample(
-            user="speaker1",
-            audio=AudioInput(
-                audio_data=speaker1_audio_data, sample_rate=speaker1_rate
-            ),
-        )
-        speaker2_sample = VoiceSample(
-            user="speaker2",
-            audio=AudioInput(
-                audio_data=speaker2_audio_data, sample_rate=speaker2_rate
-            ),
-        )
+        def examples(user, encoded, rate):
+            # Exercise the API with different crops of each bundled training
+            # clip. These are synthetic fixtures, not independent utterances.
+            pcm = base64.b64decode(encoded)
+            return [VoiceSample(user=user, audio=AudioInput(
+                audio_data=base64.b64encode(pcm[skip:]).decode(), sample_rate=rate,
+            )) for skip in (0, (rate // 20) * 2, (rate // 10) * 2)]
+
         training_request = TrainingRequest(
-            voice_samples=[speaker1_sample] * 3 + [speaker2_sample] * 3
+            voice_samples=examples("speaker1", speaker1_audio_data, speaker1_rate)
+            + examples("speaker2", speaker2_audio_data, speaker2_rate)
         )
 
         training_result = await client.train(training_request)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from collections import OrderedDict, defaultdict
 import hashlib
 from uuid import uuid4
@@ -401,7 +402,10 @@ class SpeakerRecognizer:
 
         numbers: dict[str, tuple[int, ...]] = {}
         for user, (_, samples) in profiles.items():
-            omitted = set(result.outlier_samples.get(user, []) + result.failed_samples.get(user, [])) if result else set()
+            omitted = set() if result is None else set(
+                result.outlier_samples.get(user, []) + result.failed_samples.get(user, [])
+                + result.duplicate_samples.get(user, [])
+            )
             numbers[user] = tuple(i for i in range(1, len(samples) + len(omitted) + 1) if i not in omitted)
 
         def write(stream: BinaryIO, path: Path) -> None:
@@ -476,17 +480,18 @@ class SpeakerRecognizer:
         )
 
     def _preview_key(self, audio: AudioInput) -> str:
-        return hashlib.sha256(
-            f"{self.engine_id}:{audio.sample_rate}:{audio.audio_data}".encode("ascii")
-        ).hexdigest()
+        """Compare decoded mono PCM, even when base64 padding or whitespace differs."""
+        digest = hashlib.sha256(f"{self.engine_id}:{audio.sample_rate}:".encode())
+        digest.update(base64.b64decode(audio.audio_data))
+        return digest.hexdigest()
 
-    def _staged_embedding(self, audio: AudioInput, *, preview: bool = False) -> NDArray[np.float32]:
+    def _staged_embedding(
+        self, audio: AudioInput, key: str, *, preview: bool = False
+    ) -> NDArray[np.float32]:
         """Reuse only successful preview embeddings, bounded to 48 for 15 minutes.
 
-        Recognition never consults this cache. Normal training without a preview
-        follows the original inference path, including repeated recordings.
+        Recognition never consults this cache.
         """
-        key = self._preview_key(audio)
         now = monotonic()
         for expired in [key for key, (created, _) in self._preview_embeddings.items() if now - created > 900]:
             self._preview_embeddings.pop(expired)
@@ -509,11 +514,17 @@ class SpeakerRecognizer:
         user_id = next(iter(users))
         assessments = []
         embedded = []
+        seen: dict[str, int] = {}
         for index, sample in enumerate(request.voice_samples, 1):
             assessment = EnrollmentSampleQuality(sample_index=index, assessment="insufficient_evidence")
             assessments.append(assessment)
+            key = self._preview_key(sample.audio)
+            if key in seen:
+                assessment.duplicate_of = seen[key]
+                continue
+            seen[key] = index
             try:
-                embedding = self._normalize_embedding(self._staged_embedding(sample.audio, preview=True))
+                embedding = self._normalize_embedding(self._staged_embedding(sample.audio, key, preview=True))
             except InsufficientSpeechError:
                 assessment.assessment = "insufficient_speech"
                 continue
@@ -552,7 +563,11 @@ class SpeakerRecognizer:
         digest = ""
         if transaction:
             user = next(iter(samples_by_user))
-            digest = hashlib.sha256(request.model_dump_json().encode()).hexdigest()
+            # Keep the canonical representation of requests made before
+            # required_samples was introduced, including persisted receipts.
+            serialized = (request.model_dump_json() if transaction.required_samples else
+                          request.model_dump_json(exclude={"transaction": {"required_samples"}}))
+            digest = hashlib.sha256(serialized.encode()).hexdigest()
             current = self._revisions.get(user)
             if current == transaction.operation_id:
                 receipt = self._receipts.get(user)
@@ -563,6 +578,7 @@ class SpeakerRecognizer:
                 raise RevisionConflict("The speaker profile has changed. Refresh before retraining.")
 
         failed_samples: dict[str, list[int]] = {}
+        duplicate_samples: dict[str, list[int]] = {}
         accepted_samples: dict[str, int] = {}
         rejected_samples: dict[str, int] = {}
         profile_consistency: dict[str, float] = {}
@@ -579,9 +595,20 @@ class SpeakerRecognizer:
             embeddings: list[NDArray[np.float32]] = []
             numbers: list[int] = []
             failed_samples[user_id] = []
+            duplicate_samples[user_id] = []
+            seen: dict[str, int] = {}
+            repeated: set[int] = set()
             for sample_number, audio_input in enumerate(audio_inputs, start=1):
                 try:
-                    embedding = self._staged_embedding(audio_input)
+                    key = self._preview_key(audio_input)
+                    if key in seen:
+                        duplicate_samples[user_id].append(sample_number)
+                        # A replacement may occur BEFORE the original clip.
+                        # Require a fresh take in either position.
+                        repeated.update((seen[key], sample_number))
+                        continue
+                    seen[key] = sample_number
+                    embedding = self._staged_embedding(audio_input, key)
                     if request_dimension is not None and embedding.size != request_dimension:
                         raise ValueError("sample embedding dimensions do not match profiles")
                     request_dimension = embedding.size
@@ -612,14 +639,15 @@ class SpeakerRecognizer:
             rejected_samples[user_id] = len(audio_inputs) - len(retained)
             profile_consistency[user_id] = consistency
             outlier_samples[user_id] = [numbers[index - 1] for index in outliers]
-            if transaction and transaction.required_sample in (
-                failed_samples[user_id] + outlier_samples[user_id]
-            ):
+            ineligible = repeated.union(failed_samples[user_id], outlier_samples[user_id])
+            if transaction and transaction.required_sample in ineligible:
                 raise ValueError("Replacement recording was rejected. Record it again.")
+            if transaction and ineligible.intersection(transaction.required_samples):
+                raise ValueError("A required recording was rejected or duplicates another recording.")
 
             if len(retained) < MIN_PROFILE_SAMPLES:
                 raise ValueError(
-                    f"User {user_id} has only {len(retained)} usable non-outlier samples; "
+                    f"User {user_id} has only {len(retained)} distinct usable non-outlier samples; "
                     f"at least {MIN_PROFILE_SAMPLES} are required"
                 )
 
@@ -635,6 +663,7 @@ class SpeakerRecognizer:
             trained_users=sorted(proposed),
             count=len(set(self._reference_embeddings).union(proposed)),
             failed_samples=failed_samples,
+            duplicate_samples=duplicate_samples,
             profile_revisions={
                 user: transaction.operation_id if transaction else uuid4().hex for user in proposed
             },
