@@ -41,6 +41,19 @@ def test_uploaded_wav_rejects_more_than_thirty_seconds() -> None:
         audio.decode_wav(_wav(31))
 
 
+@pytest.mark.parametrize("rate", [7999, 8000, 96000, 96001, 192000])
+def test_new_upload_rate_limits_leave_legacy_media_untouched(rate: int) -> None:
+    audio = _load_audio_module()
+    wave_data = _wav(1, sample_rate=rate)
+    if 8000 <= rate <= 96000:
+        assert audio.decode_wav(wave_data)[1] == rate
+    else:
+        with pytest.raises(audio.EnrollmentSampleRateError):
+            audio.decode_wav(wave_data)
+    assert audio.decode_persisted_training_wav(wave_data)[1] == rate
+    assert audio.prepare_live_pcm(wave_data, 16000, 1)[1] == rate
+
+
 def test_persisted_training_wav_accepts_and_caps_legacy_long_sample() -> None:
     audio = _load_audio_module()
 
