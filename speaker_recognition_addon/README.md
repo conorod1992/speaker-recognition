@@ -63,6 +63,21 @@ Enable or disable HTTP access logging.
 - Default: `true`
 - Type: `bool`
 
+### CPU threads
+
+Leave `cpu_threads` at **0** for the Torch runtime default. An integer
+from 1 through 64 sets the CPU threads per operation across both models.
+Restart the app to change it. The standalone service accepts
+`--cpu-threads` or `CPU_THREADS`. The `cpu_threads` field in `/health`
+reports the configured override, with zero meaning automatic.
+
+On a shared CPU, compare automatic, 1, 2 and 4 with the same requests.
+Check the added Assist delay and missed or timed-out matches with and
+without concurrent transcription and enrollment. From a repository
+checkout, `uv run python scripts/encoder_threads.py` times the bundled
+clips and compares their embeddings and scores. This local benchmark
+cannot establish recognition accuracy or measure whole Assist turns.
+
 ### Option: `embeddings_dir`
 
 Directory where voice embeddings are stored.

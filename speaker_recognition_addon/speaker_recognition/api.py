@@ -232,6 +232,7 @@ def health_check() -> HealthResponse:
         trained=trained,
         enrolled_users=enrolled_users,
         encoder_ready=_WARMUP_STATUS.ready,
+        cpu_threads=config.cpu_threads,
         warmup_seconds=_WARMUP_STATUS.seconds,
         warmup_error=_WARMUP_STATUS.error,
         engine_id=engine_id,

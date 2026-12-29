@@ -8,6 +8,7 @@ from speaker_recognition.const import (
     DEFAULT_ACCESS_LOG,
     DEFAULT_ALLOW_INSECURE_REMOTE,
     DEFAULT_API_TOKEN,
+    DEFAULT_CPU_THREADS,
     DEFAULT_EMBEDDINGS_DIR,
     DEFAULT_ENGINE_ID,
     DEFAULT_HOST,
@@ -16,6 +17,7 @@ from speaker_recognition.const import (
     DEFAULT_PORT,
     DEFAULT_SHADOW_ENGINE,
     MAX_AUDIO_BASE64_CHARS,
+    MAX_CPU_THREADS,
     MAX_SAMPLE_RATE,
     MAX_TRAINING_AUDIO_BYTES,
     MAX_TRAINING_SAMPLES,
@@ -41,6 +43,7 @@ class Config(BaseModel):
     port: int = DEFAULT_PORT
     log_level: str = DEFAULT_LOG_LEVEL
     access_log: bool = DEFAULT_ACCESS_LOG
+    cpu_threads: int = Field(default=DEFAULT_CPU_THREADS, strict=True, ge=0, le=MAX_CPU_THREADS)
     embeddings_directory: str = DEFAULT_EMBEDDINGS_DIR
     model_cache_directory: str = DEFAULT_MODEL_CACHE_DIR
     shadow_engine: str = DEFAULT_SHADOW_ENGINE
@@ -292,6 +295,7 @@ class HealthResponse(BaseModel):
     trained: bool = False
     enrolled_users: list[str] = Field(default_factory=list)
     encoder_ready: bool = False
+    cpu_threads: int = DEFAULT_CPU_THREADS
     warmup_seconds: Optional[float] = None
     warmup_error: Optional[str] = None
     engine_id: str = DEFAULT_ENGINE_ID

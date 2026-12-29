@@ -9,6 +9,7 @@ services:
       # Server configuration
       - HOST=0.0.0.0
       - PORT=8099
+      - CPU_THREADS=${CPU_THREADS:-0}
 
       # Logging configuration
       - LOG_LEVEL=INFO
