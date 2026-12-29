@@ -32,7 +32,7 @@ async def _promotion_environment(hass, tmp_path, hass_ws_client):
         items = []
         for i in range(5):
             item = await async_stage_pcm_sample(
-                hass, user.id, i, b"\x01\x00" * 16000, 16000
+                hass, user.id, i, b"\x01\x00" * (16000 + i), 16000
             )
             items.append({"media_content_id": item["media_content_id"]})
         samples.append({"user": user.id, "samples": items})
@@ -47,11 +47,14 @@ async def _promotion_environment(hass, tmp_path, hass_ws_client):
     client = await hass_ws_client(hass)
     history = get_decision_history(hass)
 
-    def decision(feedback="missed_speaker", actual=None, audio=True):
-        sequence = len(history.recent(200)) + 1
+    sequence = 0
+
+    def decision(feedback="missed_speaker", actual=None, audio=True, pcm=None):
+        nonlocal sequence
+        sequence += 1
         if audio:
             hass.data[DOMAIN].setdefault("utterance_audio", {})[sequence] = (
-                b"\x02\x00" * 16000,
+                pcm if pcm is not None else b"\x02\x00" * (16000 + sequence),
                 16000,
             )
         ident = history.record_event(

@@ -348,7 +348,7 @@ async def test_retake_speaks_the_original_phrase_when_unrecorded_slots_were_skip
     # Slot two is the third phrase because the second phrase was skipped.
     for index in (0, 2, 3, 4, 5):
         await enrollment.async_stage_pcm_sample(
-            hass, alice.id, index, b"\x04\x00" * 16000, 16000,
+            hass, alice.id, index, b"\x04\x00" * (16000 + index), 16000,
         )
     assert (await send("commit_enrollment", user_id=alice.id))["success"]
     status = (await send("status"))["result"]

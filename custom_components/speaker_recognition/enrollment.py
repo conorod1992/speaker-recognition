@@ -19,6 +19,10 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.storage import Store
 
+from .audio import (
+    DuplicateSampleError, decode_persisted_training_wav, read_bounded_wav,
+    take_key, validate_enrollment_pcm,
+)
 from .const import CONF_SAMPLES, CONF_VOICE_SAMPLES, DOMAIN
 from .profile_state import ENROLLMENT_DIRECTORY, managed_recording_name, managed_reference
 
@@ -138,33 +142,118 @@ async def async_setup_enrollment_drafts(hass: HomeAssistant) -> None:
         await _load_drafts(hass)
 
 
-def _unavailable_recordings(hass, media_ids: set[str]) -> set[str]:
-    """Resolve the bounded pending samples off the event loop."""
+def _wav_key(data: bytes) -> tuple[int, bytes]:
+    return take_key(*decode_persisted_training_wav(data))
+
+
+def _inspect_recordings(hass, media_ids: set[str]) -> tuple[set[str], dict]:
+    """Rebuild in-memory take keys, including drafts saved by older versions."""
     missing = set()
+    keys = {}
     for media_id in media_ids:
         try:
             path = _managed_media_path(hass, media_id)
             if path is not None and path.is_file():
+                keys[media_id] = _wav_key(read_bounded_wav(path))
                 continue
-        except (OSError, RuntimeError):
+        except (OSError, RuntimeError, ValueError):
             pass
         missing.add(media_id)
-    return missing
+    return missing, keys
+
+
+def _pending_ids(data: dict) -> set[str]:
+    return {row["media_content_id"] for row in data.get("promoted_samples", [])} | {
+        sample["media_content_id"]
+        for drafts in data.get("enrollment_staged", {}).values()
+        for sample in drafts.values()
+    }
+
+
+def prune_take_keys(hass: HomeAssistant) -> None:
+    """Forget temporary keys when the corresponding drafts or copies leave the queue."""
+    data = _domain_data(hass)
+    keys = data.get("pending_take_keys", {})
+    for media_id in keys.keys() - _pending_ids(data):
+        keys.pop(media_id)
 
 
 async def async_check_pending_recordings(hass: HomeAssistant) -> None:
     """Check media on setup and reload, never on every status poll."""
     data = _domain_data(hass)
-    media_ids = {row["media_content_id"] for row in data.get("promoted_samples", [])}
-    media_ids.update(
-        sample["media_content_id"]
-        for drafts in data.get("enrollment_staged", {}).values()
-        for sample in drafts.values()
-    )
-    data["unavailable_recordings"] = (
-        await hass.async_add_executor_job(_unavailable_recordings, hass, media_ids)
-        if media_ids else set()
-    )
+    media_ids = _pending_ids(data)
+    missing, keys = await hass.async_add_executor_job(_inspect_recordings, hass, media_ids)
+    # A new take can arrive while a backend reload is reading existing files.
+    old = data.get("pending_take_keys", {})
+    data["pending_take_keys"] = {**{k: v for k, v in old.items() if k not in media_ids}, **keys}
+    data["unavailable_recordings"] = missing
+    prune_take_keys(hass)
+
+
+def pending_duplicates(hass, user_id, promoted) -> tuple[list[int], set[str]]:
+    """Return repeated phrase slots and queued decisions in the proposed order."""
+    keys = _domain_data(hass).get("pending_take_keys", {})
+    seen = set()
+
+    def repeated(item):
+        key = keys.get(item["media_content_id"])
+        if key is None:
+            return False
+        if key in seen:
+            return True
+        seen.add(key)
+        return False
+
+    drafts = sorted(staged_samples(hass, user_id).items())
+    slots = [index for index, item in drafts if repeated(item)]
+    decisions = {item["decision_id"] for item in promoted if repeated(item)}
+    return slots, decisions
+
+
+async def async_check_new_take(
+    hass, user_id, pcm_data, sample_rate, *, sample_index=None, replacement=None,
+) -> tuple[int, bytes]:
+    """Check the proposed recording under the draft lock, excluding the slot being retaken."""
+    from .promotions import pending_promotions
+
+    validate_enrollment_pcm(pcm_data, sample_rate)
+    key = await hass.async_add_executor_job(take_key, pcm_data, sample_rate)
+    keys = _domain_data(hass).get("pending_take_keys", {})
+    for index, item in staged_samples(hass, user_id).items():
+        if index != sample_index and keys.get(item["media_content_id"]) == key:
+            raise DuplicateSampleError(f"Same audio as phrase {index + 1}. Record this one again.")
+    for index, item in enumerate(pending_promotions(hass, user_id), 1):
+        if keys.get(item["media_content_id"]) == key:
+            raise DuplicateSampleError(f"Same audio as queued recording {index}. Choose a different take.")
+    if sample_index is not None and replacement is None:
+        # A full set supersedes the active set. Reusing an old take once is fine.
+        return key
+
+    # An append or single replacement keeps the remaining profile recordings.
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        runtime = getattr(entry, "runtime_data", None)
+        if not hasattr(runtime, "_async_read_media"):
+            continue
+        for row in entry.options.get(CONF_VOICE_SAMPLES, []):
+            if row.get("user") != user_id:
+                continue
+            for index, item in enumerate(profile_recordings(row)):
+                if replacement and index == replacement["index"]:
+                    continue
+                if not isinstance(item, dict) or not item.get("media_content_id"):
+                    continue
+                try:
+                    wav = await runtime._async_read_media(item["media_content_id"])
+                    previous = await hass.async_add_executor_job(_wav_key, wav)
+                except (ValueError, OSError):
+                    # Preserve a new draft through temporary media failures.
+                    # Training rechecks all included WAVs before publishing.
+                    continue
+                if previous == key:
+                    raise DuplicateSampleError(
+                        f"Same audio as profile recording {index + 1}. Choose a different take."
+                    )
+    return key
 
 
 def pending_deletions(saved) -> set[str]:
@@ -259,6 +348,7 @@ async def async_consume_committed_drafts(hass: HomeAssistant, profiles: list[dic
                 remaining[user_id] = unused
         if remaining != current:
             await _save_drafts(hass, remaining)
+            prune_take_keys(hass)
         await async_retry_deletions(hass, "enrollment_draft_store")
 
 
@@ -340,6 +430,7 @@ async def async_clear_drafts_locked(hass: HomeAssistant) -> None:
     await _save_drafts(hass, {}, discard=[
         item["media_content_id"] for row in drafts.values() for item in row.values()
     ])
+    prune_take_keys(hass)
     await async_retry_deletions(hass, "enrollment_draft_store")
 
 
@@ -359,6 +450,7 @@ async def async_discard_staged_samples(hass: HomeAssistant, user_id: str, *, rem
             await _save_drafts(
                 hass, staging, discard=[item["media_content_id"] for item in samples.values()]
             )
+            prune_take_keys(hass)
         await async_retry_deletions(hass, "enrollment_draft_store")
         _domain_data(hass).setdefault("enrollment_quality", {}).pop(user_id, None)
         return len(samples)
@@ -508,11 +600,6 @@ async def async_stage_pcm_sample(
     """Persist one enrollment sample and return basic quality metrics."""
     if not 0 <= sample_index < len(ENROLLMENT_PHRASES):
         raise ValueError("Invalid sample index")
-    if sample_rate <= 0 or len(pcm_data) < sample_rate:
-        raise ValueError("Enrollment sample must contain at least 0.5 seconds of audio")
-    if len(pcm_data) > sample_rate * 2 * 30:
-        raise ValueError("Enrollment sample is too long")
-
     async with enrollment_draft_lock(hass):
         await _load_drafts(hass)
         _check_draft_writable(hass, user_id)
@@ -520,6 +607,9 @@ async def async_stage_pcm_sample(
         if staged and any(sample.get("replacement") != replacement for sample in staged.values()):
             raise ValueError("Finish or discard this voice's current draft before starting another")
         previous = staged.get(sample_index)
+        key = await async_check_new_take(
+            hass, user_id, pcm_data, sample_rate, sample_index=sample_index, replacement=replacement,
+        )
 
         absolute_path, media_id = _sample_location(hass, user_id, sample_index)
         await hass.async_add_executor_job(_write_wav, absolute_path, pcm_data, sample_rate)
@@ -545,6 +635,8 @@ async def async_stage_pcm_sample(
             _satellite_sessions(hass).pop(session.satellite_id)
             _completed_satellite_captures(hass)[session.session_id] = time.monotonic()
 
+        _domain_data(hass).setdefault("pending_take_keys", {})[media_id] = key
+        prune_take_keys(hass)
         await async_retry_deletions(hass, "enrollment_draft_store")
 
     # Imported lazily so capture/media primitives remain independently reusable.

@@ -19,7 +19,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from .profile_state import (
     ProfileState, ProfileWriteError, TrainingPending, fingerprint, index_profiles, shadow_revision,
 )
-from .audio import decode_persisted_training_wav, read_bounded_wav
+from .audio import DuplicateSampleError, decode_persisted_training_wav, read_bounded_wav
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -67,17 +67,28 @@ def _valid_scores(candidate, similarity, margin, scores, seconds) -> bool:
     return True
 
 
-def duplicate_positions(samples: list[dict]) -> list[int]:
-    """Warn about exact duplicate PCM without retaining hashes or another copy."""
-    seen: set[tuple[int, str]] = set()
+def duplicate_positions(samples: list[dict], fresh: set[int] | None = None) -> list[int]:
+    """Reject duplicate new takes and retain original ordinals for legacy copies."""
+    seen: dict[tuple[int, str], int] = {}
     duplicates = []
     for index, sample in enumerate(samples, 1):
         audio = sample["audio"]
         key = (audio["sample_rate"], audio["audio_data"])
         if key in seen:
+            if fresh and (index in fresh or seen[key] in fresh):
+                raise DuplicateSampleError(
+                    f"Recordings {seen[key]} and {index} have the same audio. Choose a different take."
+                )
             duplicates.append(index)
-        seen.add(key)
+        else:
+            seen[key] = index
     return duplicates
+
+
+def _recording_ids(row: dict) -> list[str]:
+    items = row.get("samples", [])
+    return [item["media_content_id"] for item in (items if isinstance(items, list) else [items])
+            if isinstance(item, dict) and isinstance(item.get("media_content_id"), str)]
 
 
 class ProfileTooLarge(ValueError):
@@ -156,6 +167,7 @@ class SpeakerRecognition:
         self._shadow_revisions: dict[str, str] = {}
         self.versioned = False
         self.scoped_diagnostics = False
+        self.supports_required_samples = False
         self.on_revision_conflict: Callable[[], None] | None = None
         self.engine_id = DEFAULT_ENGINE_ID
         self.backend_policy = {"min_similarity": 0.55, "min_margin": 0.05}
@@ -374,7 +386,7 @@ class SpeakerRecognition:
         trained_user_set = set(trained_users)
         if not expected_users.issubset(trained_user_set):
             raise ValueError("Speaker Recognition app did not train all requested users")
-        for field in ("rejected_samples", "outlier_samples", "failed_samples"):
+        for field in ("rejected_samples", "outlier_samples", "failed_samples", "duplicate_samples"):
             if not isinstance(response.get(field, {}), dict):
                 raise ValueError("Invalid training diagnostics")
         for user_id in expected_users:
@@ -385,7 +397,7 @@ class SpeakerRecognition:
             if (type(rejected) is not int or rejected < 0
                     or accepted + rejected > MAX_TRAINING_SAMPLES):
                 raise ValueError("Invalid sample counts")
-            for field in ("outlier_samples", "failed_samples"):
+            for field in ("outlier_samples", "failed_samples", "duplicate_samples"):
                 positions = response.get(field, {}).get(user_id, [])
                 if not isinstance(positions, list) or not all(
                     type(pos) is int and 1 <= pos <= accepted + rejected for pos in positions
@@ -540,6 +552,7 @@ class SpeakerRecognition:
                 raise ValueError("Unsupported profile transaction protocol")
             self.versioned = protocol == 1
             self.scoped_diagnostics = self.versioned and response.get("scoped_diagnostics") is True
+            self.supports_required_samples = self.versioned and response.get("supports_required_samples") is True
             self.engine_id = response.get("engine_id", DEFAULT_ENGINE_ID)
             defaults = response.get("acceptance_thresholds", self.backend_policy)
             if (not isinstance(self.engine_id, str) or not self.engine_id
@@ -653,7 +666,17 @@ class SpeakerRecognition:
             samples, expected = await self._async_training_payload({user})
             if not samples:
                 raise ValueError("No recordings")
-            duplicates = await self.hass.async_add_executor_job(duplicate_positions, samples)
+            # Recheck the actual bytes after media resolution. A source may be
+            # edited after staging, or a retained WAV may have been offline then.
+            fresh = set(operation.get("required_samples", []))
+            if operation.get("required_sample"):
+                fresh.add(operation["required_sample"])
+            if state.requested_user == user:
+                retained = set(_recording_ids(current.get("row", {})))
+                fresh.update(i for i, media in enumerate(_recording_ids(row), 1) if media not in retained)
+            duplicates = await self.hass.async_add_executor_job(duplicate_positions, samples, fresh)
+            if operation.get("required_samples") and not self.supports_required_samples:
+                raise ValueError("Update the backend to validate all queued recordings.")
             payload: dict[str, Any] = {"voice_samples": samples}
             if self.versioned:
                 payload["transaction"] = state.transaction(user)
@@ -700,12 +723,16 @@ class SpeakerRecognition:
                     self.conflicts.add(user)
                 if not sent or status in (400, 422):
                     self.training_error = "Check that every WAV is readable and at least three recordings contain clear, consistent speech."
-                if isinstance(error, ProfileTooLarge):
+                if isinstance(error, (ProfileTooLarge, DuplicateSampleError)):
                     self.training_error = str(error)
                 elif isinstance(error, ProfileWriteError):
                     self.training_error = "Could not save the profile update. Check Home Assistant storage and retry."
+                elif operation.get("required_samples") and not self.supports_required_samples:
+                    self.training_error = "Update the backend to validate all queued recordings."
                 if operation.get("required_sample") and status == 400:
                     self.training_error = "The replacement was rejected. Record it again. The original is unchanged."
+                if operation.get("required_samples") and status == 400:
+                    self.training_error = "A training recording was rejected. Review the queued clips. The original profile is unchanged."
                 state.pending.pop(user, None)
                 await state.save()
                 _LOGGER.warning("Profile update rejected (%s)", type(error).__name__)

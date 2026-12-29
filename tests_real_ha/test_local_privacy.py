@@ -89,7 +89,7 @@ async def test_cleanup_survives_reload_and_protects_active_samples(
     evaluation._records.append({"actual_user_id": "alice"})
     evaluation._schedule_save()
     for i in range(2):
-        await async_stage_pcm_sample(hass, "alice", i, b"\x01\x00" * 16000, 16000)
+        await async_stage_pcm_sample(hass, "alice", i, b"\x01\x00" * (16000 + i), 16000)
     active = staged_samples(hass, "alice")[0]["media_content_id"]
     original = active
     if source == "nested":
