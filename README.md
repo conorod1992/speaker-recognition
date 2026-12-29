@@ -145,8 +145,8 @@ Replace `192.168.1.100` with the IP address of your Home Assistant system.
 
 Open **Speaker Recognition** in the Home Assistant sidebar as an administrator.
 The panel follows the Home Assistant theme. Its main controls support English
-and German.
-Enrollment prompts keep their original wording.
+and German. The panel and the configuration flow share the same English
+enrollment phrases.
 
 | Where | What you can do |
 | --- | --- |
@@ -173,7 +173,7 @@ Enrollment prompts keep their original wording.
    phrase is optional. Repeated audio at the same sample rate does not count
    twice, even if the WAV container differs.
 5. Choose **Create profile**. After training, try **Test this voice on a
-   satellite** with a fresh request.
+   satellite** with a fresh request or **Test a recording** with a new take.
 
 ### Browser microphone enrollment
 
@@ -1041,7 +1041,12 @@ host: "0.0.0.0"
 port: 8099
 log_level: "info"
 access_log: true
+cpu_threads: 0
 embeddings_dir: "/share/speaker_recognition/embeddings"
+model_cache_dir: "/share/speaker_recognition/models"
+shadow_engine: "none"
+api_token: ""
+allow_insecure_remote: false
 ```
 
 For standalone installations, the backend also supports the following
@@ -1053,9 +1058,17 @@ environment variables:
 | `PORT` | API port | `8099` |
 | `LOG_LEVEL` | Logging level | `info` |
 | `ACCESS_LOG` | Enable HTTP access logging | `true` |
+| `CPU_THREADS` | Torch threads per operation, 1–64 or 0 for automatic | `0` |
 | `EMBEDDINGS_DIR` | Voice-profile storage directory | `./embeddings` |
+| `MODEL_CACHE_DIR` | Cache for optional model files | `./models` |
+| `SHADOW_ENGINE` | Optional [comparison engine](docs/ecapa-shadow-evaluation.md) | `none` |
 | `API_TOKEN` | Bearer token for non-local API clients | empty |
 | `ALLOW_INSECURE_REMOTE` | Permit unauthenticated non-local clients | `false` |
+
+Restart the service after changing the thread count. Compare the default
+with one or two threads on your own hardware before choosing an override.
+See [CPU thread tuning](speaker_recognition_addon/README.md#cpu-threads) for
+the benchmark and the checks to make while Assist is in use.
 
 ---
 
