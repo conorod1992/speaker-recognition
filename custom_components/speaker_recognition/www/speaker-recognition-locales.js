@@ -177,7 +177,6 @@ const de = {
   "Removing voice profile…": "Stimmprofil wird entfernt…",
   "Checking removal status…": "Entfernung wird geprüft…",
   "Record a phrase first, then test it against active voices.": "Nehmen Sie zuerst einen Satz auf und vergleichen Sie ihn dann mit den aktiven Stimmen.",
-  "No trained voice profile is available yet.": "Es ist noch kein trainiertes Stimmprofil verfügbar.",
   "No confident voice match was found.": "Keine ausreichend ähnliche Stimme gefunden.",
   "Transcription failed. Check the speech-to-text provider and try again.": "Transkription fehlgeschlagen. Prüfen Sie den STT-Anbieter und versuchen Sie es erneut.",
   "Could not confirm the source. Check the Conversation proxy, then try the chosen satellite again.": "Quelle nicht bestätigt. Prüfen Sie den Konversations-Proxy und testen Sie den gewählten Satelliten erneut.",
@@ -494,6 +493,16 @@ const de = {
   "Tied scores cannot identify a speaker.": "Bei Gleichstand ist keine Zuordnung möglich.",
   "Both proxies responded. Assist kept the signed-in user. Test from a satellite without a signed-in user to verify voice identity.": "Beide Proxys haben geantwortet. Assist hat den angemeldeten Benutzer beibehalten. Testen Sie die Zuordnung mit einem Satelliten ohne angemeldeten Benutzer.",
   "Voice profiles have changed since the last test. Test the updated voices on the satellite.": "Die Stimmprofile haben sich seit dem letzten Test geändert. Testen Sie die aktualisierten Stimmen am Satelliten.",
+  "The active voices changed. Test this recording again.": "Die aktiven Stimmen haben sich geändert. Teste diese Aufnahme erneut.",
+  "WAV loaded. Ready to test.": "WAV geladen. Bereit für den Test.",
+  "Matched {name} instead of {expected}.": "{name} statt {expected} erkannt.",
+  "Test recording": "Testaufnahme",
+  "A small bird landed on the windowsill this morning.": "Heute Morgen landete ein kleiner Vogel auf der Fensterbank.",
+  "Compare a fresh recording with active voices. This test leaves profiles, drafts and review history unchanged.": "Vergleiche eine neue Aufnahme mit den aktiven Stimmen. Profile, Entwürfe und Prüfverlauf bleiben bei diesem Test unverändert.",
+  "End test and discard recording": "Test beenden und Aufnahme verwerfen",
+  "Test a recording": "Aufnahme testen",
+  "Change file": "Datei wechseln",
+  "Close test": "Test schließen",
 };
 
 export function translate(language, pattern, values = {}) {

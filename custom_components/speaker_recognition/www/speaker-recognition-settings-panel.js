@@ -474,7 +474,8 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
       if (generation === this._recordingGeneration) {
         this._clearLocalRecording();
         this._replacementIndex = null;
-        this._editing = false;
+        this._testOnly = this._editing = false;
+        this._notify("");
       }
       this._settingsTone = "good";
       this._settingsMessage = this._t("Local history and drafts deleted. Review recording is off.");

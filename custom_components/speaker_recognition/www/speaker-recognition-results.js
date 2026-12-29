@@ -21,8 +21,12 @@ export function reasonFor(item) {
   return item.recognition_status === "unavailable" ? "unavailable" : "";
 }
 
+export function reasonText(p, reason, advice = false) {
+  return p._t((reasons[reason] || reasons.unavailable)[advice ? 1 : 0]);
+}
+
 export function reasonLabel(p, reason, advice = false) {
-  return p._label((reasons[reason] || reasons.unavailable)[advice ? 1 : 0]);
+  return p._escape(reasonText(p, reason, advice));
 }
 
 function matched(item) {

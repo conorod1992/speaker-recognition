@@ -100,6 +100,9 @@ function fixture() {
         status.backend_profiles.push("alice");
         status.staged = {};
         return { committed: true, samples: 5 };
+      case "test_sample":
+        return { available: true, accepted: true, candidate_user_id: "ben", user_id: "ben",
+          similarity: .84, all_scores: { ben: .84 }, backend_thresholds: policy, embedding_seconds: .034 };
       case "start_live_test":
         status.live_test_result = {
           ...decisions[0], session_id: "check", source_confirmed: true, user_id: "alice", candidate_user_id: "alice",
@@ -243,6 +246,35 @@ test("record across tabs, finish a profile and verify the selected voice in Test
   await el("#liveResult").waitFor();
   assert.match(await el("#liveResult").innerText(), /Matched Alice[\s\S]*Assist used Alice[\s\S]*12 ms added/);
   await shot("live-test");
+});
+
+test("an active voice without a satellite can check a WAV without starting a draft", async t => {
+  const { page, calls, status, shot } = await openPanel(t, 390, { dark: true });
+  const el = selector => page.locator(selector);
+  status.satellites = status.enrollment_satellites = [];
+  await el("#refreshBtn").click();
+  await el('[data-user="ben"]').click();
+  await el("#openRecordingTest").click();
+  assert.equal(await el("#testTrainedVoice, #useBtn, [data-source=sat]").count(), 0);
+  await el('[data-source="file"]').click();
+  await el("#importEnrollmentWav").setInputFiles(join(__dirname, "../example_data/speaker1_2.wav"));
+  await el("#testBtn").click();
+  await el("#voiceNotice").filter({ hasText: "Recognised as Ben" }).waitFor();
+  await el("#voiceTask .decisionDiagnostics > summary").click();
+  const result = await el("#voiceTask").innerText();
+  assert.match(result, /Minimum 0.550/);
+  assert.match(result, /Embedding[\s\S]*34 ms/);
+  assert.doesNotMatch(result, /Lead over runner-up/);
+  assert.equal(await el("#useBtn").count(), 0);
+  await checkWidth(page);
+  await shot("recording-test");
+  await el("#endRecordingTest").click();
+  assert.ok(await el("#openRecordingTest:focus").count());
+  await el("#newDraftBtn").click();
+  assert.equal(await el("#playBtn, #testBtn, #useBtn").count(), 0);
+  assert.equal(calls.filter(msg => msg.type.endsWith("/test_sample")).length, 1);
+  assert.equal(calls.filter(msg => msg.type.endsWith("/stage_sample")).length, 0);
+  assert.deepEqual(status.staged, { alice: [0, 1, 2] });
 });
 
 test("review playback, keyboard focus, feedback and settings stay attached to their own rows", async t => {

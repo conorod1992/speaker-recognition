@@ -135,6 +135,7 @@ export const styles = `
   .tag { padding: 4px 10px; font-weight: 550; font-size: 13px; background: var(--tint); color: var(--accent); border-radius: 8px; }
   .tag.quiet { color: var(--sub); background: var(--quiet); }
   .source { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); background: var(--quiet); border-radius: 12px; padding: 4px; margin: 18px 0; }
+  .source.testSources { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .source button { font-size: 14px; background: none; border: 0; color: var(--sub); padding: 8px; gap: 7px; }
   .source button[aria-pressed="true"] { color: var(--ink); background: var(--card); box-shadow: 0 1px 4px #11293520; border-radius: 9px; }
   .prompt { overflow: hidden; padding: 25px 24px 12px; border-radius: 15px; background: var(--tint); text-align: center; }

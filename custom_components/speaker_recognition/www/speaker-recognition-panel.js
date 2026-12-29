@@ -1,5 +1,6 @@
 import { icon, updateView } from "./speaker-recognition-view.js";
 import { styles } from "./speaker-recognition-styles.js";
+import { reasonText } from "./speaker-recognition-results.js";
 import { translate } from "./speaker-recognition-locales.js";
 import { renderVoices, waveform } from "./speaker-recognition-voices.js";
 
@@ -39,6 +40,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
     this._recordingStopTimer = null;
     this._panelSection = "enrollment";
     this._source = "mic";
+    this._testOnly = false;
     this._editing = false;
     this._recordWhenReady = false;
     this._messageTone = "";
@@ -101,6 +103,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
     this._lastWav = null;
     this._takeConfirmation = null;
     this._takeWave = null;
+    this._voiceTestResult = null;
   }
 
   _t(message, values) {
@@ -172,7 +175,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
         this._clearLocalRecording();
         this._replacementIndex = null;
         this._userId = "";
-        this._editing = false;
+        this._testOnly = this._editing = false;
         this._recordWhenReady = false;
       }
       if (!this._userId && this._status.users.length) {
@@ -188,7 +191,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
       if (changed && this._replacementIndex !== replacement) {
         this._replacementIndex = replacement;
         this._sampleIndex = replacement == null ? this._nextIncompleteSample() : 0;
-        this._editing = this._recordWhenReady = false;
+        this._testOnly = this._editing = this._recordWhenReady = false;
         this._clearLocalRecording();
       }
       const enrollmentSatellites = this._status.enrollment_satellites || this._status.satellites || [];
@@ -203,6 +206,10 @@ class SpeakerRecognitionPanel extends HTMLElement {
       if (this._sampleIndex && this._sampleIndex >= this._status.phrases.length) {
         this._clearLocalRecording();
         this._sampleIndex = this._nextIncompleteSample(-1);
+      }
+      if (this._voiceTestResult && before?.profile_signature !== status.profile_signature) {
+        this._voiceTestResult = null;
+        this._notify(this._t("The active voices changed. Test this recording again."));
       }
       this._onStatus(before, silent);
       if (!silent && !before) this._notify("");
@@ -249,7 +256,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
     }
     this._notify("");
     this._clearLocalRecording();
-    this._editing = false;
+    this._testOnly = this._editing = false;
     this._recordWhenReady = false;
     this._userId = user;
     this._replacementIndex = this._status.replacement_drafts?.[user] ?? null;
@@ -266,7 +273,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
     this._clearLocalRecording();
     this._replacementIndex = index;
     this._sampleIndex = index == null ? this._nextIncompleteSample() : 0;
-    this._editing = false;
+    this._testOnly = this._editing = false;
     this._recordWhenReady = false;
     this._render();
     this.shadowRoot.getElementById("voiceTask")?.scrollIntoView?.({ block: "nearest" });
@@ -528,7 +535,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
       const wav = await file.arrayBuffer();
       if (!this.isConnected || generation !== this._recordingGeneration) return;
       this._lastWav = new Uint8Array(wav);
-      this._notify(this._t("WAV loaded. Play it back before saving."));
+      this._notify(this._t(this._testOnly ? "WAV loaded. Ready to test." : "WAV loaded. Play it back before saving."));
     } catch (err) {
       if (!this.isConnected || generation !== this._recordingGeneration) return;
       this._notify(this._errorText(err), "warning");
@@ -537,7 +544,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
   }
 
   async _useRecording() {
-    if (this._locked() || !this._lastWav || !this._userId) return;
+    if (this._testOnly || this._locked() || !this._lastWav || !this._userId) return;
     const snapshot = this._draftSnapshot();
     if (this._takeConfirmation && snapshot.draft_confirmation !== this._takeConfirmation &&
         !window.confirm(this._t("The draft changed while you were recording. Save this take over the current one?"))) return;
@@ -577,7 +584,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
 
   async _startSatellite() {
     this._qualityPollAttempts = 0;
-    if (!this._userId || !this._satelliteId || this._locked()) return;
+    if (this._testOnly || !this._userId || !this._satelliteId || this._locked()) return;
     this._clearLocalRecording();
     this._busy = true;
     this._notify(this._t("The selected satellite will read the phrase, then listen for your reply…"));
@@ -754,7 +761,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
   }
 
   async _commitEnrollment() {
-    if (this._locked() || this._lastWav || !this._userId || this._trainingBlocked()) return;
+    if (this._testOnly || this._locked() || this._lastWav || !this._userId || this._trainingBlocked()) return;
     const user = this._userId;
     const index = this._replacementIndex;
     const confirm = this._status.profile_conflicts?.[user];
@@ -845,33 +852,53 @@ class SpeakerRecognitionPanel extends HTMLElement {
     return this._t("Unknown HA user ({id})", { id: value.length <= 12 ? value : `${value.slice(0, 6)}…${value.slice(-4)}` });
   }
 
+  _recordingTest(enabled) {
+    if (this._locked() || (enabled && this._voiceState(this._userId) !== "active")) return;
+    this._clearLocalRecording();
+    this._testOnly = enabled;
+    this._editing = false;
+    if (enabled) this._source = this._canUseMicrophone() ? "mic" : "file";
+    this._notify("");
+    this._render();
+    this.shadowRoot.querySelector(enabled ? "#recorder [aria-pressed=true]" : "#openRecordingTest")?.focus();
+  }
+
   async _testProfile() {
-    if (this._busy || this._recordingPending || this._recording || this._trainingBlocked()) return;
+    if (this._locked() || this._trainingBlocked()) return;
     if (!this._lastWav) {
       this._notify(this._t("Record a phrase first, then test it against active voices."));
       this._render();
       return;
     }
+    const generation = this._recordingGeneration;
+    const signature = this._status.profile_signature;
+    this._voiceTestResult = null;
     this._busy = true;
+    this._notify(this._t("Checking this recording…"));
     this._render();
     try {
       const result = await this._call({
         type: "speaker_recognition/test_sample",
         wav_base64: this._bytesToBase64(this._lastWav),
       });
+      if (generation !== this._recordingGeneration) return;
       if (!result.available) {
-        this._notify(this._t("No trained voice profile is available yet."));
+        const reason = result.recognition_reason;
+        this._notify(reasonText(this, reason) + ". " + reasonText(this, reason, true), "warning");
+      } else if (signature !== this._status.profile_signature ||
+          (signature && result.profile_signature && result.profile_signature !== signature)) {
+        this._notify(this._t("The active voices changed. Test this recording again."), "warning");
       } else {
-        const candidate = result.candidate_user_id
-          ? this._userName(result.candidate_user_id)
-          : this._t("Unknown");
-        this._messageTone = result.accepted ? "good" : "";
-        this._message = result.accepted
-          ? this._t("Recognised as {name}.", { name: candidate })
-          : this._t("No confident voice match was found.");
+        this._voiceTestResult = result;
+        const id = result.candidate_user_id || result.user_id;
+        const name = id ? this._userName(id) : this._t("Unknown");
+        if (!result.accepted) this._notify(this._t("No confident voice match was found."));
+        else if (this._testOnly && id !== this._userId) {
+          this._notify(this._t("Matched {name} instead of {expected}.", { name, expected: this._userName(this._userId) }), "warning");
+        } else this._notify(this._t("Recognised as {name}.", { name }), "good");
       }
     } catch (err) {
-      this._notify(this._errorText(err), "warning");
+      if (generation === this._recordingGeneration) this._notify(this._errorText(err), "warning");
     } finally {
       this._busy = false;
       this._render();
@@ -993,7 +1020,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
     if (!this._recording && !this._recordingPending && !this._satelliteCapture) return "";
     const satellite = Boolean(this._satelliteCapture);
     const label = satellite ? "Listening on satellite" : this._recording ? "Recording" : "Waiting for permission";
-    const which = this._replacementIndex == null ? t("Phrase {n}", { n: this._sampleIndex + 1 })
+    const which = this._testOnly ? t("Test recording") : this._replacementIndex == null ? t("Phrase {n}", { n: this._sampleIndex + 1 })
       : t("Recording {n}", { n: this._replacementIndex + 1 });
     return `<div class="row between">
       <div class="grow">
@@ -1114,6 +1141,8 @@ class SpeakerRecognitionPanel extends HTMLElement {
       e.target.value = "";
     };
     on("chooseFile", () => $("importEnrollmentWav").click());
+    on("openRecordingTest", () => this._recordingTest(true));
+    on("endRecordingTest", () => this._recordingTest(false));
     on("newDraftBtn", () => { this._editing = true; this._notify(""); this._render(); });
     on("closeDraftBtn", () => {
       if (!this._confirmRetake()) return;

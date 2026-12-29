@@ -265,10 +265,15 @@ referenced by an active profile.
 
 ## Test an unsaved take
 
-Choose **Test against active voices** after recording or importing a sample.
-The test compares it with the active profiles and leaves drafts and live
-evaluation trials unchanged. Use a fresh recording to check how well an
-existing profile performs.
+Open an active profile in **Voices** and select **Test a recording**. Record
+a fresh sentence or import a WAV, then choose **Test against active voices**.
+Expand **Why this result?** to see how the recording scored and which
+thresholds applied. End the test to discard the recording.
+
+The same test is available when previewing an unsaved enrollment take.
+Testing does not stage the audio, run an Assist command, add a review or
+consume a live evaluation trial. Use a recording outside the training set
+to check how well a profile performs.
 
 The first recognition after the backend starts can be slower while the
 recognition engine becomes warm. Later recognitions are normally faster.

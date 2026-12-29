@@ -1,3 +1,4 @@
+import { renderDetails } from "./speaker-recognition-results.js";
 import { icon } from "./speaker-recognition-view.js";
 
 // The idle motif is decorative. Capture and playback use the actual microphone
@@ -157,7 +158,8 @@ function recorder(p, prompt, replacing) {
   const t = p._label.bind(p);
   const s = p._status;
   const disabled = p._locked() ? "disabled" : "";
-  const sources = [["mic", "This device"], ["sat", "Satellite"], ["file", "WAV file"]];
+  const sources = p._testOnly ? [["mic", "This device"], ["file", "WAV file"]]
+    : [["mic", "This device"], ["sat", "Satellite"], ["file", "WAV file"]];
   const satellites = s.enrollment_satellites || s.satellites || [];
   const selected = satellites.find(item => item.entity_id === p._satelliteId);
   let controls;
@@ -165,11 +167,11 @@ function recorder(p, prompt, replacing) {
     controls = `${p._sampleNote ? `<p class="warning">${p._escape(p._sampleNote)}</p>` : ""}
       <div class="row action" id="takePreview">
         <button id="playBtn" ${disabled}>${icon("play")}${t("Play")}</button>
-        <button id="retakeBtn" ${disabled}>${t("Retake")}</button>
-        <button id="useBtn" class="primary" ${disabled}>${t("Use this take")}</button>
+        <button id="retakeBtn" ${disabled}>${t(p._source === "file" ? "Change file" : "Retake")}</button>
+        ${p._testOnly ? "" : `<button id="useBtn" class="primary" ${disabled}>${t("Use this take")}</button>`}
       </div>
-      ${(s.backend_profiles || s.enrolled_users)?.length ? `<div class="row action">
-        <button id="testBtn" class="link" ${p._trainingBlocked() ? "disabled" : disabled}>${t("Test against active voices")}</button>
+      ${p._testOnly || (s.backend_profiles || s.enrolled_users)?.length ? `<div class="row action">
+        <button id="testBtn" class="${p._testOnly ? "primary" : "link"}" ${p._trainingBlocked() ? "disabled" : disabled}>${t("Test against active voices")}</button>
       </div>` : ""}`;
   } else if (p._source === "sat") {
     controls = satellites.length ? `<div class="row action">
@@ -197,18 +199,31 @@ function recorder(p, prompt, replacing) {
       : `<p class="help warning">${t("Microphone unavailable. Open Home Assistant over HTTPS, use a satellite or import a WAV file.")}</p>`;
   }
   return `<div id="recorder">
-    <div class="source" role="group" aria-label="${t("Recording source")}">
+    <div class="source${p._testOnly ? " testSources" : ""}" role="group" aria-label="${t("Recording source")}">
       ${sources.map(([id, label]) => `<button data-source="${id}" aria-pressed="${p._source === id}" ${disabled}>
         ${icon(id)}${t(label)}
       </button>`).join("")}
     </div>
-    <div class="prompt" data-key="prompt">
-      <small>${replacing ? t("Replacement phrase") : t("Phrase {n} of {total}", { n: prompt + 1, total: s.phrases.length })}</small>
-      <blockquote>“${p._escape(s.phrases[prompt])}”</blockquote>
+    ${p._testOnly && p._source === "file" ? "" : `<div class="prompt" data-key="prompt">
+      <small>${p._testOnly ? t("Test recording") : replacing ? t("Replacement phrase") : t("Phrase {n} of {total}", { n: prompt + 1, total: s.phrases.length })}</small>
+      <blockquote>“${p._testOnly ? t("A small bird landed on the windowsill this morning.") : p._escape(s.phrases[prompt])}”</blockquote>
       ${renderWave(p)}
-    </div>
+    </div>`}
     ${controls}
   </div>`;
+}
+
+function recordingFeedback(p) {
+  return p._notice(p._message, p._messageTone, "voiceNotice") +
+    (p._voiceTestResult?.similarity == null ? "" : renderDetails(p, p._voiceTestResult));
+}
+
+function testRecording(p) {
+  const t = p._label.bind(p);
+  return `<p>${t("Compare a fresh recording with active voices. This test leaves profiles, drafts and review history unchanged.")}</p>
+    ${recorder(p)}
+    ${recordingFeedback(p)}
+    <button class="link" id="endRecordingTest" ${p._locked() ? "disabled" : ""}>${t(p._lastWav ? "End test and discard recording" : "Close test")}</button>`;
 }
 
 function draft(p, state, clips, missingPromotions) {
@@ -269,7 +284,7 @@ function draft(p, state, clips, missingPromotions) {
   ${update ? `<p class="help">${t("Keep these recordings until training is confirmed. Voice matching may pause during the update.")}</p>` : ""}
   ${!recording && !replacing && ready.length < s.phrases.length ? `<p class="help">${t("You can also select the remaining phrase for an extra take.")}</p>` : ""}` : ""}
   ${recording ? recorder(p, prompt, replacing) : ""}
-  ${p._notice(p._message, p._messageTone, "voiceNotice")}
+  ${recordingFeedback(p)}
   ${quality(p)}
   ${staged.length ? `<details data-key="draft-${p._escape(p._userId)}">
     <summary>${t("Manage draft")}</summary>
@@ -286,7 +301,10 @@ function activeProfile(p, clips, state) {
   const canTest = state === "active" && s.satellites?.some(satellite => satellite.available);
   return `${p._notice(p._message, p._messageTone, "voiceNotice")}
     ${state !== "active" ? `<p>${t("Check the profile and backend status before retraining.")}</p>` : ""}
-    ${canTest ? `<button id="testTrainedVoice" class="primary">${icon("test")}${t("Test this voice on a satellite")}</button>` : ""}
+    ${state !== "active" ? "" : `<div class="row action">
+      ${canTest ? `<button id="testTrainedVoice" class="primary" ${disabled}>${icon("test")}${t("Test this voice on a satellite")}</button>` : ""}
+      <button id="openRecordingTest" class="${canTest ? "link" : "primary"}" ${disabled}>${icon("mic")}${t("Test a recording")}</button>
+    </div>`}
     ${promoted ? `<p>${t("Includes {n} confirmed Assist recordings.", { n: promoted })}</p>` : ""}
     ${clips.length && s.versioned_profiles === false ? `<p>${t("Update the backend to replace a single recording safely.")}</p>` : ""}
     ${clips.length && s.versioned_profiles !== false ? `<div class="divider">
@@ -333,12 +351,12 @@ export function renderVoices(p) {
           </h2>
           <div class="row">${labels.map(label => `<span class="tag ${label === voiceLabels.paused ? "quiet" : ""}">${t(label)}</span>`).join("")}</div>
         </div>
-        ${profileWarnings(p, clips.length && !staged.length && !promoted.length && !replacing)}
-        ${editing ? draft(p, state, clips, missing) : activeProfile(p, clips, state)}
+        ${profileWarnings(p, !p._testOnly && clips.length && !staged.length && !promoted.length && !replacing)}
+        ${p._testOnly ? testRecording(p) : editing ? draft(p, state, clips, missing) : activeProfile(p, clips, state)}
       </section>
-      ${queuedClips(p, promoted, missing)}
+      ${p._testOnly ? "" : queuedClips(p, promoted, missing)}
       ${state !== "new" ? p._renderProfileHealth?.() || "" : ""}
-      ${summary || s.removal_previews?.[user] ? `<details class="card" data-key="manage-${p._escape(user)}">
+      ${!p._testOnly && (summary || s.removal_previews?.[user]) ? `<details class="card" data-key="manage-${p._escape(user)}">
         <summary>${t("Manage profile")}</summary>
         ${summary ? `<p id="profileTrainingDetails">${t("Last training")} · ${p._escape(summary)}</p>` : ""}
         ${s.removal_previews?.[user] ? `<button class="danger" data-remove-profile="${p._escape(user)}"
