@@ -152,7 +152,8 @@ async def test_observed_results_include_every_turn_and_separate_applied_identiti
     first = dict(satellite_id="kitchen", candidate_user_id="alice", user_id="alice",
                  accepted=True, identity_eligible=False, identity_applied=False,
                  feedback="wrong_speaker", actual_user_id=None, recognition_status="evaluated", added_latency_seconds=.01,
-                 all_scores={"alice": .72}, shadow_all_scores={"alice": .80}, shadow_engine_id="test")
+                 all_scores={"alice": .72}, shadow_all_scores={"alice": .80}, shadow_engine_id="test",
+                 profile_signature="paired", shadow_profile_signature="paired", shadow_candidate_user_id="alice")
     resident = dict(first, feedback="missed_speaker", actual_user_id="alice",
                     added_latency_seconds=.03, shadow_all_scores=None)
     other = dict(resident, actual_user_id="bob", feedback="wrong_speaker",
@@ -215,3 +216,38 @@ async def test_calibration_displays_unlabelled_timeouts_without_treating_them_as
     result = await runtime.async_calibration(hass)
     assert result["observed"]["timeouts"]["events"] == 1
     assert result["observed"]["recognition"]["guest_accepts"]["total"] == 0
+
+
+@pytest.mark.parametrize("shadow_first", [False, True])
+async def test_history_checks_shadow_profile_at_scoring_time(hass, monkeypatch, shadow_first):
+    from custom_components.speaker_recognition.assist_metrics import summarize_assist
+    from custom_components.speaker_recognition.recognition import ShadowRecognitionResult
+    from custom_components.speaker_recognition.shadow_evaluation import _async_run_shadow
+
+    await _setup_integration(hass)
+    history = get_decision_history(hass)
+    recognizer = runtime.SpeakerRecognition(hass, [])
+    signature = "same"
+
+    async def shadow(pcm, sample_rate):
+        return ShadowRecognitionResult("ecapa_tdnn", "alice", .83, None, {"alice": .83}, .09, signature)
+
+    monkeypatch.setattr(recognizer, "async_shadow_recognize", shadow)
+    for sequence, signature in enumerate(("same", "after-retrain", None), start=1):
+        turn = {
+            "entity_id": "stt.kitchen", "utterance_sequence": sequence,
+            "candidate_user_id": "alice", "all_scores": {"alice": .77}, "profile_signature": "same",
+        }
+        if not shadow_first:
+            history.record_event(turn)
+        await _async_run_shadow(
+            hass, history, recognizer, pcm_audio=b"test", sample_rate=16000,
+            utterance_sequence=sequence, stt_entity_id=turn["entity_id"],
+        )
+        if shadow_first:
+            history.record_event(turn)
+    snapshots = history.calibration_snapshot()
+    assert [row["shadow_profile_signature"] for row in snapshots] == ["same", "after-retrain", None]
+    coverage = summarize_assist(snapshots)["shadow_coverage"]
+    assert coverage["events"] == 1
+    assert coverage["total"] == 3

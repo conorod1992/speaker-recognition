@@ -69,6 +69,7 @@ class DecisionRecord:
     feedback: str | None = None
     actual_user_id: str | None = None
     shadow_engine_id: str | None = None
+    shadow_profile_signature: str | None = None
     shadow_candidate_user_id: str | None = None
     shadow_similarity: float | None = None
     shadow_margin: float | None = None
@@ -390,6 +391,7 @@ class DecisionHistory:
             return None
         return {
             "shadow_engine_id": engine_id,
+            "shadow_profile_signature": data.get("profile_signature"),
             "shadow_candidate_user_id": candidate,
             "shadow_similarity": float(similarity),
             "shadow_margin": float(margin) if margin is not None else None,

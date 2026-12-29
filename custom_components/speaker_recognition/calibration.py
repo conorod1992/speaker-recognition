@@ -336,22 +336,40 @@ def _actual_user_for_engine_trial(record: dict[str, Any]) -> str | None:
     raise ValueError("Decision is not labelled")
 
 
+def comparable_engine_scores(record: dict[str, Any]) -> bool:
+    """Check that the background model scored the same roster before counting it.
+
+    A profile can be retrained after Assist returns but before shadow inference.
+    Missing version evidence in older history cannot establish a valid pair.
+    """
+    signature = record.get("profile_signature")
+    engine = record.get("engine_id", "resemblyzer")
+    shadow = record.get("shadow_engine_id")
+    if (record.get("recognition_status", "evaluated") != "evaluated"
+            or not isinstance(signature, str) or not signature
+            or record.get("shadow_profile_signature") != signature
+            or not isinstance(engine, str) or not engine
+            or not isinstance(shadow, str) or not shadow or shadow == engine):
+        return False
+    for prefix in ("", "shadow_"):
+        scores = record.get(prefix + "all_scores")
+        candidate = record.get(prefix + "candidate_user_id")
+        if (not isinstance(scores, dict) or not isinstance(candidate, str)
+                or candidate not in scores or not all(
+                    isinstance(user, str) and user and type(value) in (float, int) and -1 <= value <= 1
+                    for user, value in scores.items()
+                ) or scores[candidate] != max(scores.values())):
+            return False
+    return record["all_scores"].keys() == record["shadow_all_scores"].keys()
+
+
 def _trial_from_scores(
     record: dict[str, Any],
     *,
     scores_key: str,
     latency_key: str,
-) -> _EngineTrial | None:
-    scores = record.get(scores_key)
-    if not isinstance(scores, dict) or not scores:
-        return None
-    normalized = {
-        str(user): float(score)
-        for user, score in scores.items()
-        if isinstance(user, str) and isinstance(score, (int, float))
-    }
-    if not normalized:
-        return None
+) -> _EngineTrial:
+    normalized = record[scores_key]
     ranked = sorted(normalized.items(), key=lambda item: item[1], reverse=True)
     candidate, similarity = ranked[0]
     margin = similarity - ranked[1][1] if len(ranked) > 1 else None
@@ -361,7 +379,7 @@ def _trial_from_scores(
         candidate_user_id=candidate,
         similarity=float(similarity),
         margin=float(margin) if margin is not None else None,
-        latency_seconds=(float(latency) if isinstance(latency, (int, float)) else None),
+        latency_seconds=(float(latency) if type(latency) in (int, float) and 0 <= latency < 86400 else None),
     )
 
 
@@ -457,11 +475,10 @@ def analyze_engine_comparison(records: Iterable[dict[str, Any]]) -> dict[str, An
     for record in labelled:
         # Keep unavailable and unpaired turns in coverage, never score
         # them as correct unknown-speaker decisions.
-        scores, shadow_scores = record.get("all_scores"), record.get("shadow_all_scores")
-        if (record.get("recognition_status", "evaluated") != "evaluated"
-                or not record.get("candidate_user_id") or not record.get("shadow_engine_id")
-                or not isinstance(scores, dict) or not isinstance(shadow_scores, dict)
-                or scores.keys() != shadow_scores.keys()):
+        if not comparable_engine_scores(record):
+            continue
+        actual = _actual_user_for_engine_trial(record)
+        if actual is not None and actual not in record["all_scores"]:
             continue
         authoritative = _trial_from_scores(
             record,
@@ -473,8 +490,7 @@ def analyze_engine_comparison(records: Iterable[dict[str, Any]]) -> dict[str, An
             scores_key="shadow_all_scores",
             latency_key="shadow_processing_seconds",
         )
-        if authoritative is not None and shadow is not None:
-            paired.append((authoritative, shadow, record))
+        paired.append((authoritative, shadow, record))
 
     shadow_ids = {
         str(record.get("shadow_engine_id"))
@@ -489,6 +505,7 @@ def analyze_engine_comparison(records: Iterable[dict[str, Any]]) -> dict[str, An
     result: dict[str, Any] = {
         "labelled_count": len(labelled),
         "paired_count": len(paired),
+        "in_sample": True,
         "unpaired_count": len(labelled) - len(paired),
         "minimum_labelled": MIN_LABELLED_DECISIONS,
         "ready": len(paired) >= MIN_LABELLED_DECISIONS,
@@ -498,7 +515,10 @@ def analyze_engine_comparison(records: Iterable[dict[str, Any]]) -> dict[str, An
         "authoritative": None,
         "shadow": None,
     }
-    signatures = {record.get("profile_signature") for _, _, record in paired}
+    signatures = {
+        (record["profile_signature"], frozenset(record["all_scores"]))
+        for _, _, record in paired
+    }
     if not paired or len(shadow_ids) != 1 or len(authoritative_ids) != 1 or len(signatures) != 1:
         result["ready"] = False
         return result

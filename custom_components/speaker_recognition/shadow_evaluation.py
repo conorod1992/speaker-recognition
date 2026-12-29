@@ -48,6 +48,7 @@ async def _async_run_shadow(
         "utterance_sequence": utterance_sequence,
         "entity_id": stt_entity_id,
         "engine_id": result.engine_id,
+        "profile_signature": result.profile_signature,
         "candidate_user_id": result.candidate_user_id,
         "similarity": result.similarity,
         "margin": result.margin,

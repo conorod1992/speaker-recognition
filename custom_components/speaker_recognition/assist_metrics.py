@@ -6,7 +6,10 @@ from collections import Counter, defaultdict
 from math import ceil, isfinite, sqrt
 from statistics import median
 
-from .calibration import _actual_user_for_engine_trial, _has_ground_truth, contradictory_feedback
+from .calibration import (
+    _actual_user_for_engine_trial, _has_ground_truth, comparable_engine_scores,
+    contradictory_feedback,
+)
 from .correlation import RECOGNITION_REASONS
 
 
@@ -143,9 +146,7 @@ def summarize_assist(records: list[dict]) -> dict:
             latencies[source if isinstance(source, str) else "Other Assist"].append(delay)
         if status != "evaluated" or not row.get("candidate_user_id"):
             continue
-        scores, shadow = row.get("all_scores"), row.get("shadow_all_scores")
-        if (isinstance(scores, dict) and scores and isinstance(shadow, dict)
-                and scores.keys() == shadow.keys() and row.get("shadow_engine_id")):
+        if comparable_engine_scores(row):
             paired += 1
         if _labelled(row):
             _count(row, _actual_user_for_engine_trial(row), recognition, applied)

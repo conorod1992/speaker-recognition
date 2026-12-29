@@ -15,25 +15,31 @@ For Docker Compose, set `SHADOW_ENGINE=ecapa_tdnn` before starting the service.
 - Existing enrollment WAVs are reused to build shadow profiles; users do not need to re-enroll.
 - HA rebuilds missing or outdated paired profiles in the background. Versioned training checks the authoritative revision before using the recordings. A different unpaired copy is left untouched.
 - Removing a paired voice also schedules cleanup of its experimental profile. If the shadow engine was disabled, enable the same engine and reload HA to finish cleanup.
-- ECAPA scoring runs after the normal Assist recognition event in a separate task and does not delay the Assist response.
-- Shadow download/training/scoring failures are best-effort and do not make `/health` unhealthy or remove authoritative profiles.
-- No audio or transcript is added to decision history. Only engine ID, per-user scores, margins, and timing are persisted alongside the existing labelled turn.
+- ECAPA scoring runs in a separate task after the normal recognition event. Assist does not wait for the result. Both models can still compete for CPU and memory.
+- A failed optional model load ends that batch. Retrying or reloading HA can recover from a transient failure. A damaged optional journal is left intact for recovery. Check `shadow_error` in `/health`. The primary model remains available when the optional engine is degraded.
+- History stores engine IDs, profile signatures, scores, margins and timings. The optional comparison adds no recording or transcript. Review audio follows the separate retention settings.
 
 ## Evaluate results
 
-The standard sidebar shows observed Assist latency and shadow coverage under
-**Improve accuracy**. The optional maintainer evaluation panel adds live
-paired trials. It is not loaded by the regular sidebar. The admin
-`speaker_recognition/shadow_comparison` command evaluates historical labels.
-Unpaired turns, unavailable results and mismatched rosters reduce coverage.
-Only matching pairs from a single profile revision set can be compared.
+Open **Review → Observed performance** for Assist delay and shadow coverage.
+The optional maintainer panel adds live, explicitly labelled trials. The standard
+sidebar does not load it. Live comparisons require current paired profiles.
+Saved trials outside the active roster, revisions or engine pair are excluded
+from analysis. Each prefix estimate uses its own paired subset.
 
-The comparison reports correct decisions, wrong-speaker/false accepts, false unknowns, a weighted error score, independently optimized similarity and margin thresholds, and median backend processing time. Results are shown as preliminary until at least 15 paired labelled decisions have been collected. False identifications retain a 5x penalty relative to returning Unknown.
+Active delay is measured. The estimated shadow delay includes the signed interval
+between model start and the end of transcription. For instance, starting 50 ms
+after transcription and taking 100 ms implies 150 ms of added delay. A projected
+value does not include every cost of changing the live engine.
 
-The same data remains available through the admin WebSocket command `speaker_recognition/shadow_comparison`. Raw score values are deliberately never compared using a shared threshold because the two embedding spaces have different score distributions.
-
-This mode is intended for evaluation only. A later change can expose an engine selector if real Home Assistant hardware results justify making ECAPA authoritative.
-
+The admin WebSocket command `speaker_recognition/shadow_comparison` compares
+historical labels. It counts only pairs with matching profile signatures and
+the same speakers. Old records without both signatures reduce measured coverage.
+If the pairs span different profile revisions, rosters or engines the endpoint
+withholds the aggregate. Each model has its own similarity and margin settings.
+The figures use the same examples to select thresholds and measure outcomes
+(`in_sample: true`). The 15-pair readiness indicator is a sample count, not
+independent validation. A false identification costs five times a missed match.
 
 ## Evaluation hygiene for future model changes
 
