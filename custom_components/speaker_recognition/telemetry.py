@@ -167,7 +167,8 @@ class DecisionHistory:
             self._retention = ReviewRetention.load(audio_data.get("retention"))
         dates = {row["decision_id"]: row.get("created_at") for row in self._records
                  if isinstance(row.get("decision_id"), str)}
-        # A crash can leave audio one write behind the dismissal marker.
+        # A crash can leave audio one write behind dismissal or history
+        # eviction. No playable clip may outlive its review decision.
         dismissed = _dismissed_ids(self._records)
         if isinstance(clips, list):
             valid: list[dict[str, Any]] = []
@@ -180,6 +181,7 @@ class DecisionHistory:
                 if (
                     isinstance(decision_id, str)
                     and decision_id
+                    and decision_id in dates
                     and decision_id not in dismissed
                     and isinstance(pcm_base64, str)
                     and pcm_base64
@@ -312,6 +314,10 @@ class DecisionHistory:
             removed = before - len(self._review_audio)
             self._schedule_expiry()
             try:
+                # Saving a policy can flush clips before the usual delayed
+                # history write. Keep their review decisions across restart.
+                if policy is not None and self._review_audio:
+                    await self._store.async_save(self._history_payload())
                 await self._save_retention()
             except OSError:
                 # A failed enable must not restart collection. A failed
@@ -454,10 +460,17 @@ class DecisionHistory:
         self._apply_pending_shadow(item)
         self._records.append(item)
         if len(self._records) > _MAX_DECISIONS:
-            self._feedback_edits.pop(self._records[0].get("decision_id"), None)
-        self._records = self._records[-_MAX_DECISIONS:]
-        self._capture_review_audio(item)
+            evicted = self._records.pop(0).get("decision_id")
+            self._feedback_edits.pop(evicted, None)
+            # Many consecutive turns can have no playable audio. The clip
+            # count alone does not guarantee its decision is still visible.
+            if any(clip["decision_id"] == evicted for clip in self._review_audio):
+                self._review_audio = [
+                    clip for clip in self._review_audio if clip["decision_id"] != evicted
+                ]
+                self._schedule_audio_save()
         self._schedule_save()
+        self._capture_review_audio(item)
         return record.decision_id
 
     def record_event(self, data: dict[str, Any]) -> str | None:

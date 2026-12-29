@@ -70,6 +70,40 @@ async def test_count_and_disabled_settings_survive_reload(hass, hass_ws_client):
     assert not restarted.review_recent()[0]["has_audio"]
 
 
+async def test_history_eviction_removes_playback_even_without_new_audio(hass, hass_ws_client):
+    await _setup_integration(hass)
+    history = get_decision_history(hass)
+    client = await hass_ws_client(hass)
+    first = _decision(hass, history, 1)
+    second = _decision(hass, history, 2)
+    for seq in range(3, 201):
+        history.record_event(_event_data(seq))
+    assert history.review_audio_ids() == [first, second]
+    history.record_event(_event_data(201))
+    assert history.decision(first) is None
+    page = (await _call(client, "review_decisions"))["result"]
+    assert page["retention"]["retained"] == 1
+    assert page["retained_turns"] == [2]
+    assert (await _call(client, "decision_audio", decision_id=first))["error"]["code"] == "audio_expired"
+    assert (await _call(client, "decision_audio", decision_id=second))["success"]
+
+
+async def test_restart_prunes_orphans_from_older_audio_store(hass):
+    await _setup_integration(hass)
+    history = get_decision_history(hass)
+    missing = _decision(hass, history, 1)
+    retained = _decision(hass, history, 2)
+    await history._save_retention()
+    # The newer history was written, but the audio cleanup was interrupted.
+    await history._store.async_save({"records": [history.decision(retained)]})
+    restarted = DecisionHistory(hass)
+    await restarted.async_load()
+    assert restarted.review_audio_for_decision(missing) is None
+    assert restarted.review_audio_ids() == [retained]
+    stored = await restarted._audio_store.async_load()
+    assert [clip["decision_id"] for clip in stored["clips"]] == [retained]
+
+
 @pytest.mark.parametrize("route", ["timer", "access", "restart"])
 async def test_age_limit_purges_quiet_households(hass, hass_ws_client, route):
     await _setup_integration(hass)
