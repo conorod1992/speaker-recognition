@@ -109,6 +109,7 @@ async def test_train_and_recognize_speakers(api_server: str):
         health = await client.health_check()
         assert health.status == "healthy"
         assert health.cpu_threads == 1
+        assert health.scoped_diagnostics
 
         speaker1_audio_data, speaker1_rate = read_audio_file_as_base64(
             speaker1_training_file

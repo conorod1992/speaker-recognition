@@ -120,6 +120,13 @@ snapshot cannot confirm whether training finished. HA retries from its saved
 media references after an interrupted request. Keep the embeddings and
 enrollment media together when backing up.
 
+On servers advertising `scoped_diagnostics`, POST the eligible
+`profile_revisions` map to `/profiles/diagnostics` to check just those
+voices. An empty map returns no voices. If a revision is stale, refresh
+the roster after HTTP 409. The response echoes the checked revisions.
+Link a warning to an original recording only when the corresponding
+profile has `original_sample_numbers` set to true.
+
 To remove a paired voice use **Voices → Remove selected voice** in HA. Direct
 API clients should always pass `remove_revisions` with `desired_users` to
 `/profiles/sync`. An empty map preserves everything. Omitting the map requests

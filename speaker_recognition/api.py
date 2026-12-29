@@ -21,6 +21,7 @@ from speaker_recognition.engines import InsufficientSpeechError
 from speaker_recognition.models import (
     ErrorResponse,
     EnrollmentQualityResult,
+    ProfileHealthRequest,
     ProfileHealthResult,
     HealthResponse,
     ProfileSyncRequest,
@@ -224,6 +225,7 @@ def health_check() -> HealthResponse:
     return HealthResponse(
         status="healthy" if _WARMUP_STATUS.ready else "degraded",
         profile_protocol=1,
+        scoped_diagnostics=True,
         profiles_busy=not acquired,
         profile_revisions=revisions,
         invalid_profile_count=invalid,
@@ -247,14 +249,30 @@ def health_check() -> HealthResponse:
 
 @app.get("/profiles/diagnostics", response_model=ProfileHealthResult, tags=["Training"])
 def profile_diagnostics() -> ProfileHealthResult:
+    """Keep the original whole-backend view available to legacy clients."""
+    return _diagnostics(None)
+
+
+@app.post("/profiles/diagnostics", response_model=ProfileHealthResult, tags=["Training"])
+def scoped_profile_diagnostics(request: ProfileHealthRequest) -> ProfileHealthResult:
+    """Restrict peers and all derived metrics to this verified roster."""
+    return _diagnostics(request.profile_revisions)
+
+
+def _diagnostics(scope: Optional[dict[str, str]]) -> ProfileHealthResult:
     """Snapshot briefly under lock; do all diagnostic computation after releasing it."""
     if not _RECOGNIZER_LOCK.acquire(blocking=False):
         raise HTTPException(status_code=503, detail="Profile diagnostics are temporarily busy")
     try:
-        snapshot = recognizer.profile_snapshot()
+        snapshot = recognizer.profile_snapshot(scope)
+    except RevisionConflict as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     finally:
         _RECOGNIZER_LOCK.release()
-    return recognizer.profile_health(snapshot)
+    result = recognizer.profile_health(snapshot)
+    if scope is not None:
+        result.profile_revisions = dict(scope)
+    return result
 
 
 @app.post("/enrollment/quality", response_model=EnrollmentQualityResult, tags=["Training"])

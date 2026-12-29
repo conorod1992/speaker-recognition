@@ -158,7 +158,8 @@ class SpeakerRecognizer:
                     raise ValueError("Invalid sample numbering")
                 numbers = tuple(int(index) for index in stored)
             else:
-                numbers = tuple(range(1, len(normalized) + 1))
+                # Legacy archives only know retained sample ordinals.
+                numbers = ()
             revision = (str(profile["revision"].item()) if "revision" in profile
                         else hashlib.sha256(path.read_bytes()).hexdigest())
             if not revision:
@@ -172,7 +173,8 @@ class SpeakerRecognizer:
             _LOGGER.warning("Recovered speaker profile from backup")
         self._reference_embeddings[user_id] = embedding
         self._sample_embeddings[user_id] = normalized
-        self._sample_numbers[user_id] = numbers
+        if numbers:
+            self._sample_numbers[user_id] = numbers
         self._revisions[user_id] = revision
         if receipt is not None:
             self._receipts[user_id] = (digest, receipt)
@@ -296,15 +298,21 @@ class SpeakerRecognizer:
             + PROFILE_SAMPLE_WEIGHT * sample_score
         )
 
-    def profile_snapshot(self) -> tuple[
+    def profile_snapshot(self, scope: Optional[dict[str, str]] = None) -> tuple[
         dict[str, NDArray[np.float32]], dict[str, NDArray[np.float32]], dict[str, tuple[int, ...]]
     ]:
         """Copy immutable diagnostic inputs while the API holds its short lock."""
+        if scope is not None and any(
+            self._revisions.get(user) != version or user not in self._reference_embeddings
+            for user, version in scope.items()
+        ):
+            raise RevisionConflict("Diagnostic roster has changed")
+        users = self._reference_embeddings.keys() if scope is None else scope.keys()
         return (
-            {user: value.copy() for user, value in self._reference_embeddings.items()},
-            {user: value.copy() for user, value in self._sample_embeddings.items()
-             if isinstance(value, np.ndarray)},
-            dict(self._sample_numbers),
+            {user: self._reference_embeddings[user].copy() for user in users},
+            {user: self._sample_embeddings[user].copy() for user in users
+             if isinstance(self._sample_embeddings.get(user), np.ndarray)},
+            {user: self._sample_numbers[user] for user in users if user in self._sample_numbers},
         )
 
     def profile_health(
@@ -350,6 +358,7 @@ class SpeakerRecognizer:
             health = ProfileHealth(
                 user_id=user, sample_count=len(valid), internal_consistency=consistency,
                 sample_data_incomplete=incomplete or not valid,
+                original_sample_numbers=user in sample_numbers,
             )
             if len(users) > 1:
                 competitor = min(

@@ -184,6 +184,7 @@ class ProfileHealth(BaseModel):
     sample_count: int
     internal_consistency: Optional[float] = None
     sample_data_incomplete: bool = False
+    original_sample_numbers: bool = False
     nearest_user_id: Optional[str] = None
     nearest_similarity: Optional[float] = None
     separation: Optional[float] = None
@@ -191,11 +192,19 @@ class ProfileHealth(BaseModel):
     sample_warnings: list[ProfileSampleSeparation] = Field(default_factory=list)
 
 
+class ProfileHealthRequest(BaseModel):
+    """Only compare the exact set of profiles and revisions eligible for this caller."""
+
+    model_config = ConfigDict(extra="forbid")
+    profile_revisions: dict[str, str] = Field(..., max_length=256)
+
+
 class ProfileHealthResult(BaseModel):
     """Fresh diagnostics derived from stored embeddings, with no inference."""
 
     engine_id: str = DEFAULT_ENGINE_ID
     profiles: list[ProfileHealth]
+    profile_revisions: dict[str, str] = Field(default_factory=dict)
 
 
 class ProfileSyncRequest(BaseModel):
@@ -288,6 +297,7 @@ class HealthResponse(BaseModel):
     acceptance_thresholds: AcceptanceThresholds = AcceptanceThresholds(min_similarity=0.55, min_margin=0.05)
     supports_acceptance_thresholds: bool = True
     profile_protocol: int = 0
+    scoped_diagnostics: bool = False
     profiles_busy: bool = False
     profile_revisions: dict[str, str] = Field(default_factory=dict)
     shadow_profile_revisions: dict[str, str] = Field(default_factory=dict)
