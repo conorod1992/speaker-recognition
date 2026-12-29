@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from array import array
+import hashlib
 from io import BytesIO
 from pathlib import Path
 import struct
@@ -14,6 +15,31 @@ UNSUPPORTED_WAV_MESSAGE = (
 )
 MAX_UPLOADED_WAV_SECONDS = 30
 MAX_LOCAL_WAV_BYTES = 16 * 1024 * 1024
+
+
+class DuplicateSampleError(ValueError):
+    """A take duplicates another recording intended for the same profile."""
+
+
+class EnrollmentSampleRateError(ValueError):
+    """A new recording is outside the recognition service's supported range."""
+
+
+def validate_enrollment_pcm(pcm_data: bytes, sample_rate: int) -> None:
+    """Validate new enrollment audio without changing legacy or live STT decoding."""
+    if not 8000 <= sample_rate <= 96000:
+        raise EnrollmentSampleRateError("Choose a WAV between 8,000 and 96,000 Hz.")
+    if len(pcm_data) % 2:
+        raise ValueError("PCM audio has an incomplete 16-bit sample")
+    if len(pcm_data) < sample_rate:
+        raise ValueError("Enrollment sample must contain at least 0.5 seconds of audio")
+    if len(pcm_data) > sample_rate * 2 * MAX_UPLOADED_WAV_SECONDS:
+        raise ValueError("Enrollment sample is too long")
+
+
+def take_key(pcm_data: bytes, sample_rate: int) -> tuple[int, bytes]:
+    """Compare decoded mono PCM and rate without keeping a second copy of audio."""
+    return sample_rate, hashlib.sha256(pcm_data).digest()
 
 
 def read_bounded_wav(path: Path) -> bytes:
