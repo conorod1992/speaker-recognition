@@ -539,6 +539,40 @@ async def test_panel_test_does_not_consume_a_live_trial(hass, promotion_environm
 
 
 @pytest.mark.asyncio
+async def test_panel_test_reports_busy_and_measured_scores_without_enrollment(
+    hass, promotion_environment
+):
+    from aiohttp import ClientError
+
+    alice, bob, entry, _backend, _history, _decision, send = promotion_environment
+    wav = _managed_media_path(hass, entry.options["voice_samples"][0]["samples"][0]["media_content_id"])
+    data = base64.b64encode(await hass.async_add_executor_job(wav.read_bytes)).decode()
+    runtime = entry.runtime_data
+    busy = ClientError("private backend response")
+    busy.status = 503
+    with patch.object(runtime, "_async_post", side_effect=busy):
+        response = await send("test_sample", wav_base64=data)
+    assert response["result"] == {"available": False, "recognition_reason": "queue_busy"}
+    success = {
+        "user_id": alice.id, "candidate_user_id": alice.id,
+        "all_scores": {alice.id: .9, bob.id: .4}, "accepted": True, "confidence": .9,
+        "similarity": .9, "margin": .5, "engine_id": runtime.engine_id,
+        "acceptance_thresholds": runtime.acceptance_thresholds or runtime.backend_policy,
+        "processing_seconds": .04, "queue_seconds": .003, "scoring_seconds": .001,
+    }
+    with patch.object(runtime, "_async_post", return_value=success):
+        response = await send("test_sample", wav_base64=data)
+    result = response["result"]
+    assert result["available"] and result["user_id"] == alice.id
+    assert result["profile_signature"] == runtime.profile_signature({alice.id, bob.id})
+    assert result["backend_thresholds"] == success["acceptance_thresholds"]
+    assert result["backend_processing_seconds"] == .04
+    assert result["queue_seconds"] == .003
+    assert not staged_samples(hass, alice.id)
+    assert not pending_promotions(hass)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("turn", ["current", "changed", "authenticated", "pending"])
 async def test_conversation_checks_current_revision_before_applying_identity(
     hass, promotion_environment, turn

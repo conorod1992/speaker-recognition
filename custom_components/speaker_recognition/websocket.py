@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections.abc import Callable
+from dataclasses import asdict
 from typing import Any
 
 import voluptuous as vol
@@ -29,6 +30,7 @@ from .const import (
     effective_backend_token,
     effective_backend_url,
 )
+from .correlation import RecognitionDiagnostics
 from .diagnostics import live_test_status, start_live_test
 from .enrollment import (
     async_discard_staged_samples,
@@ -1130,7 +1132,10 @@ async def websocket_test_sample(
         if len(wav_data) > MAX_LOCAL_WAV_BYTES:
             raise ValueError("WAV file exceeds the 16 MiB upload limit")
         pcm_data, sample_rate = await hass.async_add_executor_job(decode_wav, wav_data)
-        result = await entry.runtime_data.async_test_recognize(pcm_data, sample_rate)
+        diagnostics = RecognitionDiagnostics()
+        result = await entry.runtime_data.async_test_recognize(
+            pcm_data, sample_rate, diagnostics=diagnostics
+        )
     except InsufficientSpeechError as err:
         connection.send_error(msg["id"], "insufficient_speech", str(err))
         return
@@ -1138,12 +1143,17 @@ async def websocket_test_sample(
         connection.send_error(msg["id"], "invalid_sample", str(err))
         return
     if result is None:
-        connection.send_result(msg["id"], {"available": False})
+        connection.send_result(
+            msg["id"], {"available": False, "recognition_reason": diagnostics.recognition_reason}
+        )
         return
     connection.send_result(
         msg["id"],
         {
             "available": True,
+            **asdict(diagnostics),
+            "profile_signature": result.profile_signature,
+            "backend_processing_seconds": result.processing_seconds,
             "user_id": result.user_id,
             "candidate_user_id": result.candidate_user_id,
             "similarity": result.similarity,
