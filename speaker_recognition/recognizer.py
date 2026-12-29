@@ -626,10 +626,7 @@ class SpeakerRecognizer:
         digest = ""
         if transaction:
             user = next(iter(samples_by_user))
-            # Keep the canonical representation of requests made before
-            # required_samples was introduced, including persisted receipts.
-            serialized = (request.model_dump_json() if transaction.required_samples else
-                          request.model_dump_json(exclude={"transaction": {"required_samples"}}))
+            serialized = request.model_dump_json(exclude=request.wire_exclusions)
             digest = hashlib.sha256(serialized.encode()).hexdigest()
             del serialized
 

@@ -207,6 +207,36 @@ def test_required_positions_are_strict_unique_and_in_range(required):
         TrainingRequest.model_validate(payload)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("required", [[], [3, 5]])
+async def test_clients_omit_unused_promotions_for_strict_legacy_servers(required):
+    import json
+
+    import httpx
+
+    from speaker_recognition.client import SpeakerRecognitionClient, SyncSpeakerRecognitionClient
+
+    request = versioned()
+    request.transaction.required_samples = required
+    expected = request.model_dump()
+    if not required:
+        del expected["transaction"]["required_samples"]
+
+    def check(http_request):
+        assert json.loads(http_request.content) == expected
+        return httpx.Response(200, json={"status": "ok", "trained_users": ["A"], "count": 1})
+
+    url = "http://localhost"
+    with httpx.Client(base_url=url, transport=httpx.MockTransport(check)) as client:
+        sdk = SyncSpeakerRecognitionClient(url)
+        sdk._client = client
+        sdk.train(request)
+    async with httpx.AsyncClient(base_url=url, transport=httpx.MockTransport(check)) as client:
+        sdk = SpeakerRecognitionClient(url)
+        sdk._client = client
+        await sdk.train(request)
+
+
 def test_old_transaction_digest_remains_replayable(backend):
     import hashlib
 

@@ -108,6 +108,13 @@ class TrainingRequest(BaseModel):
         description="List of voice samples",
     )
 
+    @property
+    def wire_exclusions(self) -> dict[str, set[str]]:
+        """Preserve old strict transaction payloads and their persisted receipts."""
+        if self.transaction and not self.transaction.required_samples:
+            return {"transaction": {"required_samples"}}
+        return {}
+
     @model_validator(mode="after")
     def validate_total_audio_budget(self) -> "TrainingRequest":
         """Reject requests whose combined decoded audio can exhaust memory."""

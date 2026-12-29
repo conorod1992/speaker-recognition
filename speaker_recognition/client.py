@@ -81,7 +81,7 @@ class SpeakerRecognitionClient:
         client = self._ensure_client()
         response = await client.post(
             "/train",
-            json=request.model_dump(),
+            json=request.model_dump(exclude=request.wire_exclusions),
         )
         response.raise_for_status()
         return TrainingResult(**response.json())
@@ -157,7 +157,7 @@ class SyncSpeakerRecognitionClient:
         client = self._ensure_client()
         response = client.post(
             "/train",
-            json=request.model_dump(),
+            json=request.model_dump(exclude=request.wire_exclusions),
         )
         response.raise_for_status()
         return TrainingResult(**response.json())
