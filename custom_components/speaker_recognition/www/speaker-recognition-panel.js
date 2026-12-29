@@ -1,3 +1,8 @@
+import { icon, updateView } from "./speaker-recognition-view.js";
+import { styles } from "./speaker-recognition-styles.js";
+import { translate } from "./speaker-recognition-locales.js";
+import { renderVoices } from "./speaker-recognition-voices.js";
+
 class SpeakerRecognitionPanel extends HTMLElement {
   constructor() {
     super();
@@ -32,21 +37,48 @@ class SpeakerRecognitionPanel extends HTMLElement {
     this._qualityPollTimer = null;
     this._qualityPollAttempts = 0;
     this._recordingStopTimer = null;
+    this._panelSection = "enrollment";
+    this._source = "mic";
+    this._editing = false;
+    this._recordWhenReady = false;
+    this._messageTone = "";
+    this._lastLevel = 0;
+    this._inFlight = new Map();
+    const sheet = document.createElement("style");
+    sheet.textContent = styles;
+    this._main = document.createElement("main");
+    this.shadowRoot.append(sheet, this._main);
   }
 
   set hass(value) {
+    const language = this._hass?.language;
     this._hass = value;
-    if (!this._status) this._refresh();
+    this.toggleAttribute("dark", Boolean(value?.themes?.darkMode));
+    if (!this.isConnected || !value) return;
+    if (!this._status && !this._initialRequest) this._load();
+    else if (language !== value.language) this._render();
   }
 
   connectedCallback() {
-    if (this._status && this._hass) this._refresh(true);
     this._render();
+    if (this._hass) this._load();
+  }
+
+  _load() {
+    // Home Assistant assigns hass on every state change, including while the
+    // initial request is pending. A failed connection has an explicit retry.
+    this._initialRequest = true;
+    this._refresh();
   }
 
   disconnectedCallback() {
     if (this._satelliteCapture) this._cancelCapture();
     if (this._pollTimer) clearTimeout(this._pollTimer);
+    this._inFlight.clear();
+    this._liveStart = null;
+    this._initialRequest = false;
+    this._liveBusy = false;
+    this._liveTestSessionId = "";
     if (this._livePollTimer) clearTimeout(this._livePollTimer);
     this._statusGeneration++;
     clearTimeout(this._trainingPollTimer);
@@ -64,7 +96,49 @@ class SpeakerRecognitionPanel extends HTMLElement {
     this._stopRecorderTracks();
     this._recording = null;
     this._stopRecordingPlayback();
+    this._sampleNote = "";
+    this._lastLevel = 0;
     this._lastWav = null;
+  }
+
+  _t(message, values) {
+    return translate(this._hass?.language, message, values);
+  }
+
+  _label(message, values) {
+    return this._escape(this._t(message, values));
+  }
+
+  _escape(value) {
+    return String(value ?? "").replace(/[&<>'"]/g, ch => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", "'":"&#39;", '"':"&quot;" })[ch]);
+  }
+
+
+  _notify(text, tone = "") {
+    this._message = text;
+    this._messageTone = tone;
+  }
+
+  _notice(text, tone = "", id = "") {
+    return `<div${id ? ` id="${id}"` : ""} class="message ${tone}" role="${tone === "warning" ? "alert" : "status"}">${this._escape(text)}</div>`;
+  }
+
+  // Superseded replies must not roll a newer settings write or profile check back.
+  async _query(key, message, accept, reject) {
+    if (!this._hass) return;
+    const token = {};
+    this._inFlight.set(key, token);
+    try {
+      const result = await this._call(message);
+      if (this._inFlight.get(key) === token) accept(result);
+    } catch (error) {
+      if (this._inFlight.get(key) === token) reject(error);
+    } finally {
+      if (this._inFlight.get(key) === token) {
+        this._inFlight.delete(key);
+        this._render();
+      }
+    }
   }
 
   async _call(message) {
@@ -77,8 +151,14 @@ class SpeakerRecognitionPanel extends HTMLElement {
     const generation = ++this._statusGeneration;
     try {
       const status = await this._call({ type: "speaker_recognition/status" });
+      const before = this._status;
       if (generation !== this._statusGeneration) return;
       this._status = status;
+      if (!status.configured && !status.users) {
+        this._clearLocalRecording();
+        this._render();
+        return;
+      }
       this._checkTrainingStatus();
       if (this._qualityPollTimer) clearTimeout(this._qualityPollTimer);
       if (this.isConnected && this._qualityPollAttempts < 30 && Object.values(this._status.enrollment_quality || {}).some(item => item.state === "analyzing")) {
@@ -89,6 +169,8 @@ class SpeakerRecognitionPanel extends HTMLElement {
         this._clearLocalRecording();
         this._replacementIndex = null;
         this._userId = "";
+        this._editing = false;
+        this._recordWhenReady = false;
       }
       if (!this._userId && this._status.users.length) {
         this._userId = this._status.users[0].id;
@@ -101,10 +183,10 @@ class SpeakerRecognitionPanel extends HTMLElement {
         this._clearLocalRecording();
       }
       const enrollmentSatellites = this._status.enrollment_satellites || this._status.satellites || [];
-      if (!this._satelliteId && enrollmentSatellites.length) {
-        this._satelliteId = enrollmentSatellites[0].entity_id;
+      if (!enrollmentSatellites.some(item => item.entity_id === this._satelliteId)) {
+        this._satelliteId = enrollmentSatellites.find(item => item.available)?.entity_id || enrollmentSatellites[0]?.entity_id || "";
       }
-      const availableSatellites = this._status.satellites.filter(satellite => satellite.available);
+      const availableSatellites = (this._status.satellites || []).filter(satellite => satellite.available);
       if (!availableSatellites.some(satellite => satellite.entity_id === this._liveSatelliteId)) {
         this._liveSatelliteId = availableSatellites[0]?.entity_id || "";
       }
@@ -113,13 +195,13 @@ class SpeakerRecognitionPanel extends HTMLElement {
         this._clearLocalRecording();
         this._sampleIndex = this._nextIncompleteSample(-1);
       }
-      if (!silent) {
-        this._message = "";
-        await this._refreshHistory(true);
-      }
+      this._onStatus(before, silent);
+      if (!silent && !before) this._notify("");
+      this._render();
+      if (!silent) await this._refreshHistory?.(true);
     } catch (err) {
       if (generation !== this._statusGeneration) return;
-      this._message = this._errorText(err);
+      this._notify(this._errorText(err), "warning");
       if (this.isConnected && (this._pendingTraining || this._trainingBlocked())) {
         clearTimeout(this._trainingPollTimer);
         this._trainingPollTimer = setTimeout(() => this._refresh(true), 5000);
@@ -128,15 +210,56 @@ class SpeakerRecognitionPanel extends HTMLElement {
     this._render();
   }
 
-  async _refreshHistory(silent = false) {
-    if (!this._hass) return;
-    try {
-      this._history = await this._call({ type: "speaker_recognition/decision_history" });
-      if (!silent) this._historyMessage = "";
-    } catch (err) {
-      this._historyMessage = this._errorText(err);
+
+  _onStatus() {}
+
+  _voiceState(user) {
+    const status = this._status;
+    const enrolled = status.enrolled_users || [];
+    if (!enrolled.includes(user)) return "new";
+    if (status.backend_loaded === false || status.backend_unavailable || status.profile_conflicts?.[user]) return "paused";
+    if (this._trainingBlocked() && (!status.training_status?.user_id || status.training_status.user_id === user)) return "checking";
+    if (!(status.backend_profiles || enrolled).includes(user) || status.training_errors?.[user]) return "paused";
+    return "active";
+  }
+
+  _locked() {
+    return Boolean(this._busy || this._recording || this._recordingPending ||
+      this._status?.training_status?.state === "training");
+  }
+
+  _confirmRetake() {
+    return !this._lastWav || window.confirm(this._t("Discard this unsaved take? Saved drafts will stay."));
+  }
+
+  _selectVoice(user) {
+    if (this._locked() || user === this._userId || !this._confirmRetake()) {
+      this._render();
+      return;
     }
+    this._notify("");
+    this._clearLocalRecording();
+    this._editing = false;
+    this._recordWhenReady = false;
+    this._userId = user;
+    this._replacementIndex = this._status.replacement_drafts?.[user] ?? null;
+    this._sampleIndex = this._replacementIndex == null ? this._nextIncompleteSample() : 0;
     this._render();
+    this.shadowRoot.getElementById("userSelect")?.focus();
+    this.shadowRoot.getElementById("voiceTask")?.scrollIntoView?.({ block: "nearest" });
+    this._ensureHealth?.();
+  }
+
+  _replaceRecording(index) {
+    if (this._locked() || this._stagedIndexes().length || !this._confirmRetake()) return;
+    this._notify("");
+    this._clearLocalRecording();
+    this._replacementIndex = index;
+    this._sampleIndex = index == null ? this._nextIncompleteSample() : 0;
+    this._editing = false;
+    this._recordWhenReady = false;
+    this._render();
+    this.shadowRoot.getElementById("voiceTask")?.scrollIntoView?.({ block: "nearest" });
   }
 
   _errorText(err) {
@@ -152,11 +275,23 @@ class SpeakerRecognitionPanel extends HTMLElement {
     return this._status?.unavailable_drafts?.[this._userId] || [];
   }
 
-  _readyIndexes() {
-    const unavailable = this._unavailableIndexes();
-    const quality = this._status?.enrollment_quality?.[this._userId]?.samples || {};
-    return this._stagedIndexes().filter(index => !unavailable.includes(index))
-      .filter(index => quality[index]?.assessment !== "insufficient_speech");
+
+  _duplicateIndexes(user = this._userId) {
+    const samples = this._status?.enrollment_quality?.[user]?.samples || {};
+    const duplicate = new Set(this._status?.duplicate_drafts?.[user] || []);
+    for (const index of this._status?.staged?.[user] || []) {
+      if (samples[index]?.duplicate) duplicate.add(index);
+    }
+    return [...duplicate];
+  }
+
+  _readyIndexes(user = this._userId) {
+    const unavailable = this._status?.unavailable_drafts?.[user] || [];
+    const repeated = this._duplicateIndexes(user);
+    const quality = this._status?.enrollment_quality?.[user]?.samples || {};
+    return (this._status?.staged?.[user] || []).filter(index =>
+      !unavailable.includes(index) && !repeated.includes(index) &&
+      quality[index]?.assessment !== "insufficient_speech");
   }
 
   _nextIncompleteSample(afterIndex = -1) {
@@ -175,16 +310,16 @@ class SpeakerRecognitionPanel extends HTMLElement {
   }
 
   async _startRecording() {
-    if (this._recordingPending || this._recording || this._busy) return;
+    if (this._locked() || !this._userId) return;
     this._clearLocalRecording();
     if (!this._canUseMicrophone()) {
-      this._message = "Microphone access is unavailable here. Open Home Assistant over HTTPS, record with a voice satellite, or upload an existing WAV file from the integration options.";
+      this._notify(this._t("Microphone unavailable. Open Home Assistant over HTTPS, use a satellite or import a WAV file."), "warning");
       this._render();
       return;
     }
     const generation = this._recordingGeneration;
     this._recordingPending = true;
-    this._message = "";
+    this._notify("");
     this._render();
     let stream, context, source, processor;
     try {
@@ -199,17 +334,37 @@ class SpeakerRecognitionPanel extends HTMLElement {
       processor = context.createScriptProcessor(4096, 1, 1);
       const chunks = [];
       processor.onaudioprocess = (event) => {
-        chunks.push(new Float32Array(event.inputBuffer.getChannelData(0)));
+        if (generation !== this._recordingGeneration || this._recording?.processor !== processor) return;
+        const samples = new Float32Array(event.inputBuffer.getChannelData(0));
+        chunks.push(samples);
+        let sum = 0, peak = 0;
+        for (const sample of samples) {
+          sum += sample * sample;
+          peak = Math.max(peak, Math.abs(sample));
+        }
+        // Display a log-scaled RMS level over the last input buffer, -60 to 0 dBFS.
+        this._lastLevel = Math.max(0, Math.min(1, 1 + Math.log10(Math.sqrt(sum / samples.length)) / 3));
+        this._recording.peak = Math.max(this._recording.peak, peak);
+        this._updateMeter();
       };
       source.connect(processor);
       processor.connect(context.destination);
-      this._recording = { stream, context, source, processor, chunks, sampleRate: context.sampleRate };
+      this._recording = { stream, context, source, processor, chunks, sampleRate: context.sampleRate, started: Date.now(), peak: 0 };
+      this._recording.timer = setInterval(() => this._updateMeter(), 250);
+      for (const track of stream.getTracks()) {
+        track.onended = () => {
+          if (this._recording?.stream !== stream) return;
+          this._clearLocalRecording();
+          this._notify(this._t("Microphone disconnected. Reconnect and try again."), "warning");
+          this._render();
+        };
+      }
       this._recordingStopTimer = setTimeout(() => this._stopRecording(), 30000);
       this._render();
     } catch (err) {
       this._stopRecorderTracks({ stream, context, source, processor });
       if (generation === this._recordingGeneration) {
-        this._message = `Could not access the microphone: ${this._errorText(err)}`;
+        this._notify(this._t("Could not access the microphone. Check its permissions. {reason}", { reason: this._errorText(err) }), "warning");
       }
     } finally {
       if (generation === this._recordingGeneration) {
@@ -219,11 +374,24 @@ class SpeakerRecognitionPanel extends HTMLElement {
     }
   }
 
+  _updateMeter() {
+    const meter = this.shadowRoot.getElementById("level");
+    const elapsed = this.shadowRoot.getElementById("elapsed");
+    if (!this._recording || !meter || !elapsed) return;
+    meter.value = this._lastLevel;
+    elapsed.textContent = "0:" + String(Math.floor((Date.now() - this._recording.started) / 1000)).padStart(2, "0");
+  }
+
   _stopRecorderTracks(rec = this._recording) {
     if (!rec) return;
+    clearInterval(rec.timer);
+    if (rec.processor) rec.processor.onaudioprocess = null;
     try { rec.processor.disconnect(); } catch (_) {}
     try { rec.source.disconnect(); } catch (_) {}
-    for (const track of rec.stream?.getTracks() || []) track.stop();
+    for (const track of rec.stream?.getTracks() || []) {
+      track.onended = null;
+      track.stop();
+    }
     rec.context?.close().catch(() => {});
   }
 
@@ -241,12 +409,15 @@ class SpeakerRecognitionPanel extends HTMLElement {
       offset += chunk.length;
     }
     this._recording = null;
-    if (samples.length < rec.sampleRate / 2) {
-      this._message = "That recording was too short. Please try the phrase again.";
+    if (this._panelSection !== "enrollment") this._activate("enrollment");
+    if (samples.length < rec.sampleRate / 2 || rec.peak === 0) {
+      this._notify(this._t(samples.length < rec.sampleRate / 2 ? "That recording was too short. Try again." : "No sound recorded. Check your microphone and try again."), "warning");
       this._render();
       return;
     }
     this._lastWav = this._encodeWav(samples, rec.sampleRate);
+    this._sampleNote = rec.peak >= .999 ? this._t("The audio may clip. Try moving a little further away.")
+      : rec.peak < .02 ? this._t("Very quiet audio. Try moving closer to the microphone.") : "";
     this._render();
   }
 
@@ -312,7 +483,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
     const failed = () => {
       if (current !== this._recordingPlayback) return;
       this._stopRecordingPlayback();
-      this._message = "Could not play this recording. Check the WAV or record a new take.";
+      this._notify(this._t("Could not play this recording. Check the WAV or record a new take."), "warning");
       this._render();
     };
     audio.onended = () => {
@@ -336,10 +507,10 @@ class SpeakerRecognitionPanel extends HTMLElement {
       const wav = await file.arrayBuffer();
       if (!this.isConnected || generation !== this._recordingGeneration) return;
       this._lastWav = new Uint8Array(wav);
-      this._message = "WAV loaded. Play it back or choose Use this recording to save it.";
+      this._notify(this._t("WAV loaded. Play it back before saving."));
     } catch (err) {
       if (!this.isConnected || generation !== this._recordingGeneration) return;
-      this._message = this._errorText(err);
+      this._notify(this._errorText(err), "warning");
     }
     this._render();
   }
@@ -347,7 +518,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
   async _useRecording() {
     if (this._busy || !this._lastWav || !this._userId || this._recordingPending || this._recording) return;
     this._busy = true;
-    this._message = "Saving sample…";
+    this._notify(this._t("Saving take…"));
     this._render();
     try {
       this._qualityPollAttempts = 0;
@@ -359,17 +530,19 @@ class SpeakerRecognitionPanel extends HTMLElement {
         ...(this._replacementIndex == null ? {} : { replacement_index: this._replacementIndex }),
         wav_base64: this._bytesToBase64(this._lastWav),
       });
+      const label = this._replacementIndex == null
+        ? this._t("Phrase {n} saved as a draft.", { n: savedIndex + 1 })
+        : this._t("Replacement for recording {n} saved as a draft.", { n: this._replacementIndex + 1 });
       const warnings = [];
-      if (quality.too_quiet) warnings.push("audio level was low");
-      if (quality.clipping) warnings.push("some audio clipped");
-      const label = this._replacementIndex == null ? `Sample ${savedIndex + 1}` : `Replacement for recording ${this._replacementIndex + 1}`;
-      this._message = `${label} saved as a draft (${quality.duration}s)` +
-        (warnings.length ? `. Note: ${warnings.join(" and ")}.` : ".");
+      if (quality.too_quiet) warnings.push(this._t("Quiet audio. Move closer for the next take."));
+      if (quality.clipping) warnings.push(this._t("Clipping detected. Try moving further away."));
+      this._notify([label, ...warnings].join(" "), warnings.length ? "warning" : "good");
+      this._recordWhenReady = false;
       this._clearLocalRecording();
       await this._refresh(true);
       if (this._replacementIndex == null) this._sampleIndex = this._nextIncompleteSample(savedIndex);
     } catch (err) {
-      this._message = this._errorText(err);
+      this._notify(this._errorText(err), "warning");
     } finally {
       this._busy = false;
       this._render();
@@ -397,7 +570,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
       this._render();
     } catch (err) {
       this._busy = false;
-      this._message = this._errorText(err);
+      this._notify(this._errorText(err), "warning");
       this._render();
     }
   }
@@ -414,7 +587,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
       this._message = result.captured ? "Recording already saved. You can retake it." : "Capture cancelled. Retry when ready.";
       await this._refresh(true);
     } catch (err) {
-      this._message = this._errorText(err);
+      this._notify(this._errorText(err), "warning");
     }
     this._render();
   }
@@ -434,9 +607,10 @@ class SpeakerRecognitionPanel extends HTMLElement {
           ? `Sample ${index + 1} captured from the satellite.`
           : `Replacement for recording ${this._replacementIndex + 1} captured. Train to apply it.`;
         this._clearLocalRecording();
+        this._recordWhenReady = false;
         if (this._replacementIndex == null) this._sampleIndex = this._nextIncompleteSample(index);
       } else if (failed.includes(sessionId) || Date.now() - started > 90000) {
-        this._message = "No matching satellite recording was saved. Check the proxy settings and retry this phrase.";
+        this._notify(this._t("No matching satellite recording was saved. Check the proxy settings and retry this phrase."), "warning");
       } else {
         this._pollTimer = setTimeout(poll, 1000);
         return;
@@ -464,19 +638,47 @@ class SpeakerRecognitionPanel extends HTMLElement {
       if (user === this._userId) {
         this._clearLocalRecording();
         this._replacementIndex = null;
+        this._editing = false;
+        this._recordWhenReady = false;
+        this._sampleIndex = 0;
       }
       this._message = `${result.discarded} unfinished recording(s) discarded. Active profile unchanged.`;
       await this._refresh(true);
     } catch (err) {
-      this._message = this._errorText(err);
+      this._notify(this._errorText(err), "warning");
     } finally {
       this._busy = false;
       this._render();
     }
   }
 
+  async _discardPromotions(id) {
+    const user = this._userId;
+    const preview = this._status.promotion_previews?.[user];
+    if (this._locked() || (!id && !preview)) return;
+    const question = id ? this._t("Discard this training copy? The active voice and other queued clips will stay.")
+      : this._t("Discard all {n} queued training copies for {name}? Active recordings and drafts will stay.",
+        { n: preview.count, name: this._userName(user) });
+    if (!window.confirm(question)) return;
+    this._busy = true;
+    this._render();
+    try {
+      await this._call({
+        type: "speaker_recognition/discard_promoted_samples", user_id: user, confirm: true,
+        ...(id ? { decision_id: id } : { confirmation: preview.confirmation }),
+      });
+      this._notify(this._t("Training queue updated. The active profile is unchanged."), "good");
+    } catch (error) {
+      this._notify(this._errorText(error), "warning");
+    } finally {
+      await this._refresh(true);
+      this._busy = false;
+      this._render();
+    }
+  }
+
   _trainingBlocked() {
-    return this._status?.backend_loaded === false ||
+    return Boolean(this._status?.backend_unavailable) || this._status?.backend_loaded === false ||
       ["training", "retrying"].includes(this._status?.training_status?.state);
   }
 
@@ -497,6 +699,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
       this._message = success ? [outcome, this._trainingSummary(this._status.training_details?.[pending.user])].filter(Boolean).join(" ") : progress.message;
       if (success && !pending.remove && (this._status.backend_profiles || []).includes(pending.user)) {
         this._lastTrainedUserId = pending.user;
+        if (this._userId === pending.user) this._editing = false;
         if (this._userId === pending.user && this._replacementIndex != null) {
           this._clearLocalRecording();
           this._replacementIndex = null;
@@ -520,7 +723,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
   }
 
   async _commitEnrollment() {
-    if (this._busy || !this._userId || this._trainingBlocked()) return;
+    if (this._locked() || this._lastWav || !this._userId || this._trainingBlocked()) return;
     const user = this._userId;
     const index = this._replacementIndex;
     const confirm = this._status.profile_conflicts?.[user];
@@ -534,6 +737,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
       const result = await this._call({
         type: "speaker_recognition/commit_enrollment",
         user_id: user,
+        promotion_confirmation: this._status.promotion_previews?.[user]?.confirmation || "",
         ...(confirm ? { replace_backend: confirm } : {}),
       });
       if (result?.pending && result.operation_id) {
@@ -543,16 +747,18 @@ class SpeakerRecognitionPanel extends HTMLElement {
         const outcome = index == null ? "Voice profile updated." : `Recording ${index + 1} replaced.`;
         this._message = [outcome, this._trainingSummary(result.details)].filter(Boolean).join(" ");
         this._lastTrainedUserId = user;
+        this._messageTone = "good";
+        this._editing = false;
         if (this._userId === user && this._replacementIndex != null) {
           this._clearLocalRecording();
           this._replacementIndex = null;
         }
       } else {
-        this._message = "Training could not be confirmed. Refresh the profile before trying again.";
+        this._notify(this._t("Training could not be confirmed. Refresh the profile before trying again."), "warning");
       }
       await this._refresh(true);
     } catch (err) {
-      this._message = this._errorText(err);
+      this._notify(this._errorText(err), "warning");
       await this._refresh(true);
     } finally {
       this._busy = false;
@@ -562,7 +768,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
 
   async _removeProfile(user) {
     const preview = this._status.removal_previews?.[user];
-    if (!preview || this._busy || this._trainingBlocked()) return;
+    if (!preview || this._locked() || this._trainingBlocked()) return;
     const impact = [
       `Remove the voice profile for ${this._status.inactive_profiles?.find(item => item.id === user)?.name || this._userName(user)}?`,
       preview.paired ? "The paired backend voice and its configured shadow copy will be removed." : "This removes the local profile only. The unpaired backend copy will stay.",
@@ -586,11 +792,12 @@ class SpeakerRecognitionPanel extends HTMLElement {
         this._clearLocalRecording();
       }
       if (user === this._lastTrainedUserId) this._lastTrainedUserId = null;
-      this._profileHealthUserId = null;
+      this._profileHealth = null;
+      this._editing = false;
       await this._refresh(true);
-      await this._refreshProfileHealth?.();
+      this._ensureHealth?.();
     } catch (err) {
-      this._message = this._errorText(err);
+      this._notify(this._errorText(err), "warning");
       await this._refresh(true);
     } finally {
       this._busy = false;
@@ -598,10 +805,19 @@ class SpeakerRecognitionPanel extends HTMLElement {
     }
   }
 
+  _userName(userId) {
+    if (!userId || !this._status) return userId || "Unknown";
+    const user = this._status.users.find(item => item.id === userId) || this._status.inactive_profiles?.find(item => item.id === userId);
+    if (user) return user.name;
+    const value = String(userId);
+    if (value.length <= 12) return `Unknown HA user (${value})`;
+    return `Unknown HA user (${value.slice(0, 6)}…${value.slice(-4)})`;
+  }
+
   async _testProfile() {
     if (this._busy || this._recordingPending || this._recording || this._trainingBlocked()) return;
     if (!this._lastWav) {
-      this._message = "Record an arbitrary phrase first, then choose Test profile.";
+      this._message = "Record a phrase first, then choose Test profile.";
       this._render();
       return;
     }
@@ -613,14 +829,18 @@ class SpeakerRecognitionPanel extends HTMLElement {
         wav_base64: this._bytesToBase64(this._lastWav),
       });
       if (!result.available) {
-        this._message = "No trained speaker profile is currently available.";
+        this._message = "No trained voice profile is available yet.";
       } else {
-        const similarity = Number(result.similarity).toFixed(3);
-        const margin = result.margin == null ? "n/a" : Number(result.margin).toFixed(3);
-        this._message = `Candidate: ${result.candidate_user_id || "unknown"} · similarity ${similarity} · margin ${margin} · ${result.accepted ? "accepted" : "unknown/rejected"}`;
+        const candidate = result.candidate_user_id
+          ? this._userName(result.candidate_user_id)
+          : "Unknown";
+        this._messageTone = result.accepted ? "good" : "";
+        this._message = result.accepted
+          ? `Recognised as ${candidate}.`
+          : "No confident voice match was found.";
       }
     } catch (err) {
-      this._message = this._errorText(err);
+      this._notify(this._errorText(err), "warning");
     } finally {
       this._busy = false;
       this._render();
@@ -628,7 +848,10 @@ class SpeakerRecognitionPanel extends HTMLElement {
   }
 
   async _startLiveTest() {
-    if (!this._liveSatelliteId) return;
+    if (!this._liveSatelliteId || this._liveBusy || this._satelliteCapture) return;
+    this._liveTone = "";
+    this._clearEnhancementPreview?.();
+    const request = this._liveStart = {};
     this._liveBusy = true;
     this._liveMessage = "Use this satellite's wake word and say a harmless command you normally use.";
     this._render();
@@ -638,10 +861,13 @@ class SpeakerRecognitionPanel extends HTMLElement {
         satellite_id: this._liveSatelliteId,
         ...(this._liveExpectedUserId ? { expected_user_id: this._liveExpectedUserId } : {}),
       });
+      if (!this.isConnected || request !== this._liveStart) return;
       this._liveTestSessionId = started.session_id;
       this._pollForLiveTest(started.session_id);
     } catch (err) {
+      if (request !== this._liveStart) return;
       this._liveBusy = false;
+      this._liveTone = "warning";
       this._liveMessage = this._errorText(err);
       this._render();
     }
@@ -656,18 +882,10 @@ class SpeakerRecognitionPanel extends HTMLElement {
       if (!this.isConnected || this._liveTestSessionId !== sessionId) return;
       const result = this._status?.live_test_result;
       const matched = result?.session_id === sessionId;
-      if (matched && result.conversation_checked) {
+      if (matched && result.source_confirmed && (result.conversation_checked || result.recognition_reason === "provider_failure")) {
         const wasBusy = this._liveBusy;
         this._liveBusy = false;
-        this._liveMessage = result.identity_applied
-          ? (result.expected_user_id && result.expected_user_id !== result.user_id
-            ? "Both proxies worked, but Assist used a different voice profile. Try again and review the profiles if that persists."
-            : "Both proxies worked and applied the voice identity shown below.")
-          : result.recognition_status === "timeout"
-            ? "Both proxies worked, but identification took too long. Try again before adjusting settings."
-            : result.recognition_status === "insufficient_speech"
-              ? "Both proxies worked, but there was insufficient speech. Try speaking clearly into the satellite."
-              : "Both proxies worked. Try a longer command in your normal voice and check your enrollment if it still misses.";
+        this._liveMessage = "";
         if (wasBusy) await this._refreshHistory(true);
         this._render();
         if (result.whisper_pending && Date.now() - started < 90000 && this.isConnected
@@ -676,9 +894,13 @@ class SpeakerRecognitionPanel extends HTMLElement {
       }
       if (Date.now() - started > 90000) {
         this._liveBusy = false;
-        this._liveMessage = matched
-          ? "The speech-to-text proxy received your request. Select the Speaker Recognition conversation proxy in this satellite's pipeline and try again."
-          : "The speech-to-text proxy did not detect a request. Check that this satellite uses the pipeline with the Speaker Recognition speech-to-text proxy.";
+        this._liveTone = "warning";
+        this._liveMessage = matched && result.recognition_reason === "provider_failure"
+          ? this._t("Transcription failed. Check the speech-to-text provider and try again.")
+          : matched && !result.source_confirmed
+            ? this._t("Could not confirm the source. Check the Conversation proxy, then try the chosen satellite again.")
+            : matched ? this._t("No Conversation result. Check that the satellite uses the Conversation proxy.")
+              : this._t("No request from the satellite. Check its pipeline and speech-to-text proxy.");
         this._render();
         return;
       }
@@ -692,435 +914,213 @@ class SpeakerRecognitionPanel extends HTMLElement {
     return row?.accepted && row.user_id && !row.identity_eligible ? { actual_user_id: row.user_id } : {};
   }
 
-  _recognitionOutcome(item) {
-    if (!(item.accepted || item.identity_eligible) || !item.user_id) return "Not recognised";
-    const name = this._escape(this._userName(item.user_id));
-    return item.identity_applied === true ? `Recognised as ${name} (identity applied)`
-      : item.identity_applied === false || !item.identity_eligible
-        ? `Recognised as ${name} (identity not applied)` : `Recognised as ${name}`;
-  }
-
-  async _submitFeedback(decisionId, feedback, actualUserId) {
-    const message = {
-      type: "speaker_recognition/decision_feedback",
-      decision_id: decisionId,
-      feedback,
-    };
-    if (feedback !== "correct") message.actual_user_id = actualUserId;
-    else Object.assign(message, this._confirmedSpeaker(decisionId));
-    try {
-      await this._call(message);
-      this._feedbackSelections.delete(decisionId);
-      this._historyMessage = "Feedback saved.";
-      await this._refreshHistory(true);
-    } catch (err) {
-      this._historyMessage = this._errorText(err);
-    }
-    this._render();
-  }
-
-  _userName(userId) {
-    if (!userId || !this._status) return userId || "Unknown";
-    const user = this._status.users.find(item => item.id === userId);
-    return user ? user.name : userId;
-  }
-
   _formatMs(seconds) {
     return `${Math.round(Number(seconds || 0) * 1000)} ms`;
   }
 
-  _renderLiveResult(result) {
-    if (!result) return "";
-    const candidate = this._escape(this._userName(result.candidate_user_id));
-    const recognized = result.identity_applied && result.user_id
-      ? this._escape(this._userName(result.user_id))
-      : "No confident match";
-    const similarity = Number(result.similarity || 0).toFixed(3);
-    const margin = result.margin == null ? "n/a" : Number(result.margin).toFixed(3);
-    const threshold = Number(result.threshold || 0).toFixed(2);
-    const scoreRows = Object.entries(result.all_scores || {})
-      .sort((a, b) => Number(b[1]) - Number(a[1]))
-      .map(([userId, score]) => `<li>${this._escape(this._userName(userId))}: ${Number(score).toFixed(3)}</li>`)
-      .join("");
-    const outcome = result.identity_applied
-      ? `✓ Recognised as ${recognized}`
-      : !result.conversation_checked
-        ? (this._liveBusy ? "Speech-to-text proxy verified. Waiting for the conversation proxy." : "Speech-to-text proxy verified. Conversation proxy still needs verification.")
-        : result.recognition_status === "timeout"
-          ? "Speaker identity timed out"
-          : result.recognition_status === "insufficient_speech"
-            ? "Insufficient speech"
-          : result.identity_eligible
-            ? "Speaker matched, but no voice identity was applied"
-            : "No speaker was confidently recognised";
-    return `<div class="result ${result.identity_applied ? "success" : ""}" role="status">
-      <strong>${outcome}</strong>
-      <details>
-        <summary>Technical details</summary>
-        <div class="metrics">
-          <span><b>Best match</b><br>${candidate}</span>
-          <span><b>Similarity</b><br>${similarity}</span>
-          <span><b>Margin</b><br>${margin}</span>
-          <span><b>Identity threshold</b><br>${threshold}</span>
-          <span><b>Recognition time</b><br>${this._formatMs(result.recognition_seconds)}</span>
-          <span><b>Added delay</b><br>${this._formatMs(result.added_latency_seconds)}</span>
-          <span><b>Speech-to-text time</b><br>${this._formatMs(result.stt_seconds)}</span>
-          <span><b>Audio length</b><br>${Number(result.audio_seconds || 0).toFixed(1)} s</span>
-        </div>
-        ${scoreRows ? `<details><summary>All voice scores</summary><ul>${scoreRows}</ul></details>` : ""}
-      </details>
+
+  _pendingCount() {
+    return this._history?.pending_count ??
+      this._history?.decisions?.filter(row => !row.feedback).length ?? 0;
+  }
+
+  _sections() {
+    return [
+      ["enrollment", "Voices", "people"],
+      ["calibration", "Review", "review"],
+      ["recognition", "Test", "test"],
+      ["settings", "Settings", "settings"],
+    ];
+  }
+
+  _activate(section) {
+    if (this._panelSection === section) return;
+    if (this._recordingPending) this._clearLocalRecording();
+    this._stopRecordingPlayback();
+    for (const audio of this.shadowRoot.querySelectorAll("audio")) {
+      if (!audio.paused) audio.pause();
+    }
+    this._panelSection = section;
+    this._render();
+    this.shadowRoot.getElementById(`tab-${section}`)?.focus();
+    if (section === "enrollment") this._ensureHealth?.();
+    if (section === "calibration") {
+      this._refreshHistory(true);
+      this._refreshCalibration(true);
+    }
+    if (section === "settings") this._refreshSettings(true);
+    if (section === "evaluation") this._refreshComparison(true);
+  }
+
+  _captureStrip() {
+    const t = this._label.bind(this);
+    if (!this._recording && !this._recordingPending && !this._satelliteCapture) return "";
+    const satellite = Boolean(this._satelliteCapture);
+    const label = satellite ? "Listening on satellite" : this._recording ? "Recording" : "Waiting for permission";
+    const which = this._replacementIndex == null ? t("Phrase {n}", { n: this._sampleIndex + 1 })
+      : t("Recording {n}", { n: this._replacementIndex + 1 });
+    return `<div class="row between">
+      <div class="grow">
+        <strong role="status"><i class="dot"></i>${t(label)} · ${this._escape(this._userName(this._userId))} · ${which}</strong>
+        ${this._recording ? `<span id="elapsed">0:00</span> / 0:30
+          <meter id="level" aria-label="${t("Microphone level")}" min="0" max="1"></meter>` : ""}
+      </div>
+      ${this._recording ? `<button class="stop" id="stopBtn">${icon("stop")}${t("Stop")}</button>` : ""}
+      <button id="${satellite ? "cancelCaptureBtn" : "cancelRecordingBtn"}">${t("Cancel")}</button>
     </div>`;
   }
 
-  _renderFeedbackActions(item, allowIgnore = false) {
-    const decisionId = this._escape(item.decision_id);
-    const applied = Boolean((item.accepted || item.identity_eligible) && item.user_id);
-    const users = this._status?.users || [];
-    const enrolled = (this._status?.enrolled_users || []).filter(id => users.some(u => u.id === id));
-    const choices = enrolled.filter(id => !applied || id !== item.user_id)
-      .map(id => ({ id, name: users.find(user => user.id === id)?.name || id }));
-    if (applied) choices.push({ id: "__unknown__", name: "Someone not enrolled" });
-    const savedSelection = this._feedbackSelections.get(item.decision_id);
-    const selected = choices.some(choice => choice.id === savedSelection) ? savedSelection : "";
-    return `<div class="feedback-actions" data-feedback-card="${decisionId}">
-      <button class="secondary" data-feedback="correct">${applied ? "Correct" : "Correctly unknown (someone not enrolled)"}</button>
-      ${choices.length ? `<select aria-label="Who actually spoke?" data-feedback-speaker>
-        <option value="">Choose who spoke</option>
-        ${choices.map(({id, name}) => `<option value="${this._escape(id)}" ${id === selected ? "selected" : ""}>${this._escape(name)}</option>`).join("")}
-      </select>
-      <button class="secondary" data-feedback="${applied ? "wrong_speaker" : "missed_speaker"}" ${selected ? "" : "disabled"}>${applied ? "Wrong person" : "Missed speaker"}</button>` : ""}
-      ${allowIgnore ? `<button class="secondary" data-review-ignore="${decisionId}">Ignore</button>` : ""}
-    </div>`;
-  }
-
-  _renderHistory() {
-    const decisions = this._history && this._history.decisions ? this._history.decisions : [];
-    if (!decisions.length) return `<p class="muted">No recognition results have been recorded yet.</p>`;
-    return decisions.slice(0, 10).map(item => {
-      const candidate = this._escape(this._userName(item.candidate_user_id));
-      const outcome = this._recognitionOutcome(item);
-      const margin = item.margin == null ? "n/a" : Number(item.margin).toFixed(3);
-      const when = new Date(item.created_at).toLocaleString();
-      let feedback = "";
-      if (item.feedback) {
-        const labels = { correct: "Correct", wrong_speaker: "Wrong speaker", missed_speaker: "Should have recognised speaker" };
-        const actual = item.actual_user_id ? ` · actual: ${this._escape(this._userName(item.actual_user_id))}` : "";
-        feedback = `<span class="feedback-saved">Feedback: ${labels[item.feedback] || this._escape(item.feedback)}${actual}</span>
-          <details><summary>Change feedback</summary>${this._renderFeedbackActions(item)}</details>`;
-      } else {
-        feedback = this._renderFeedbackActions(item);
-      }
-      return `<div class="decision">
-        <div><strong>${outcome}</strong> · candidate ${candidate}</div>
-        <div class="muted">${this._escape(when)} · similarity ${Number(item.similarity || 0).toFixed(3)} · margin ${margin} · recognition ${this._formatMs(item.recognition_seconds)} · added latency ${this._formatMs(item.added_latency_seconds)}</div>
-        ${feedback}
-      </div>`;
-    }).join("");
-  }
-
-  _renderEnrollmentQuality() {
-    const quality = this._status?.enrollment_quality?.[this._userId];
-    if (!quality) return "";
-    if (quality.state === "analyzing") return `<p class="muted">Checking this recording…</p>`;
-    if (quality.state === "unavailable") return `<p class="muted">This recording was saved. The optional quality check is temporarily unavailable.</p>`;
-    const sampleLabel = index => Number(index) < 6 ? `Phrase ${Number(index) + 1}` : `Confirmed recording ${Number(index) - 5}`;
-    const labels = {good: "Looks good", inconsistent: "Sounds different from the others — consider recording it again", insufficient_evidence: "More recordings needed before this can be checked", insufficient_speech: "Insufficient speech — record this sample again"};
-    const items = Object.entries(quality.samples || {});
-    const warnings = items.filter(([, item]) => item.duplicate || ["inconsistent", "insufficient_speech"].includes(item.assessment));
-    return `<div class="result">
-      <strong>${warnings.length ? "Some recordings may need another try" : "Recording quality check"}</strong>
-      ${items.map(([index, item]) => `<p>${sampleLabel(index)}: ${labels[item.assessment] || "Could not check"}${item.duplicate ? ". Duplicate audio. Record a fresh take for more variety." : ""}</p>`).join("")}
-      <details>
-        <summary>Technical details</summary>
-        <p>Internal consistency: ${quality.consistency == null ? "Not enough recordings yet" : Number(quality.consistency).toFixed(3)}</p>
-        ${items.filter(([, item]) => item.profile_similarity != null).map(([index, item]) => `<p>${sampleLabel(index)}, existing-profile similarity: ${Number(item.profile_similarity).toFixed(3)}</p>`).join("")}
-      </details>
-    </div>`;
+  _body() {
+    switch (this._panelSection) {
+      case "enrollment": return renderVoices(this);
+      case "recognition": return this._renderTest();
+      case "calibration": return this._renderReview();
+      case "settings": return this._renderSettingsCard();
+      case "evaluation": return this._renderComparisonCard();
+      default: return "";
+    }
   }
 
   _render() {
-    if (!this.shadowRoot) return;
-    const s = this._status;
-    const promoted = (s?.promoted_samples || []).filter(item => item.user === this._userId);
-    const staged = this._stagedIndexes();
-    const minimum = s ? s.minimum_samples : 5;
-    const replacing = this._replacementIndex != null;
-    const clips = s?.profile_clips?.[this._userId] || [];
-    // Replacements share draft slot zero. Their original phrase can be different.
-    const prompt = replacing ? clips.find(item => item.index === this._replacementIndex)?.prompt_index ?? 0 : this._sampleIndex;
-    const phrase = s?.phrases?.[prompt] || "";
-    const ready = this._readyIndexes();
-    const unavailable = this._unavailableIndexes();
-    const missingPromotions = !replacing && s?.unavailable_promotions?.includes(this._userId);
-    const missingMessage = replacing ? "The replacement recording is unavailable." :
-      `Missing audio for ${unavailable.length === 1 ? "phrase" : "phrases"} ${unavailable.map(i => Number(i) + 1).join(", ")}.`;
-    const invalidDraft = missingPromotions || ready.length !== staged.length;
-    const micAvailable = this._canUseMicrophone();
-    const restoreError = s?.training_errors?.[this._userId];
-    const progress = s?.training_status;
-    const blocked = this._trainingBlocked();
-    const unpaired = s?.profile_conflicts?.[this._userId];
-    const canRebuild = unpaired && clips.length && !staged.length && !promoted.length;
-    const summary = this._trainingSummary(s?.training_details?.[this._userId]);
-    const enrollmentSatellites = s ? (s.enrollment_satellites || s.satellites || []) : [];
-    const liveResult = s ? s.live_test_result : null;
-    const liveSatellites = (s?.satellites || []).filter(satellite => satellite.available);
-    const liveProfiles = s?.backend_profiles || [];
-    const viewState = this._captureViewState();
-    const previousNodes = Array.from(this.shadowRoot.childNodes);
-    // The original and DSP clips can be byte-for-byte identical.
-    const retainedAudio = new Set(this.shadowRoot.querySelectorAll("audio[src]"));
-    const template = document.createElement("template");
-    template.innerHTML = `
-      <style>
-        :host { display:block; box-sizing:border-box; padding:24px; color:var(--primary-text-color); background:var(--primary-background-color); min-height:100vh; }
-        * { box-sizing:border-box; }
-        .wrap { max-width:900px; margin:0 auto; }
-        h1 { margin-top:0; font-size:28px; }
-        h2 { margin:0 0 12px; font-size:20px; }
-        .card { background:var(--card-background-color); border-radius:12px; padding:20px; margin:16px 0; box-shadow:var(--ha-card-box-shadow, 0 2px 6px rgba(0,0,0,.15)); }
-        .row { display:flex; gap:12px; flex-wrap:wrap; align-items:center; }
-        label { display:block; font-weight:600; margin:10px 0 6px; }
-        select, button { font:inherit; }
-        select { min-width:260px; padding:9px; border-radius:6px; background:var(--card-background-color); color:var(--primary-text-color); border:1px solid var(--divider-color); }
-        button { padding:10px 15px; border:0; border-radius:8px; cursor:pointer; background:var(--primary-color); color:var(--text-primary-color, white); }
-        button.secondary { background:var(--card-background-color); color:var(--primary-color); border:1px solid var(--primary-color); }
-        button:disabled { opacity:.5; cursor:not-allowed; }
-        .phrase { font-size:20px; line-height:1.45; padding:16px; border-left:4px solid var(--primary-color); background:var(--secondary-background-color); border-radius:6px; }
-        .muted { color:var(--secondary-text-color); }
-        .message { padding:12px; margin-top:12px; background:var(--secondary-background-color); border-radius:8px; }
-        .samples { display:flex; gap:6px; flex-wrap:wrap; margin:12px 0; }
-        .sample { padding:6px 9px; border-radius:999px; background:var(--secondary-background-color); }
-        .sample.done { color:var(--primary-text-color); background:var(--card-background-color); outline:2px solid var(--primary-color); }
-        .warning { color:var(--warning-color, #e67e22); }
-        .result { margin-top:16px; padding:16px; border-radius:8px; background:var(--secondary-background-color); }
-        .result.success { border-left:4px solid var(--success-color, #43a047); }
-        .metrics { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px; margin-top:14px; }
-        .metrics span { padding:10px; background:var(--card-background-color); border-radius:6px; }
-        .decision { padding:14px 0; border-top:1px solid var(--divider-color); }
-        .decision:first-of-type { border-top:0; }
-        .feedback-actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:8px; }
-        .feedback-actions button { padding:7px 10px; }
-        .feedback-saved { display:inline-block; margin-top:8px; font-weight:600; }
-      </style>
-      <div class="wrap">
-        <h1>Speaker Recognition</h1>
-        ${!s ? `<div class="card">${this._message ? `<p role="alert">${this._escape(this._message)}</p><button id="retryStatusBtn">Retry connection</button>` : "Loading…"}</div>` : !s.configured ? `<div class="card"><strong>Finish setting up the Speaker Recognition integration first.</strong></div>` : `
-          <div class="card">
-            <h2>Enroll or retrain a voice</h2>
-            ${s.backend_unavailable || s.backend_loaded === false ? '<p role="alert">Recognition service unavailable. Check the app and connection settings. Your saved profiles are retained.</p>' : ""}
-            <label for="userSelect">User</label>
-            <select id="userSelect">${s.users.map(u => `<option value="${u.id}" ${u.id === this._userId ? "selected" : ""}>${this._escape(u.name)}</option>`).join("")}</select>
-            ${blocked || restoreError || progress?.state === "failed" && (!progress.user_id || progress.user_id === this._userId) ? `
-              <div id="trainingStatus" class="result" role="status" aria-live="polite">
-                ${this._escape((!blocked && restoreError) || progress?.message || "Waiting for the backend. You can keep recording a draft.")}
-                <button class="secondary" id="refreshTrainingBtn">Check status</button>
-              </div>` : ""}
-            ${summary ? `<p class="muted" id="profileTrainingDetails">Last training · ${this._escape(summary)}</p>` : ""}
-            ${s.unmanaged_count ? `<p class="muted">${Number(s.unmanaged_count)} other backend profiles are outside this installation. These voices are excluded from matching.</p>` : ""}
-            ${s.invalid_profile_count ? `<p class="warning">${Number(s.invalid_profile_count)} stored profiles could not be read. Check the backend storage and backups.</p>` : ""}
-            ${s.shadow_conflict_count ? `<p class="warning">A different experimental profile was found. That copy was left unchanged and excluded from comparisons.</p>` : ""}
-            ${s.changed_remote_count ? `<p class="warning">A backend profile changed independently during removal. Its newer copy was kept outside this installation.</p>` : ""}
-            ${s.media_cleanup_pending ? `<p class="warning">Some old recordings could not be removed. Check media access. Cleanup will retry on reload.</p>` : ""}
-            ${s.shadow_cleanup_deferred ? '<p class="warning">Re-enable the experimental engine to finish removing its voice profile copies.</p>' : ""}
-            ${s.shadow_cleanup_pending ? `<p class="warning">The experimental engine still needs to finish profile removal. Home Assistant will retry.</p>` : ""}
-            ${unpaired ? `<div class="result warningStatus"><strong>Confirm the backend profile</strong>
-              <p>This voice is paused until you approve rebuilding it from Home Assistant recordings on this backend.</p>
-              ${canRebuild ? `<button id="rebuildProfileBtn" ${blocked ? "disabled" : ""}>Rebuild from saved recordings</button>` : ""}
-            </div>` : ""}
-            ${unavailable.length ? `<p class="warning" role="status">${missingMessage} Restore media access and reload the integration, record again or discard the draft.</p>` : ""}
-            ${missingPromotions ? '<p class="warning" role="status">A confirmed recording is unavailable. Restore media access and reload the integration or discard the pending copies.</p>' : ""}
-            ${this._renderEnrollmentQuality()}
-            ${clips.length && s.versioned_profiles === false ? '<p class="muted">Update the backend to replace a single recording safely.</p>' : ""}
-            ${clips.length && s.versioned_profiles !== false && !staged.length && !replacing ? `<label>Replace one profile recording <select id="replaceSampleSelect" ${this._busy ? "disabled" : ""}><option value="">Choose a recording</option>${clips.map(clip => `<option value="${Number(clip.index)}">${Number(clip.index) + 1}. ${this._escape(clip.promoted ? "Confirmed Assist recording" : clip.phrase || "Recording")}</option>`).join("")}</select></label>` : ""}
-            ${replacing
-              ? `<p><strong>Replacing recording ${this._replacementIndex + 1}</strong> ${staged.length ? "" : '<button class="secondary" id="cancelReplaceBtn">Cancel replacement</button>'}</p>`
-              : `<div class="samples">${s.phrases.map((_, i) => `<button class="sample ${ready.includes(i) ? "done" : "secondary"}" data-sample="${i}">${i + 1}${staged.includes(i) && !ready.includes(i) ? " !" : ready.includes(i) ? " ✓" : ""}</button>`).join("")}</div>`}
-            <div class="phrase"><strong>${replacing ? "Replacement phrase" : `Phrase ${this._sampleIndex + 1}`}</strong><br>${this._escape(phrase)}</div>
-            <label>Import WAV <input type="file" id="importEnrollmentWav" accept=".wav,audio/wav" ${this._busy || this._recordingPending || this._recording ? "disabled" : ""}></label>
-            <h3>Record with this device</h3>
-            ${!micAvailable ? `<p class="warning">Microphone unavailable. Import a WAV or use a voice satellite.</p>` : ""}
-            <div class="row">
-              ${micAvailable && this._recording ? `<button id="stopBtn">Stop recording (maximum 30 seconds)</button>` : micAvailable ? `<button id="recordBtn" ${this._busy || this._recordingPending ? "disabled" : ""}>${this._recordingPending ? "Waiting for microphone…" : "Start recording"}</button>` : ""}
-              ${this._lastWav ? `<button id="playBtn" class="secondary">Play back</button><button id="useBtn" ${this._busy || !this._userId ? "disabled" : ""}>Use this recording</button><button id="testBtn" class="secondary" ${this._busy || this._trainingBlocked() ? "disabled" : ""}>Test profile</button>` : ""}
-            </div>
-            <h3>Record with a voice satellite</h3>
-            ${enrollmentSatellites.length ? `<div class="row"><select id="satelliteSelect" aria-label="Enrollment voice satellite">${enrollmentSatellites.map(x => `<option value="${x.entity_id}" ${x.entity_id === this._satelliteId ? "selected" : ""}>${this._escape(x.name || x.entity_id)}${x.available ? "" : " (unavailable)"}</option>`).join("")}</select><button id="satelliteBtn" ${this._busy ? "disabled" : ""}>Prompt satellite</button></div>` : `<p class="muted">No compatible voice satellite is available.</p>`}
-            ${this._satelliteCapture ? '<button id="cancelCaptureBtn" class="secondary">Cancel capture</button>' : ""}
-            <p class="muted">Only a successful turn from the selected satellite is saved. Use the Conversation proxy if the source cannot be confirmed during transcription.</p>
-            ${s.profile_promoted_counts?.[this._userId] ? `<p class="muted">Current profile includes ${s.profile_promoted_counts[this._userId]} confirmed real-world recording(s).</p>` : ""}
-            ${promoted.length && !replacing ? `<div class="result"><strong>Confirmed real-world recordings: ${promoted.length}</strong><p>These confirmed recordings can be used to improve the voice profile. Keep the recordings until training is confirmed. Voice matching may pause during the update.</p><button id="trainPromotedBtn" ${this._busy || blocked || staged.length || missingPromotions ? "disabled" : ""}>Update with confirmed recordings</button><button id="discardPromotedBtn" class="secondary" ${this._busy ? "disabled" : ""}>Discard recordings</button>${staged.length ? `<p>Finish recording the selected phrases first.</p>` : ""}</div>` : ""}
-            <div class="row"><button id="commitBtn" ${staged.length < (replacing ? 1 : minimum) || invalidDraft || this._busy || blocked || !this._userId ? "disabled" : ""}>${replacing ? "Train with replacement" : `Train with ${staged.length} staged sample${staged.length === 1 ? "" : "s"}`}</button><span class="muted">${replacing ? "The other recordings will be kept." : `Minimum ${minimum}; up to ${s.phrases.length}.`}</span>${staged.length ? `<button class="secondary" id="discardStagedBtn" ${this._busy ? "disabled" : ""}>Discard unfinished recordings</button>` : ""}</div>
-            ${s.removal_previews?.[this._userId] ? `<p><button class="secondary" data-remove-profile="${this._escape(this._userId)}" ${blocked ? "disabled" : ""}>Remove selected voice…</button></p>` : ""}
-            ${s.inactive_profiles?.length || s.inactive_drafts?.length ? `<div class="result"><strong>Inactive or deleted accounts</strong>
-              <p>These voices are excluded from matching. Review the impact before removing their recordings.</p>
-              ${(s.inactive_profiles || []).map(user => `<p>${this._escape(user.name)} <button class="secondary" data-remove-profile="${this._escape(user.id)}" ${blocked ? "disabled" : ""}>Remove profile…</button></p>`).join("")}
-              ${(s.inactive_drafts || []).map(item => `<p>${this._escape(item.name)} · ${Number(item.count)} unfinished <button class="secondary" data-discard-draft="${this._escape(item.id)}">Discard recordings…</button></p>`).join("")}
-            </div>` : ""}
-            ${this._lastTrainedUserId === this._userId && liveSatellites.length ? '<button class="secondary" id="testTrainedVoice">Test this voice on a satellite</button>' : ""}
-            ${this._message ? `<div class="message" role="status" aria-live="polite">${this._escape(this._message)}</div>` : ""}
-          </div>
-          <div class="card">
-            <h2>Profile diagnostics</h2>
-            <p>Enrolled users: ${s.enrolled_users.length ? s.enrolled_users.map(x => this._escape(this._userName(x))).join(", ") : "none"}</p>
-            <p class="muted">Record any phrase above and choose <strong>Test profile</strong> to see the candidate, similarity, runner-up margin and accepted/unknown decision. The first recognition after the backend starts can take longer while the recognition engine gets ready; later recognitions are normally faster.</p>
-          </div>
-          <div class="card">
-            <h2>Live satellite test</h2>
-            <p>Check recognition using the microphone and room conditions you normally use. Select a satellite, start the test, then make a normal voice request within 90 seconds.</p>
-            ${liveSatellites.length ? `<div class="row"><select id="liveSatelliteSelect" aria-label="Live test voice satellite" ${this._liveBusy ? "disabled" : ""}>${liveSatellites.map(x => `<option value="${this._escape(x.entity_id)}" ${x.entity_id === this._liveSatelliteId ? "selected" : ""}>${this._escape(x.name || x.entity_id)}</option>`).join("")}</select>
-              ${liveProfiles.length ? `<label>Expected speaker for setup verification
-                <select id="liveExpectedUser" ${this._liveBusy ? "disabled" : ""}>
-                  <option value="">Choose a speaker</option>
-                  ${liveProfiles.map(id => `<option value="${this._escape(id)}" ${id === this._liveExpectedUserId ? "selected" : ""}>${this._escape(this._userName(id))}</option>`).join("")}
-                </select></label>` : ""}
-              <button id="liveTestBtn" ${this._liveBusy ? "disabled" : ""}>${this._liveBusy ? "Waiting for voice request…" : "Start live test"}</button></div>` : `<p class="muted">No voice satellites are available.</p>`}
-            <p class="muted">Your voice request will run normally while Speaker Recognition checks who spoke.</p>
-            ${this._liveMessage ? `<div class="message" role="status" aria-live="polite">${this._escape(this._liveMessage)}</div>` : ""}
-            ${this._renderLiveResult(liveResult)}
-          </div>
-          <div class="card">
-            <h2>Recognition calibration</h2>
-            <p class="muted">Review recent recognition results to help Speaker Recognition recommend better settings.</p>
-            <div class="row">
-              <button id="refreshHistoryBtn" class="secondary">Refresh</button>
-            </div>
-            ${this._historyMessage ? `<div class="message">${this._escape(this._historyMessage)}</div>` : ""}
-            ${this._renderHistory()}
-          </div>
-        `}
-      </div>`;
-    const incoming = template.content.querySelector(".wrap");
-    this.shadowRoot.append(template.content);
-    for (const audio of incoming.querySelectorAll("audio[src]")) {
-      const retained = Array.from(retainedAudio).find(old => old.getAttribute("src") === audio.getAttribute("src"));
-      if (!retained) continue;
-      retainedAudio.delete(retained);
-      // State-preserving moves keep playback alive on browsers that support them.
-      if (audio.parentNode.moveBefore) {
-        audio.parentNode.moveBefore(retained, audio);
-        audio.remove();
-      } else {
-        audio.replaceWith(retained);
-      }
-    }
-    for (const audio of retainedAudio) this._stopAudio(audio);
-    for (const node of previousNodes) node.remove();
-    if (this._busy || this._recording || this._recordingPending || this._status?.training_status?.state === "training") {
-      for (const control of this.shadowRoot.querySelectorAll("#userSelect, [data-sample], #replaceSampleSelect, #cancelReplaceBtn, #satelliteSelect, #satelliteBtn, #commitBtn, #trainPromotedBtn, #discardStagedBtn, #discardPromotedBtn, [data-remove-profile], [data-discard-draft], #rebuildProfileBtn")) control.disabled = true;
-    }
-    this._restoreViewState(viewState);
+    const status = this._status;
+    const t = this._label.bind(this);
+    const sections = this._sections();
+    const pending = this._pendingCount();
+    const ready = status?.configured;
+    const offline = status?.backend_unavailable || status?.backend_loaded === false;
+    const active = this._panelSection;
+    const content = ready ? this._body() : "";
+    updateView(this._main, `
+      <header id="masthead">
+        <div class="row"><span class="logo">${icon("wave")}</span><h1>Speaker Recognition</h1></div>
+        <div class="row">
+          ${ready ? `<small class="service ${offline ? "warning" : "good"}"><i class="dot"></i>${t(offline ? "Service offline" : "Service connected")}</small>
+            <button id="refreshBtn" class="flat" title="${t("Refresh")}" aria-label="${t("Refresh")}">${icon("refresh")}</button>` : ""}
+        </div>
+      </header>
+      ${!ready ? `<section class="card" id="connection">${!status
+        ? this._message ? `<p role="alert">${this._escape(this._message)}</p><button id="retryStatusBtn">${t("Retry connection")}</button>` : t("Loading…")
+        : `<a href="/config/integrations/integration/speaker_recognition">${t("Finish setting up Speaker Recognition")}</a>`}</section>`
+        : `<nav id="sections" role="tablist" aria-label="${t("Speaker Recognition")}">
+          ${sections.map(([key, title, symbol]) => `<button role="tab" id="tab-${key}" data-panel-tab="${key}"
+            aria-controls="panel-${key}" aria-selected="${active === key}" tabindex="${active === key ? 0 : -1}">
+            ${icon(symbol)}${t(title)}${key === "calibration" && pending ? `<span class="count">${Number(pending)}</span>` : ""}
+          </button>`).join("")}
+        </nav>
+        <div id="capture" class="capture">${this._captureStrip()}</div>
+        ${offline ? this._notice(this._t("Recognition service unavailable. Check the app and connection settings. Your saved profiles are retained."), "warning", "offline") : ""}
+        ${sections.map(([key]) => `<div id="panel-${key}" role="tabpanel" aria-labelledby="tab-${key}"
+          ${active === key ? 'tabindex="0"' : "hidden"}>${active === key ? content : ""}</div>`).join("")}`}
+    `);
+    this._updateMeter();
+    this._bindPanelTabs();
     this._bindEvents();
   }
 
-  _captureViewState() {
-    const active = this.shadowRoot.activeElement;
-    return {
-      focusId: active?.id,
-      selection: active && typeof active.selectionStart === "number" ? [active.selectionStart, active.selectionEnd] : null,
-      details: new Map(Array.from(this.shadowRoot.querySelectorAll("details")).map(details => [this._detailsKey(details), details.open])),
-    };
-  }
-
-  _detailsKey(details) {
-    const card = details.closest(".card");
-    const entry = details.closest("[data-settings-entry]")?.dataset.settingsEntry || "";
-    const review = details.closest(".reviewDecision")?.querySelector("[data-review-decision], [data-decision]");
-    const decision = review?.dataset.reviewDecision || review?.dataset.decision || "";
-    return `${card?.id || card?.querySelector("h2")?.textContent}:${entry}:${decision}:${details.querySelector("summary")?.textContent}`;
-  }
-
-  _restoreViewState(state) {
-    for (const details of this.shadowRoot.querySelectorAll("details")) {
-      const key = this._detailsKey(details);
-      if (state.details.has(key)) details.open = state.details.get(key);
-    }
-    const active = state.focusId && this.shadowRoot.getElementById(state.focusId);
-    if (active && !active.disabled && !active.closest("[hidden]")) {
-      active.focus({ preventScroll: true });
-      if (state.selection && active.setSelectionRange) active.setSelectionRange(...state.selection);
-    }
-  }
-
-  _escape(value) {
-    return String(value ?? "").replace(/[&<>'"]/g, ch => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", "'":"&#39;", '"':"&quot;" })[ch]);
-  }
-
-  _bindEvents() {
-    const $ = (id) => this.shadowRoot.getElementById(id);
-    if ($("retryStatusBtn")) $("retryStatusBtn").onclick = () => this._refresh();
-    if ($("userSelect")) $("userSelect").onchange = (e) => {
-      if (this._busy || this._recording || this._recordingPending) return;
-      this._message = "";
-      this._userId = e.target.value;
-      this._replacementIndex = this._status.replacement_drafts?.[this._userId] ?? null;
-      this._sampleIndex = this._replacementIndex == null ? this._nextIncompleteSample(-1) : 0;
-      this._clearLocalRecording();
-      this._render();
-    };
-    if ($("satelliteSelect")) $("satelliteSelect").onchange = (e) => { this._satelliteId = e.target.value; };
-    if ($("liveSatelliteSelect")) $("liveSatelliteSelect").onchange = (e) => { this._liveSatelliteId = e.target.value; };
-    if ($("recordBtn")) $("recordBtn").onclick = () => this._startRecording();
-    if ($("importEnrollmentWav")) $("importEnrollmentWav").onchange = event => this._importWav(event.target.files[0]);
-    if ($("replaceSampleSelect")) $("replaceSampleSelect").onchange = event => {
-      if (!event.target.value) return;
-      this._message = "";
-      this._replacementIndex = Number(event.target.value);
-      this._sampleIndex = 0;
-      this._clearLocalRecording();
-      this._render();
-    };
-    if ($("cancelReplaceBtn")) $("cancelReplaceBtn").onclick = () => {
-      this._replacementIndex = null;
-      this._clearLocalRecording();
-      this._render();
-    };
-    if ($("stopBtn")) $("stopBtn").onclick = () => this._stopRecording();
-    if ($("playBtn")) $("playBtn").onclick = () => this._playRecording();
-    if ($("useBtn")) $("useBtn").onclick = () => this._useRecording();
-    if ($("testBtn")) $("testBtn").onclick = () => this._testProfile();
-    if ($("satelliteBtn")) $("satelliteBtn").onclick = () => this._startSatellite();
-    if ($("cancelCaptureBtn")) $("cancelCaptureBtn").onclick = () => this._cancelCapture();
-    if ($("commitBtn")) $("commitBtn").onclick = () => this._commitEnrollment();
-    if ($("rebuildProfileBtn")) $("rebuildProfileBtn").onclick = () => this._commitEnrollment();
-    if ($("refreshTrainingBtn")) $("refreshTrainingBtn").onclick = () => this._refresh(true);
-    for (const button of this.shadowRoot.querySelectorAll("[data-discard-draft]")) {
-      button.onclick = () => this._discardStagedEnrollment(button.dataset.discardDraft);
-    }
-    for (const button of this.shadowRoot.querySelectorAll("[data-remove-profile]")) {
-      button.onclick = () => this._removeProfile(button.dataset.removeProfile);
-    }
-    if ($("discardStagedBtn")) $("discardStagedBtn").onclick = () => this._discardStagedEnrollment();
-    if ($("trainPromotedBtn")) $("trainPromotedBtn").onclick = () => this._commitEnrollment();
-    if ($("discardPromotedBtn")) $("discardPromotedBtn").onclick = async () => {
-      try {
-        await this._call({type: "speaker_recognition/discard_promoted_samples", user_id: this._userId});
-        await this._refresh();
-      } catch (err) { this._message = this._errorText(err); this._render(); }
-    };
-    if ($("liveExpectedUser")) $("liveExpectedUser").onchange = (event) => { this._liveExpectedUserId = event.target.value; };
-    if ($("liveTestBtn")) $("liveTestBtn").onclick = () => this._startLiveTest();
-    if ($("refreshHistoryBtn")) $("refreshHistoryBtn").onclick = () => this._refreshHistory();
-    for (const button of this.shadowRoot.querySelectorAll("[data-sample]")) {
-      button.onclick = () => { this._sampleIndex = Number(button.dataset.sample); this._clearLocalRecording(); this._render(); };
-    }
-    for (const button of this.shadowRoot.querySelectorAll("[data-feedback]")) {
-      const card = button.closest("[data-feedback-card]");
-      const select = card.querySelector("[data-feedback-speaker]");
-      const decisionId = card.dataset.feedbackCard;
-      const feedback = button.dataset.feedback;
-      if (select && feedback !== "correct") {
-        select.onchange = () => {
-          if (select.value) this._feedbackSelections.set(decisionId, select.value);
-          else this._feedbackSelections.delete(decisionId);
-          button.disabled = !select.value;
-        };
-      }
-      button.onclick = () => {
-        if (feedback !== "correct" && !select?.value) return;
-        this._submitFeedback(decisionId, feedback, select?.value === "__unknown__" ? null : select?.value);
+  _bindPanelTabs() {
+    if (!this.shadowRoot) return;
+    for (const button of this.shadowRoot.querySelectorAll("[data-panel-tab]")) {
+      const key = button.dataset.panelTab;
+      button.onclick = () => this._activate(key);
+      button.onkeydown = event => {
+        const tabs = Array.from(this.shadowRoot.querySelectorAll("[data-panel-tab]"));
+        const index = tabs.indexOf(button);
+        let next;
+        if (event.key === "ArrowRight") next = (index + 1) % tabs.length;
+        if (event.key === "ArrowLeft") next = (index + tabs.length - 1) % tabs.length;
+        if (event.key === "Home") next = 0;
+        if (event.key === "End") next = tabs.length - 1;
+        if (next === undefined) return;
+        event.preventDefault();
+        tabs[next].click();
       };
     }
+  }
+
+
+  _bindEvents() {
+    const $ = id => this.shadowRoot.getElementById(id);
+    const on = (id, handler) => { if ($(id)) $(id).onclick = handler; };
+    const each = (attr, fn) => {
+      for (const button of this.shadowRoot.querySelectorAll("[" + attr + "]")) {
+        button.onclick = () => fn(button.getAttribute(attr));
+      }
+    };
+    on("retryStatusBtn", () => this._load());
+    on("refreshBtn", () => {
+      this._refresh();
+      if (this._panelSection === "calibration") this._refreshCalibration();
+
+    });
+    if ($("userSelect")) $("userSelect").onchange = e => this._selectVoice(e.target.value);
+    each("data-user", user => this._selectVoice(user));
+    each("data-section", name => this._activate(name));
+    each("data-sample", index => {
+      if (this._locked() || !this._confirmRetake()) return;
+      this._sampleIndex = Number(index);
+      this._clearLocalRecording();
+      this._recordWhenReady = true;
+      this._notify("");
+      this._render();
+    });
+    each("data-source", source => {
+      if (this._locked() || this._source === source || !this._confirmRetake()) return;
+      this._source = source;
+      this._clearLocalRecording();
+      this._notify("");
+      this._render();
+    });
+    if ($("satelliteSelect")) $("satelliteSelect").onchange = e => { this._satelliteId = e.target.value; };
+    if ($("liveSatelliteSelect")) $("liveSatelliteSelect").onchange = e => { this._liveSatelliteId = e.target.value; };
+    if ($("liveExpectedUser")) $("liveExpectedUser").onchange = e => { this._liveExpectedUserId = e.target.value; };
+    if ($("importEnrollmentWav")) $("importEnrollmentWav").onchange = e => {
+      this._importWav(e.target.files[0]);
+      e.target.value = "";
+    };
+    on("chooseFile", () => $("importEnrollmentWav").click());
+    on("newDraftBtn", () => { this._editing = true; this._notify(""); this._render(); });
+    on("closeDraftBtn", () => {
+      if (!this._confirmRetake()) return;
+      this._clearLocalRecording();
+      this._editing = false;
+      this._render();
+    });
+    if ($("replaceSampleSelect")) $("replaceSampleSelect").onchange = e => {
+      if (e.target.value) this._replaceRecording(Number(e.target.value));
+    };
+    each("data-replace", index => this._replaceRecording(Number(index)));
+    on("cancelReplaceBtn", () => this._replaceRecording(null));
+    on("recordBtn", () => this._startRecording());
+    on("stopBtn", () => this._stopRecording());
+    on("cancelRecordingBtn", () => {
+      this._clearLocalRecording();
+      this._notify(this._t("Recording cancelled."));
+      this._render();
+    });
+    on("playBtn", () => this._playRecording());
+    on("retakeBtn", () => {
+      this._clearLocalRecording();
+      this._notify("");
+      this._render();
+    });
+    on("useBtn", () => this._useRecording());
+    on("testBtn", () => this._testProfile());
+    on("satelliteBtn", () => this._startSatellite());
+    on("cancelCaptureBtn", () => this._cancelCapture());
+    on("commitBtn", () => this._commitEnrollment());
+    on("rebuildProfileBtn", () => this._commitEnrollment());
+    on("refreshTrainingBtn", () => this._refresh(true));
+    each("data-discard-draft", id => this._discardStagedEnrollment(id));
+    each("data-remove-profile", id => this._removeProfile(id));
+    on("discardStagedBtn", () => this._discardStagedEnrollment());
+    on("trainPromotedBtn", () => this._commitEnrollment());
+    on("discardPromotedBtn", () => this._discardPromotions());
+    each("data-discard-clip", id => this._discardPromotions(id));
+    on("testTrainedVoice", () => {
+      this._liveExpectedUserId = this._userId;
+      this._activate("recognition");
+    });
+    on("liveTestBtn", () => this._startLiveTest());
   }
 }
 

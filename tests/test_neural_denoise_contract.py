@@ -64,7 +64,8 @@ def test_rnnoise_is_dormant_and_not_user_facing() -> None:
     assert "async_denoise" not in websocket
     assert "RNNoise" not in panel
     assert "rnnoise" not in panel.lower()
-    assert "Original from Home Assistant" in panel
+    assert "preview.original_wav_base64" in panel
+    assert 'data-key="original"' in panel
     assert "Basic DSP" in panel
 
 

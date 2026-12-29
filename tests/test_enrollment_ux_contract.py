@@ -24,25 +24,19 @@ def test_browser_panel_keeps_upload_fallback_and_secure_context_message() -> Non
 
     assert "navigator.mediaDevices.getUserMedia" in panel
     assert "window.isSecureContext" in panel
-    assert "upload an existing WAV file" in panel
+    assert "import a WAV file" in panel
     assert "Test profile" in panel
 
 
 def test_selected_user_enrollment_status_is_explicit() -> None:
-    """The panel distinguishes an active profile from an update in progress."""
-    panel = (
-        ROOT / "www" / "speaker-recognition-calibration-panel.js"
-    ).read_text(encoding="utf-8")
-
-    assert "✓ Voice profile active" in panel
-    settings = (ROOT / "www" / "speaker-recognition-settings-panel.js").read_text(encoding="utf-8")
-    assert "of ${minimum} recordings ready" in settings
-    assert "Voice profile paused" in panel
-    assert "Checking voice profile status" in panel
-    assert "Record at least ${minimum} of the ${total} phrases below" in panel
-    assert "Voice matching may pause during the update" in panel
-    assert "keeps working until the update" not in panel
-    assert "Retraining existing profile" not in panel
+    """The panel distinguishes an active profile from a new draft."""
+    voices = (ROOT / "www" / "speaker-recognition-voices.js").read_text(encoding="utf-8")
+    assert all(state in voices for state in ("Active profile", "Profile paused", "Checking profile", "Draft saved"))
+    assert "of {min} ready" in voices
+    assert "Voice matching may pause during the update" in voices
+    assert "Apply replacement" in voices
+    assert "data-discard-clip" in voices
+    assert "profile_conflicts" in voices
 
 
 def test_satellite_enrollment_is_claimed_during_selected_satellite_stt() -> None:
@@ -125,7 +119,7 @@ def test_panel_advances_to_the_next_incomplete_phrase() -> None:
 
     assert "_nextIncompleteSample(afterIndex = -1)" in panel
     assert "new Set(this._readyIndexes())" in panel
-    assert "this._stagedIndexes().filter(index => !unavailable.includes(index))" in panel
+    assert "!unavailable.includes(index) && !repeated.includes(index)" in panel
     assert "this._sampleIndex = this._nextIncompleteSample(savedIndex)" in panel
     assert "this._sampleIndex = this._nextIncompleteSample(index)" in panel
     assert "Math.min(staged.length" not in panel

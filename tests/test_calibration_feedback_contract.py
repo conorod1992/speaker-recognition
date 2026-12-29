@@ -77,30 +77,15 @@ def test_legacy_feedback_api_remains_registered_for_compatibility() -> None:
     assert 'f"{DOMAIN}/decision_feedback"' in source
 
 
-def test_frontend_uses_compact_playable_review_workflow() -> None:
-    """Calibration defaults to a ten-item listen-and-label review surface."""
-    source = (ROOT / "www" / "speaker-recognition-panel.js").read_text(
-        encoding="utf-8"
-    )
-    calibration = (
-        ROOT / "www" / "speaker-recognition-calibration-panel.js"
-    ).read_text(encoding="utf-8")
-
-    # The inherited legacy surface remains available while the calibration subclass
-    # replaces its data source and interaction model with the bounded review API.
-    assert "Recognition calibration" in source
-    assert "speaker_recognition/decision_feedback" in source
-    assert 'type: "speaker_recognition/review_decisions"' in calibration
-    assert 'type: "speaker_recognition/decision_audio"' in calibration
-    assert 'type: "speaker_recognition/review_feedback"' in calibration
-    assert "Review the latest recognition results" in calibration
-    assert "▶ Play recording" in calibration
-    assert "<summary>Technical details</summary>" in calibration
-    assert "_renderFeedbackActions" in calibration
-    assert "Correctly unknown" in source
-    assert "Someone not enrolled" in source
-    assert 'data-review-ignore=' in source
-    assert "Recognition result ignored." in calibration
+def test_frontend_uses_paged_review_api_instead_of_legacy_history() -> None:
+    base = (ROOT / "www" / "speaker-recognition-panel.js").read_text(encoding="utf-8")
+    review = (ROOT / "www" / "speaker-recognition-calibration-panel.js").read_text(encoding="utf-8")
+    assert "speaker_recognition/decision_feedback" not in base
+    assert "speaker_recognition/decision_history" not in base
+    for route in ("review_decisions", "decision_audio", "review_feedback", "review_undo_feedback"):
+        assert f'speaker_recognition/{route}"' in review
+    assert "next_cursor" in review
+    assert "pending_count" in review
 
 
 def test_changed_ha_modules_compile() -> None:

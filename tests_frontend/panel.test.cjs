@@ -11,11 +11,12 @@ function setup(t, evaluation = false) {
   w.URL.revokeObjectURL = () => {};
   const files = ["panel", "calibration-panel", "enhancement-panel", "settings-panel"];
   if (evaluation) files.push("evaluation-panel");
-  for (const file of files) {
-    const source = readFileSync(join(__dirname, "../custom_components/speaker_recognition/www", `speaker-recognition-${file}.js`), "utf8");
-    w.eval(`{${source.replace(/^import .*;\r?\n/gm, "").replace(/^import\(.*\);\r?\n?/gm, "")}\n}`);
-  }
-  const p = w.document.createElement("speaker-recognition-settings-panel");
+  const read = file => readFileSync(join(__dirname, "../custom_components/speaker_recognition/www",
+    `speaker-recognition-${file}.js`), "utf8").replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, "");
+  const helpers = ["view", "styles", "locales", "results", "voices"].map(read);
+  // jsdom runs classic scripts. Production imports are exercised in real Chrome.
+  w.eval([...helpers, ...files.map(file => `{\n${read(file)}\n}`)].join("\n"));
+  const p = w.document.createElement(evaluation ? "speaker-recognition-evaluation-panel" : "speaker-recognition-settings-panel");
   w.document.body.append(p);
   p._status = {
     configured: true, users: [{ id: "alice", name: "Alice" }, { id: "bob", name: "Bob" }],
@@ -110,6 +111,8 @@ test("wrong-person feedback requires an explicit per-decision speaker", async t 
   p._panelSection = "calibration";
   p._render();
   const card = () => p.shadowRoot.querySelector('[data-feedback-card="first"]');
+  assert.equal(card().querySelector("select"), null);
+  card().querySelector("[data-correct-person]").click();
   const select = card().querySelector("select");
   assert.equal(select.value, "");
   assert.equal(select.querySelector('option[value="alice"]'), null);
@@ -118,7 +121,7 @@ test("wrong-person feedback requires an explicit per-decision speaker", async t 
   select.dispatchEvent(new w.Event("change", { bubbles: true }));
   p._render();
   assert.equal(card().querySelector("select").value, "__unknown__");
-  assert.equal(p.shadowRoot.querySelector('[data-feedback-card="second"] select').value, "");
+  assert.equal(p.shadowRoot.querySelector('[data-feedback-card="second"] select'), null);
   const sent = [];
   p._call = async message => { sent.push(message); return {}; };
   p._refreshHistory = async () => {};
@@ -141,16 +144,20 @@ test("setup requires evidence from the conversation proxy", t => {
   };
   p._render();
   const setupStatus = () => p.shadowRoot.getElementById("setupReadiness").textContent;
-  assert.match(setupStatus(), /○ Satellite test recognised/);
+  assert.match(setupStatus(), /expected person selected/);
   p.shadowRoot.getElementById("openSetupLiveTest").click();
   assert.equal(p._panelSection, "recognition");
   p._status.live_test_result.conversation_checked = true;
   p._status.live_test_result.identity_applied = true;
   p._render();
-  assert.match(setupStatus(), /✓ Satellite test recognised/);
+  p._activate("settings");
+  assert.doesNotMatch(setupStatus(), /Last verified test/);
+  p._status.live_test_result.source_confirmed = true;
+  p._render();
+  assert.match(setupStatus(), /Last verified test · Alice/);
   p._status.live_test_result.expected_user_id = "bob";
   p._render();
-  assert.match(setupStatus(), /○ Satellite test recognised/);
+  assert.match(setupStatus(), /expected person selected/);
 });
 
 test("a WAV can be imported for one profile recording", async t => {
@@ -187,6 +194,7 @@ test("resident-only calibration shows diagnostics without an apply action", t =>
     } },
   };
   p._render();
+  p._activate("calibration");
   const card = p.shadowRoot.getElementById("backendCalibration");
   assert.match(card.textContent, /False accepts are unmeasured/);
   assert.match(card.textContent, /recovered 4 of 12 reviewed misses/);
@@ -213,20 +221,22 @@ test("quality refresh preserves settings draft, caret, focus, and disclosure", t
 
 test("successful save clears only the saved entry's draft", async t => {
   const { p, w } = setup(t);
+  p._activate("settings");
   const input = p.shadowRoot.getElementById("backendUrl");
   input.value = "http://changed:8099";
   input.dispatchEvent(new w.Event("input", { bubbles: true }));
-  p._settingsDrafts.set("conversation:data-confidence", ".81");
+  p._settingsDrafts.set("conversation:min_confidence", ".81");
   p._call = async () => ({});
   p._refreshSettings = async () => { p._settings.main.backend_url = "http://changed:8099"; };
   await p._saveSettings({ backend_url: input.value }, "main");
-  assert.equal(p._settingsDrafts.has("main:backendUrl"), false);
-  assert.equal(p._settingsDrafts.has("conversation:data-confidence"), true);
+  assert.equal(p._settingsDrafts.has("main:backend_url"), false);
+  assert.equal(p._settingsDrafts.has("conversation:min_confidence"), true);
 });
 
 test("review audio node and playback position survive refresh", t => {
   const { p } = setup(t);
   p._history = { decisions: [{ decision_id: "d", has_audio: true, user_id: "alice", candidate_user_id: "alice", identity_eligible: true }] };
+  p._activate("calibration");
   p._reviewAudioUrls.set("d", "blob:test-audio");
   p._render();
   const audio = p.shadowRoot.querySelector("audio");
@@ -428,6 +438,7 @@ test("satellite failure unlocks the same phrase and cancellation names the origi
 
 test("local cleanup requires confirmation, revokes playback and reports incomplete deletion", async t => {
   const { p, w } = setup(t);
+  p._activate("settings");
   p._settings.review_audio = { enabled: true, max_clips: 10, max_days: 0, retained: 2 };
   p._render();
   const calls = [];
@@ -469,6 +480,7 @@ test("local cleanup requires confirmation, revokes playback and reports incomple
 
 test("privacy controls validate counts, persist opt-out and revoke existing and late playback", async t => {
   const { p, w } = setup(t);
+  p._activate("settings");
   p._settings.review_audio = { enabled: true, max_clips: 10, max_days: 0, retained: 2 };
   p._reviewAudioUrls.set("saved", "blob:old");
   p._history = { decisions: [{ decision_id: "late", has_audio: true }] };
@@ -566,17 +578,18 @@ test("performance displays coverage, confidence intervals and safe device names"
     latency: [{source: "<i>kitchen</i>", count: 12, p50_ms: 10, p95_ms: 88}],
   } };
   p._render();
+  p._activate("calibration");
   const report = p.shadowRoot.querySelector("#observedAssist");
   assert.ok(report);
   assert.match(report.textContent, /3 of 12/);
   assert.match(report.textContent, /88 ms/);
   assert.match(report.textContent, /56\.1%|56\.2%/);
   assert.equal(report.querySelector("i"), null);
-  for (const table of report.querySelectorAll("table")) {
-    const headers = Array.from(table.querySelectorAll("thead th")).slice(1);
-    for (const row of table.querySelectorAll("tbody tr")) {
-      assert.deepEqual(Array.from(row.cells).slice(1).map(cell => cell.dataset.label), headers.map(th => th.textContent));
-    }
+  assert.equal(report.querySelectorAll("dl.facts").length, 2);
+  for (const list of report.querySelectorAll("dl.facts")) {
+    assert.equal(list.querySelectorAll("dt").length, 3);
+    assert.equal(list.querySelectorAll("dd").length, 3);
+    assert.match(list.textContent, /Guests accepted/);
   }
 });
 
@@ -588,9 +601,9 @@ test("one-recording drafts and unpaired profiles get accurate guidance", t => {
   p._status.staged.alice = [0];
   p._replacementIndex = 3;
   p._render();
-  const status = p.shadowRoot.getElementById("selectedEnrollmentStatus");
-  assert.match(status.textContent, /profile paused/);
-  assert.match(status.textContent, /Recording 4.*Replacement saved/);
+  const status = p.shadowRoot.getElementById("voiceTask");
+  assert.match(status.textContent, /Profile paused/);
+  assert.match(status.textContent, /Replacing recording 4[\s\S]*Replacement saved/);
   assert.doesNotMatch(status.textContent, /more recordings|profile active/);
 });
 
@@ -600,23 +613,24 @@ test("the visible profile summary respects backend conflicts, busy state and ava
   p._status.staged = {};
   const summary = () => {
     p._render();
-    const badges = p.shadowRoot.querySelectorAll("#selectedEnrollmentStatus .profileChip");
+    const badges = p.shadowRoot.querySelectorAll("#voiceTask .heading .tag");
     assert.equal(badges.length, 1);
     return badges[0];
   };
-  assert.match(summary().textContent, /profile active/);
+  assert.match(summary().textContent, /Active profile/);
   p._status.profile_conflicts = { alice: "confirm" };
-  assert.match(summary().textContent, /profile paused/);
-  assert.equal(summary().classList.contains("ready"), false);
-  assert.equal(p.shadowRoot.getElementById("commitBtn").textContent, "Update voice profile");
+  assert.match(summary().textContent, /Profile paused/);
+  assert.doesNotMatch(summary().textContent, /Active profile/);
+  assert.equal(p.shadowRoot.getElementById("commitBtn"), null);
+  assert.ok(p.shadowRoot.getElementById("newDraftBtn"));
   p._status.profile_conflicts = {};
   p._status.training_status = { state: "retrying", user_id: "alice" };
   assert.match(summary().textContent, /Checking/);
-  assert.equal(summary().classList.contains("ready"), false);
+  assert.doesNotMatch(summary().textContent, /Active profile/);
   p._status.training_status.user_id = "bob";
-  assert.match(summary().textContent, /profile active/);
+  assert.match(summary().textContent, /Active profile/);
   p._status.backend_loaded = false;
-  assert.match(summary().textContent, /profile paused/);
+  assert.match(summary().textContent, /Profile paused/);
 });
 
 test("one resident's restore problem stays visible after another profile succeeds", t => {
@@ -686,21 +700,23 @@ test("a retake asks for the original phrase and full retraining remains optional
   select.value = "1";
   select.dispatchEvent(new w.Event("change"));
   assert.equal(p._sampleIndex, 0);
-  assert.match(p.shadowRoot.querySelector(".phrase").textContent, /Replacement phrase.*C/);
+  assert.match(p.shadowRoot.querySelector(".prompt").textContent, /Replacement phrase[\s\S]*C/);
   assert.doesNotMatch(p.shadowRoot.textContent, /Recording 1 replaced/);
   p.shadowRoot.getElementById("cancelReplaceBtn").click();
-  assert.match(p.shadowRoot.querySelector(".sampleProgress").textContent, /Optional/);
-  assert.doesNotMatch(p.shadowRoot.querySelector(".trainingAction").textContent, /more recordings needed/);
+  assert.ok(p.shadowRoot.getElementById("newDraftBtn"));
+  assert.equal(p.shadowRoot.getElementById("recorder"), null);
+  assert.doesNotMatch(p.shadowRoot.getElementById("voiceTask").textContent, /more needed/);
   p._status.enrolled_users = ["bob"];
   p._render();
-  assert.match(p.shadowRoot.querySelector(".sampleProgress").textContent, /0 of 5 recordings ready/);
+  assert.match(p.shadowRoot.querySelector("#selectedEnrollmentStatus").textContent, /0 of 5 ready/);
 });
 
 const comparisonClip = { original_wav_base64: "d2F2MQ==", enhanced_wav_base64: "d2F2Mg==", sample_rate: 16000 };
 
 test("clearing review recordings removes both live comparison players and blocks late replies", async t => {
   const { p, w } = setup(t);
-  p._status.live_test_result = { utterance_sequence: 4, stt_entity_id: "stt.a" };
+  p._status.live_test_result = { source_confirmed: true, utterance_sequence: 4, stt_entity_id: "stt.a" };
+  p._activate("recognition");
   p._settings.review_audio = { enabled: true, max_clips: 10, max_days: 0, retained: 1 };
   p._call = async () => comparisonClip;
   await p._loadEnhancementPreview(4);
@@ -709,6 +725,7 @@ test("clearing review recordings removes both live comparison players and blocks
   w.confirm = () => true;
   p._refreshHistory = async () => {};
   p._call = async () => ({ ...p._settings.review_audio, retained: 0, removed: 1 });
+  p._activate("settings");
   await p._saveReviewPrivacy(true);
   assert.equal(p._enhancementPreview, null);
   assert.equal(p.shadowRoot.querySelectorAll(".audioCompare audio[src]").length, 0);
@@ -779,6 +796,7 @@ test("enrollment playback stops on user change, failed playback and disconnect",
     removeAttribute(key) { delete this[key]; }
   };
   p._lastWav = Uint8Array.of(1, 2);
+  w.confirm = () => true;
   await p._playRecording();
   const select = p.shadowRoot.getElementById("userSelect");
   select.value = "bob";
@@ -812,9 +830,10 @@ test("disappearing users cannot transfer an active microphone take to another pr
 
 test("identical live clips keep both players on refresh and stop both on dismissal", async t => {
   const { p } = setup(t);
-  p._status.live_test_result = { utterance_sequence: 4, stt_entity_id: "stt.a" };
+  p._status.live_test_result = { source_confirmed: true, utterance_sequence: 4, stt_entity_id: "stt.a" };
   p._call = async () => ({ ...comparisonClip, enhanced_wav_base64: comparisonClip.original_wav_base64 });
   await p._loadEnhancementPreview(4);
+  p._activate("recognition");
   const players = () => [...p.shadowRoot.querySelectorAll(".audioCompare audio[src]")];
   const [original, enhanced] = players();
   p._render();
@@ -835,7 +854,7 @@ test("offline media is visible, excluded from ready counts and recoverable", t =
   const button = p.shadowRoot.querySelector('[data-sample="1"]');
   assert.match(button.title, /unavailable/i);
   assert.doesNotMatch(button.textContent, /\u2713/);
-  assert.match(p.shadowRoot.querySelector(".sampleProgress").textContent, /4 of 5/);
+  assert.match(p.shadowRoot.querySelector("#selectedEnrollmentStatus").textContent, /4 of 5/);
   assert.doesNotMatch(p.shadowRoot.querySelector("#selectedEnrollmentStatus").textContent, /ready to update/i);
   assert.equal(p._nextIncompleteSample(-1), 1);
   assert.ok(p.shadowRoot.querySelector("#commitBtn").disabled);
@@ -844,11 +863,11 @@ test("offline media is visible, excluded from ready counts and recoverable", t =
   p._render();
   assert.ok(!p.shadowRoot.querySelector("#commitBtn").disabled);
   p._status.staged = {};
-  p._status.promoted_samples = [{ user: "alice" }];
+  p._status.promoted_samples = [{ user: "alice", decision_id: "missing", reason: "missing" }];
   p._status.unavailable_promotions = ["alice"];
   p._render();
   assert.ok(p.shadowRoot.querySelector("#trainPromotedBtn").disabled);
-  assert.ok(!p.shadowRoot.querySelector("#discardPromotedBtn").disabled);
+  assert.ok(!p.shadowRoot.querySelector("[data-discard-clip]").disabled);
   assert.match(p.shadowRoot.textContent, /restore media access/i);
 });
 
@@ -865,21 +884,22 @@ test("training guidance never reports an unusable or missing take as ready", t =
   assert.match(status(), /record again|retake/i);
   assert.equal(p._nextIncompleteSample(0), 1);
   assert.match(p.shadowRoot.querySelector('[data-sample="1"]').title, /retake/i);
-  assert.match(p.shadowRoot.querySelector(".sampleProgress").textContent, /5 recordings ready/);
+  assert.match(status(), /5 of 5 ready/);
+  assert.doesNotMatch(status(), /Ready to train/);
   p._status.staged = { alice: [0] };
   p._status.unavailable_drafts = { alice: [0] };
   p._replacementIndex = 3;
   p._render();
-  assert.doesNotMatch(status(), /train to apply/i);
+  assert.doesNotMatch(status(), /Apply it to keep/i);
   assert.match(status(), /unavailable/i);
   p._status.unavailable_drafts = {};
   p._status.enrollment_quality.alice.samples = { 0: { assessment: "insufficient_speech" } };
   p._render();
-  assert.doesNotMatch(status(), /train to apply/i);
+  assert.doesNotMatch(status(), /Apply it to keep/i);
   assert.match(status(), /retake/i);
   p._status.enrollment_quality.alice.samples = {};
   p._render();
-  assert.match(status(), /train to apply/i);
+  assert.match(status(), /Apply it to keep/i);
 });
 
 for (const bulk of [false, true]) {
@@ -888,7 +908,7 @@ for (const bulk of [false, true]) {
     const released = [];
     w.URL.revokeObjectURL = url => released.push(url);
     w.confirm = () => true;
-    p._status.live_test_result = { utterance_sequence: 4, stt_entity_id: "stt.a" };
+    p._status.live_test_result = { source_confirmed: true, utterance_sequence: 4, stt_entity_id: "stt.a" };
     p._history = { decisions: [
       { decision_id: "one", has_audio: true, utterance_sequence: 4 },
       { decision_id: "two", has_audio: true, utterance_sequence: 5 },
@@ -897,6 +917,7 @@ for (const bulk of [false, true]) {
     for (const id of ["one", "two", "keep"]) p._reviewAudioUrls.set(id, "blob:" + id);
     p._call = async () => comparisonClip;
     await p._loadEnhancementPreview(4);
+    p._activate("calibration");
     const old = p.shadowRoot.querySelector('[data-review-audio="one"]');
     assert.ok(old.hasAttribute("src"));
     p._call = async () => ({ dismissed: bulk ? 2 : true });
@@ -917,7 +938,7 @@ test("STT-only reviews confirm a speaker separately from Assist identity", async
   p._history = { decisions: [row] };
   p._panelSection = "calibration";
   p._render();
-  assert.match(p.shadowRoot.textContent, /Recognised as Alice .*identity not applied/);
+  assert.match(p.shadowRoot.textContent, /Matched Alice[\s\S]*No Conversation result/);
   const sent = [];
   p._call = async msg => { sent.push(msg); return {}; };
   p._refreshHistory = async () => {};
@@ -933,7 +954,7 @@ test("STT-only reviews confirm a speaker separately from Assist identity", async
   row.identity_applied = true;
   row.identity_eligible = true;
   p._render();
-  assert.match(p.shadowRoot.textContent, /Recognised as Alice .*identity applied/);
+  assert.match(p.shadowRoot.textContent, /Matched Alice[\s\S]*Assist used Alice/);
 });
 
 test("wait guidance is per proxy and warns about censored timeouts", t => {

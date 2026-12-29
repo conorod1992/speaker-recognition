@@ -41,10 +41,10 @@ def test_frontend_is_registered_to_settings_panel() -> None:
     assert 'BASE_PANEL_MODULE = "speaker-recognition-settings-panel.js"' in frontend
     assert 'module_url=f"{STATIC_URL}/{BASE_PANEL_MODULE}"' in frontend
     assert "speaker-recognition-evaluation-panel.js" not in frontend
-    assert "Use basic audio cleanup for speech-to-text" in panel
-    assert "Advanced recognition settings" in panel
+    assert "Basic DSP for transcription" in panel
+    assert "Advanced recognition thresholds" in panel
     assert "Recognition service address" in panel
-    assert "Advanced identity setting" in panel
+    assert "Identity threshold" in panel
     assert "speaker_recognition/update_settings" in panel
 
 
@@ -61,8 +61,9 @@ def test_settings_only_offer_safe_proxy_sources() -> None:
     assert "hass.states.async_all()" in backend
     assert '"stt_options": _available_proxy_sources(' in backend
     assert '"conversation_options": _available_proxy_sources(' in backend
-    assert 'entry.stt_options' in panel
-    assert 'entry.conversation_options' in panel
+    assert 'entry[kind + "_options"]' in panel
+    assert 'this._renderService(entry, "stt")' in panel
+    assert 'this._renderService(entry, "conversation")' in panel
 
 def test_settings_backend_module_compiles() -> None:
     py_compile.compile(str(HA / "settings_websocket.py"), doraise=True)

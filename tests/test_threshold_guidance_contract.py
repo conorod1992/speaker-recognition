@@ -30,14 +30,16 @@ def test_frontend_requires_explicit_apply_and_explains_limitations() -> None:
 
     assert 'PANEL_ELEMENT = "speaker-recognition-settings-panel"' in frontend
     assert "speaker-recognition-settings-panel.js" in frontend
-    assert 'import "./speaker-recognition-calibration-panel.js"' in settings_panel
-    assert "Keep current conversation identity setting" in calibration_panel
+    assert 'import "./speaker-recognition-enhancement-panel.js"' in settings_panel
+    tests = (ROOT / "www" / "speaker-recognition-enhancement-panel.js").read_text(encoding="utf-8")
+    assert 'import "./speaker-recognition-calibration-panel.js"' in tests
+    assert "No better setting verified" in calibration_panel
     assert "False accepts are unmeasured" in calibration_panel
     assert "Apply recommendation" in calibration_panel
     assert "apply_recommended_threshold" in calibration_panel
-    assert "Some missed recognitions happened before this identity setting was checked" in calibration_panel
+    assert "Some misses happened before Assist checked identity" in calibration_panel
     assert "Wrong-person matches are weighted more heavily" in calibration_panel
-    assert "<summary>Technical details</summary>" in calibration_panel
+    assert "Compare on the same later recordings" in calibration_panel
 
 
 def test_changed_python_modules_compile() -> None:

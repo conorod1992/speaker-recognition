@@ -160,12 +160,12 @@ def test_evaluation_ui_surfaces_duration_table_and_per_turn_prefix_diagnostics()
 
     assert "ECAPA audio-length experiment" in frontend
     assert "Eligible labelled trials" in frontend
-    assert "1.0 s" in frontend
-    assert "1.5 s" in frontend
-    assert "2.0 s" in frontend
+    assert '["1.0", "1.5", "2.0"]' in frontend
+    assert "prefix.paired_full" in frontend
+    assert "prefix.paired_authoritative" in frontend
     assert "2.5 s" not in frontend
     assert "Projected Assist latency" in frontend
-    assert "only utterances long enough" in frontend
+    assert "same labelled turns" in frontend
     assert "ECAPA early-audio diagnostics" in frontend
 
 
