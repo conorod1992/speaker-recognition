@@ -2,8 +2,10 @@
 
 import pytest
 
+from custom_components.speaker_recognition.const import DOMAIN
+from custom_components.speaker_recognition.enrollment import async_stage_pcm_sample, staged_samples
 from custom_components.speaker_recognition.telemetry import get_decision_history
-from tests_real_ha.test_review_retention import _call, _decision, _setup_integration
+from tests_real_ha.test_review_retention import _call, _decision, _event_data, _setup_integration
 
 pytestmark = pytest.mark.asyncio
 
@@ -79,3 +81,50 @@ async def test_cleanup_preview_refuses_unconfirmed_new_data(hass, hass_ws_client
     result = await _call(client, "delete_local_data", confirm=True, expected_counts=counts)
     assert result["error"]["code"] == "data_changed"
     assert history.review_audio_for_decision(incoming)
+
+
+@pytest.mark.parametrize("change", ["retake", "rollover", "feedback", "comparison", "pending"])
+async def test_cleanup_rejects_changed_items_with_identical_counts(
+    hass, hass_ws_client, tmp_path, change
+):
+    hass.config.media_dirs = {"local": str(tmp_path)}
+    await _setup_integration(hass)
+    history = get_decision_history(hass)
+    evaluation = hass.data[DOMAIN]["live_model_evaluation"]
+    client = await hass_ws_client(hass)
+    await async_stage_pcm_sample(hass, "alice", 0, bytes([1, 0]) * 16000, 16000)
+    for sequence in range(1, 201):
+        history.record_event(_event_data(sequence))
+    evaluation.pending = {"trial_id": "one", "authoritative": {}, "shadow": {}}
+    evaluation.label_pending("alice")
+
+    async def preview():
+        return (await _call(client, "settings"))["result"]
+
+    async def erase(settings):
+        return await _call(client, "delete_local_data", confirm=True,
+                           expected_counts=settings["local_data"],
+                           confirmation=settings["local_data_confirmation"])
+
+    initial = await preview()
+    token = initial["local_data_confirmation"]
+    assert token and "alice" not in token
+    assert (await preview())["local_data_confirmation"] == token
+    if change == "retake":
+        await async_stage_pcm_sample(hass, "alice", 0, bytes([2, 0]) * 16000, 16000)
+    elif change == "rollover":
+        history.record_event(_event_data(201))
+    elif change == "feedback":
+        history.add_feedback(history.recent(1)[0]["decision_id"], "correct", "alice")
+    else:
+        evaluation.pending = {"trial_id": "two", "authoritative": {}, "shadow": {}}
+        if change == "comparison":
+            evaluation.clear()
+            evaluation.label_pending("alice")
+    latest = await preview()
+    assert latest["local_data"] == initial["local_data"]
+    assert latest["local_data_confirmation"] != token
+    assert (await erase(initial))["error"]["code"] == "data_changed"
+    assert staged_samples(hass, "alice") and history.count == 200 and evaluation.records
+    assert (await erase(latest))["success"]
+    assert not staged_samples(hass, "alice") and not history.count and not evaluation.records

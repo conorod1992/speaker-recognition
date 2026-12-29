@@ -672,6 +672,10 @@ class DecisionHistory:
         """Count retained decisions without copying their private fields."""
         return len(self._records)
 
+    def decision_ids(self) -> list[str | None]:
+        """Identify the exact history shown in a local cleanup preview."""
+        return [row.get("decision_id") for row in self._records]
+
     def recent(self, limit: int = 25) -> list[dict[str, Any]]:
         """Return newest decisions first."""
         return [dict(item) for item in reversed(self._records[-limit:])]

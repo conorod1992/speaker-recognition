@@ -107,6 +107,14 @@ class LiveModelEvaluation:
     def records(self) -> list[dict[str, Any]]:
         return [dict(item) for item in self._records]
 
+    def cleanup_snapshot(self) -> tuple[list[str | None], str | None, str | None]:
+        """Identify saved and unfinished trials without copying model scores."""
+        return (
+            [row.get("trial_id") for row in self._records],
+            (self.pending or {}).get("trial_id"),
+            (self._current or {}).get("trial_id"),
+        )
+
     def _prune_stale_current(self) -> None:
         current = self._current
         if not isinstance(current, dict):

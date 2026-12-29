@@ -33,7 +33,7 @@ from .const import (
     effective_use_basic_dsp,
 )
 from .profile_state import profile_update_busy
-from .local_cleanup import cleanup_counts
+from .local_cleanup import cleanup_preview
 from .proxy import validate_proxy_source
 from .telemetry import get_decision_history
 
@@ -206,12 +206,14 @@ def websocket_settings(
             )
 
     history = get_decision_history(hass)
+    counts, confirmation = cleanup_preview(hass)
     connection.send_result(
         msg["id"],
         {
             "main": main,
             "review_audio": history.retention_settings() if history else None,
-            "local_data": cleanup_counts(hass),
+            "local_data": counts,
+            "local_data_confirmation": confirmation,
             "stt_entries": stt_entries,
             "conversation_entries": conversation_entries,
         },
