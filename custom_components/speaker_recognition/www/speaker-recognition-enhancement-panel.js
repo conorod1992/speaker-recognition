@@ -26,6 +26,7 @@ class SpeakerRecognitionTestPanel extends BasePanel {
   }
 
   async _loadEnhancementPreview(sequence) {
+    if (this._settingsBusy === "privacy" || this._history?.retention?.enabled === false) return;
     this._clearEnhancementPreview();
     const request = this._enhancementRequest = {};
     this._enhancementBusy = true;
@@ -39,8 +40,11 @@ class SpeakerRecognitionTestPanel extends BasePanel {
       if (request !== this._enhancementRequest || !this.isConnected ||
           sequence !== this._status?.live_test_result?.utterance_sequence) return;
       this._enhancementPreview = preview;
-      if (preview.expires_at) {
-        const deadline = Date.parse(preview.expires_at);
+      // Only keep the comparison in memory while it is being used. The
+      // server may have received a retention change from another session.
+      {
+        const deadline = Math.min(Date.now() + 60000,
+          preview.expires_at ? Date.parse(preview.expires_at) : Infinity);
         const expire = () => {
           if (this._enhancementPreview !== preview) return;
           const remaining = deadline - Date.now();
@@ -48,7 +52,8 @@ class SpeakerRecognitionTestPanel extends BasePanel {
             this._enhancementExpiry = setTimeout(expire, Math.min(remaining, 2147483647));
             return;
           }
-          this._clearEnhancementPreview(this._t("This test recording has expired."));
+          this._clearEnhancementPreview(preview.expires_at && Date.parse(preview.expires_at) <= Date.now()
+            ? this._t("This test recording has expired.") : "");
           this._render();
         };
         expire();

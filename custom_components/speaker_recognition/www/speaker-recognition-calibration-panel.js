@@ -39,6 +39,17 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     this._clearEnhancementPreview?.();
   }
 
+  _syncRetention(retention) {
+    if (!retention) return;
+    if (retention.enabled === false || retention.retained === 0) {
+      this._clearReviewPlayback();
+      for (const row of this._history?.decisions || []) row.has_audio = false;
+    }
+    if (this._history) this._history.retention = retention;
+    if (this._settings) this._settings.review_audio = retention;
+    if (retention.enabled === false) this._clearDrafts?.("privacy", ["enabled"]);
+  }
+
   disconnectedCallback() {
     this._clearReviewPlayback();
     super.disconnectedCallback();
@@ -57,6 +68,7 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
         return;
       }
       this._history = page;
+      this._syncRetention(page.retention);
       if (!silent) this._historyMessage = "";
       const activeIds = new Set(page.decisions.filter(item => item.has_audio).map(item => item.decision_id));
       for (const id of this._reviewAudioUrls.keys()) {
@@ -152,7 +164,7 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
   }
 
   async _playReviewAudio(decisionId) {
-    if (this._audioRequests.has(decisionId)) return;
+    if (this._audioRequests.has(decisionId) || this._settingsBusy === "privacy" || this._history?.retention?.enabled === false) return;
     let url = this._reviewAudioUrls.get(decisionId);
     if (!url) {
       const generation = this._playbackGeneration;
@@ -204,6 +216,16 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
 
   async _reviewWrite(message, saved) {
     if (this._reviewBusy) return;
+    if (message.type.includes("/review_dismiss")) {
+      // HA can remove a recording from memory before persistence fails.
+      this._playbackGeneration++;
+      const ids = message.decision_ids || [message.decision_id];
+      for (const id of ids) this._releasePlayback(id);
+      if (this._history?.decisions.some(row => ids.includes(row.decision_id) &&
+          row.utterance_sequence != null && row.utterance_sequence === this._enhancementSequence)) {
+        this._clearEnhancementPreview?.();
+      }
+    }
     this._reviewBusy = true;
     this._render();
     try {
@@ -216,6 +238,7 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     } catch (error) {
       this._historyTone = "warning";
       this._historyMessage = this._errorText(error);
+      if (error.code === "save_failed") await this._refreshHistory(true);
     } finally {
       this._reviewBusy = false;
       this._render();

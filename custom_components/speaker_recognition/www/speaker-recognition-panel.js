@@ -936,6 +936,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
   _activate(section) {
     if (this._panelSection === section) return;
     if (this._recordingPending) this._clearLocalRecording();
+    if (this._panelSection === "recognition") this._clearEnhancementPreview?.();
     this._stopRecordingPlayback();
     for (const audio of this.shadowRoot.querySelectorAll("audio")) {
       if (!audio.paused) audio.pause();

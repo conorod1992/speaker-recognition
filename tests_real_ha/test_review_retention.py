@@ -70,6 +70,21 @@ async def test_count_and_disabled_settings_survive_reload(hass, hass_ws_client):
     assert not restarted.review_recent()[0]["has_audio"]
 
 
+async def test_an_old_limits_form_cannot_reenable_review_recording(hass, hass_ws_client):
+    await _setup_integration(hass)
+    first, other = await hass_ws_client(hass), await hass_ws_client(hass)
+    history = get_decision_history(hass)
+    before = dict(enabled=True, max_clips=10, max_days=0)
+    disabled = dict(before, enabled=False)
+    assert (await _call(other, "configure_review_audio", **disabled, expected=before))["success"]
+    response = await _call(first, "configure_review_audio", **dict(before, max_days=7), expected=before)
+    assert response["error"]["code"] == "settings_changed"
+    _decision(hass, history, 1)
+    assert history.review_audio_ids() == []
+    assert not history.retention_settings()["enabled"]
+    assert (await _call(first, "configure_review_audio", **before, expected=disabled))["success"]
+
+
 async def test_history_eviction_removes_playback_even_without_new_audio(hass, hass_ws_client):
     await _setup_integration(hass)
     history = get_decision_history(hass)

@@ -1431,3 +1431,60 @@ test("guest counts exclude wrong residents and terminal tests do not promise mor
   assert.doesNotMatch(content(), /Waiting for the Conversation proxy/);
   assert.match(content(), /Transcription failed/);
 });
+
+test("cleanup success keeps recording off when follow-up reads fail", async t => {
+  const { p, w } = setup(t);
+  const old = { enabled: true, max_days: 0, max_clips: 10, retained: 1 };
+  p._settings.review_audio = old;
+  p._activate("settings");
+  p._hass = { states: {} };
+  w.confirm = () => true;
+  const writes = [];
+  p._call = async msg => {
+    if (msg.type.endsWith("/delete_local_data")) return { deleted: true };
+    if (msg.type.endsWith("/configure_review_audio")) {
+      writes.push(msg);
+      return { ...old, enabled: false, retained: 0, removed: 0 };
+    }
+    throw new Error("offline");
+  };
+  await p._deleteLocalData();
+  assert.equal(p.shadowRoot.getElementById("keepReviewAudio").checked, false);
+  await p._saveReviewPrivacy(false);
+  assert.equal(writes[0].enabled, false);
+  assert.equal(writes[0].expected.enabled, false);
+});
+
+test("remote opt-out revokes all players and invalidates late audio", async t => {
+  const { p } = setup(t);
+  p._status.live_test_result = { utterance_sequence: 4, source_confirmed: true };
+  p._activate("recognition");
+  p._call = async () => comparisonClip;
+  await p._loadEnhancementPreview(4);
+  const players = [...p.shadowRoot.querySelectorAll(".audioCompare audio")];
+  assert.equal(players.length, 2);
+  p._reviewAudioUrls.set("old", "blob:old");
+  p._hass = { states: {} };
+  p._history = { decisions: [{ decision_id: "old", has_audio: true }] };
+  p._call = async () => ({ ...p._settings, review_audio: { enabled: false, retained: 0 } });
+  await p._refreshSettings();
+  assert.equal(p._reviewAudioUrls.size, 0);
+  assert.equal(p._history.decisions[0].has_audio, false);
+  assert.ok(players.every(player => !player.hasAttribute("src")));
+  assert.equal(p._enhancementPreview, null);
+  assert.equal(p.shadowRoot.getElementById("compareAudio"), null);
+});
+
+test("review dismissal releases local playback even on a storage error", async t => {
+  const { p, w } = setup(t);
+  w.confirm = () => true;
+  p._history = { decisions: [{ decision_id: "old", has_audio: true }] };
+  p._reviewAudioUrls.set("old", "blob:old");
+  p._activate("calibration");
+  const audio = p.shadowRoot.querySelector("[data-review-audio]");
+  p._call = async () => { throw { code: "save_failed", message: "Disk full" }; };
+  await p._dismissReview("old");
+  assert.equal(p._reviewAudioUrls.size, 0);
+  assert.equal(audio.hasAttribute("src"), false);
+  assert.match(p._historyMessage, /Disk full/);
+});

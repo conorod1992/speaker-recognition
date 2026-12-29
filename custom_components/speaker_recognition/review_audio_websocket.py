@@ -246,6 +246,11 @@ async def websocket_review_dismiss_all(
 
 @websocket_api.websocket_command({
     vol.Required("type"): f"{DOMAIN}/configure_review_audio",
+    vol.Optional("expected"): {
+        vol.Required("enabled"): bool,
+        vol.Required("max_clips"): int,
+        vol.Required("max_days"): int,
+    },
     vol.Required("enabled"): bool,
     vol.Required("max_clips"): vol.All(int, vol.Range(min=1, max=10)),
     vol.Required("max_days"): vol.All(int, vol.Range(min=0, max=3650)),
@@ -282,6 +287,14 @@ async def _update_retention(hass, connection, msg, policy):
     try:
         # A concurrent promotion must finish copying before the clear can return.
         async with promotion_lock(hass):
+            if "expected" in msg:
+                current = history.retention_settings()
+                if any(current[key] != value for key, value in msg["expected"].items()):
+                    connection.send_error(
+                        msg["id"], "settings_changed",
+                        "Review audio settings changed. Check the latest policy and try again.",
+                    )
+                    return
             settings = await history.async_set_retention(policy, clear=policy is None)
     except OSError:
         connection.send_error(msg["id"], "save_failed", "Could not persist audio settings. Check storage and retry.")

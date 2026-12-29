@@ -145,6 +145,7 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
   _refreshSettings(silent = false) {
     return this._query("settings", { type: "speaker_recognition/settings" }, data => {
       this._settings = data;
+      this._syncRetention(data.review_audio);
       if (!silent) this._settingsMessage = "";
     }, error => {
       this._settingsTone = "warning";
@@ -424,6 +425,7 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     const generation = this._recordingGeneration;
     this._settingsTone = "";
     this._settingsMessage = this._t("Deleting local data…");
+    this._clearReviewPlayback();
     this._render();
     try {
       const current = this._settings;
@@ -432,6 +434,13 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
         ...(current.local_data ? { expected_counts: current.local_data } : {}),
         ...(current.local_data_confirmation ? { confirmation: current.local_data_confirmation } : {}),
       });
+      this._inFlight.delete("settings");
+      this._inFlight.delete("reviews");
+      this._syncRetention({ enabled: false, max_days: 0, max_clips: 10, retained: 0 });
+      if (this._settings) {
+        this._settings.local_data = null;
+        this._settings.local_data_confirmation = null;
+      }
       if (generation === this._recordingGeneration) {
         this._clearLocalRecording();
         this._replacementIndex = null;
@@ -463,6 +472,7 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     const enabled = this.shadowRoot.getElementById("keepReviewAudio").checked;
     if (!clear && (!count.reportValidity() || !days.reportValidity())) return;
     const max_clips = Number(count.value), max_days = Number(days.value);
+    const expected = { enabled: current.enabled, max_days: current.max_days, max_clips: current.max_clips };
     const shorter = max_clips < current.retained || (max_days && (!current.max_days || max_days < current.max_days));
     if (clear || (current.retained && (!enabled || shorter))) {
       const action = clear || !enabled ? "Delete all review recordings, including reviewed clips?" : "Delete recordings outside the new limits?";
@@ -471,18 +481,16 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     this._settingsBusy = "privacy";
     this._settingsTone = "";
     this._settingsMessage = this._t("Updating audio settings…");
+    this._clearReviewPlayback();
     this._render();
     try {
       const result = await this._call(clear
         ? { type: "speaker_recognition/clear_review_audio", confirm: true }
-        : { type: "speaker_recognition/configure_review_audio", enabled, max_days, max_clips });
+        : { type: "speaker_recognition/configure_review_audio", enabled, max_days, max_clips, expected });
       this._clearReviewPlayback();
       this._inFlight.delete("settings");
-      this._settings.review_audio = result;
-      if (this._history) {
-        this._history.retention = result;
-        if (clear || !enabled) for (const row of this._history.decisions) row.has_audio = false;
-      }
+      this._inFlight.delete("reviews");
+      this._syncRetention(result);
       if (!clear) this._clearDrafts("privacy");
       this._settingsTone = "good";
       this._settingsMessage = this._t("Audio settings updated. {n} review recordings removed.", { n: Number(result.removed) });
@@ -490,6 +498,9 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     } catch (err) {
       this._settingsTone = "warning";
       this._settingsMessage = this._errorText(err);
+      this._clearReviewPlayback();
+      if (err?.code === "settings_changed") this._clearDrafts("privacy");
+      await Promise.all([this._refreshHistory(true), this._refreshSettings(true)]);
     } finally {
       this._settingsBusy = "";
       this._render();

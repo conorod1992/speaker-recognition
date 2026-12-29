@@ -132,7 +132,7 @@ function queuedClips(p, rows, blocked) {
     ${p._stagedIndexes().length || p._replacementIndex != null
       ? `<p>${t(p._replacementIndex != null ? "Finish replacing the recording first. These copies will stay queued."
           : "These clips will be included when you finish the new draft.")}</p>`
-      : `<button id="trainPromotedBtn" ${blocked || p._locked() || p._trainingBlocked() ? "disabled" : ""}>${t("Update with confirmed clips")}</button>`}
+      : `<button id="trainPromotedBtn" ${blocked || p._lastWav || p._locked() || p._trainingBlocked() ? "disabled" : ""}>${t("Update with confirmed clips")}</button>`}
     ${rows.length > 1 ? `<button class="link danger" id="discardPromotedBtn" ${disabled}>${t("Discard all {n}…", { n: rows.length })}</button>` : ""}
   </section>`;
 }
