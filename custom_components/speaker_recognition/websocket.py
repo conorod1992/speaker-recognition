@@ -169,8 +169,11 @@ async def websocket_status(
     backend_profiles = sorted((set(configured) & remote & active) - conflicts
                               - set(getattr(runtime, "restore_failures", set())))
     receipts = {}
+    profile_signature = None
     if isinstance(runtime, SpeakerRecognition) and entry.state is ConfigEntryState.LOADED:
         receipts = runtime.operation_receipts(active)
+        backend_profiles = sorted(set(backend_profiles) & await runtime._eligible_users())
+        profile_signature = runtime.profile_signature(set(backend_profiles))
     conflicts |= (active & remote) - set(configured)
     names = {user.id: user.name for user in auth_users if not user.system_generated}
     inactive = [{"id": user, "name": names.get(user) or "Deleted account"}
@@ -230,6 +233,7 @@ async def websocket_status(
             "backend_unavailable": bool(getattr(runtime, "backend_unavailable", False)),
             "backend_loaded": runtime is not None and entry.state is ConfigEntryState.LOADED,
             "backend_profiles": backend_profiles,
+            "profile_signature": profile_signature,
             "versioned_profiles": bool(getattr(runtime, "versioned", False)),
             "training_status": domain_data.get("training_status", {}),
             "training_receipts": receipts,
@@ -308,17 +312,39 @@ async def websocket_status(
 async def websocket_profile_health(hass, connection, msg):
     entry = _main_entry(hass)
     runtime = getattr(entry, "runtime_data", None) if entry else None
-    if runtime is None:
+    if not isinstance(runtime, SpeakerRecognition) or entry.state is not ConfigEntryState.LOADED:
         connection.send_result(msg["id"], {"available": False, "profiles": []})
         return
     try:
-        payload = await runtime._async_get("/profiles/diagnostics")
+        # Compare the same roster that can actually participate in recognition.
+        # Removing a disallowed nearest neighbour after ranking loses the runner-up.
+        eligible = (await runtime._eligible_users() & runtime.enrolled_users) - runtime.restore_failures
+        signature = runtime.profile_signature(eligible)
+        if not eligible:
+            payload = {"profiles": []}
+        elif runtime.scoped_diagnostics:
+            revisions = {user: runtime._revisions[user] for user in eligible}
+            payload = await runtime._async_post(
+                "/profiles/diagnostics", {"profile_revisions": revisions}, timeout_seconds=10
+            )
+            if payload.get("profile_revisions") != revisions:
+                raise ValueError("Stale profile diagnostics")
+        else:
+            payload = await runtime._async_get("/profiles/diagnostics")
         rows = payload.get("profiles")
         if not isinstance(rows, list):
             raise ValueError("Invalid profile diagnostics")
         users = {user.id: user.name or user.id for user in await hass.auth.async_get_users()
                  if user.is_active and not user.system_generated}
-        eligible = (await runtime._eligible_users()) & runtime.enrolled_users & set(users)
+        current = (await runtime._eligible_users() & runtime.enrolled_users) - runtime.restore_failures
+        if (getattr(entry, "runtime_data", None) is not runtime
+                or entry.state is not ConfigEntryState.LOADED
+                or current != eligible or not eligible <= users.keys()
+                or runtime.profile_signature(current) != signature
+                or entry.options.get(CONF_VOICE_SAMPLES, []) != runtime.voice_samples
+                or profile_update_busy(hass.data[DOMAIN])):
+            raise ValueError("Profiles changed during diagnostics")
+        profiles = {row[CONF_USER]: row for row in runtime.voice_samples}
         result = []
         for row in rows:
             if not isinstance(row, dict) or row.get("user_id") not in eligible:
@@ -328,15 +354,33 @@ async def websocket_profile_health(hass, connection, msg):
             competitor = item.get("nearest_user_id")
             item["nearest_user_name"] = users.get(competitor) if competitor in eligible else None
             if competitor is not None and competitor not in eligible:
-                item.update(nearest_user_id=None, nearest_similarity=None, separation=None, low_separation=False)
-            warnings = item.get("sample_warnings", [])
-            item["sample_warnings"] = [dict(warning, competing_user_name=users[warning["competing_user_id"]])
-                for warning in warnings if isinstance(warning, dict) and warning.get("competing_user_id") in eligible]
+                item.update(nearest_user_id=None, nearest_similarity=None, separation=None,
+                            low_separation=False, comparison_unavailable=True)
+            user_id = item["user_id"]
+            recordings = profile_recordings(profiles[user_id])
+            receipt = runtime.profiles.confirmed.get(user_id, {})
+            item["sample_warnings"] = []
+            for warning in row.get("sample_warnings", []):
+                if not isinstance(warning, dict) or warning.get("competing_user_id") not in eligible:
+                    continue
+                number = warning.get("sample_index")
+                # Old archives can only number retained samples after omissions.
+                # Never turn such an ordinal into a destructive replacement target.
+                mapped = (runtime.scoped_diagnostics and item.get("original_sample_numbers") is True
+                          and receipt.get("id") == runtime._revisions[user_id]
+                          and receipt.get("row") == profiles[user_id]
+                          and type(number) is int and 1 <= number <= len(recordings))
+                item["sample_warnings"].append(dict(
+                    warning, competing_user_name=users[warning["competing_user_id"]],
+                    recording_index=number - 1 if mapped else None,
+                ))
             result.append(item)
     except Exception:
         connection.send_result(msg["id"], {"available": False, "profiles": []})
         return
-    connection.send_result(msg["id"], {"available": True, "profiles": result})
+    connection.send_result(msg["id"], {
+        "available": True, "profiles": result, "profile_signature": signature,
+    })
 
 
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/decision_history"})

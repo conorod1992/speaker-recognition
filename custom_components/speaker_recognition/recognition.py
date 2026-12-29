@@ -155,6 +155,7 @@ class SpeakerRecognition:
         self._revisions: dict[str, str] = {}
         self._shadow_revisions: dict[str, str] = {}
         self.versioned = False
+        self.scoped_diagnostics = False
         self.on_revision_conflict: Callable[[], None] | None = None
         self.engine_id = DEFAULT_ENGINE_ID
         self.backend_policy = {"min_similarity": 0.55, "min_margin": 0.05}
@@ -538,6 +539,7 @@ class SpeakerRecognition:
             if "profile_protocol" in response and (type(protocol) is not int or protocol != 1):
                 raise ValueError("Unsupported profile transaction protocol")
             self.versioned = protocol == 1
+            self.scoped_diagnostics = self.versioned and response.get("scoped_diagnostics") is True
             self.engine_id = response.get("engine_id", DEFAULT_ENGINE_ID)
             defaults = response.get("acceptance_thresholds", self.backend_policy)
             if (not isinstance(self.engine_id, str) or not self.engine_id
