@@ -81,7 +81,8 @@ def test_live_test_exposes_whispering_independently_of_speaker_identity() -> Non
     assert "speaker_recognition_whisper_detected" in diagnostics_source
     assert '"whispering": correlated.whispering' in stt_source
     assert '"whispering": recognition.whispering' in diagnostics_source
-    assert "Whispering detected" in panel
+    assert 'data-key="whisper"' in panel
+    assert 't("Whisper detection")' in panel
     assert 'result.whispering ? "Yes" : "No"' in panel
 
     for field in (

@@ -25,7 +25,10 @@ def test_browser_panel_keeps_upload_fallback_and_secure_context_message() -> Non
     assert "navigator.mediaDevices.getUserMedia" in panel
     assert "window.isSecureContext" in panel
     assert "import a WAV file" in panel
-    assert "Test profile" in panel
+    voices = (ROOT / "www" / "speaker-recognition-voices.js").read_text(encoding="utf-8")
+    assert 'id="testBtn"' in voices
+    assert 'on("testBtn", () => this._testProfile())' in panel
+    assert 'type: "speaker_recognition/test_sample"' in panel
 
 
 def test_selected_user_enrollment_status_is_explicit() -> None:

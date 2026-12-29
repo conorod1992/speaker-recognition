@@ -1698,3 +1698,53 @@ test("optional evaluation can recover an initial failure and stop a degraded ses
   assert.equal(stop.textContent, "Stop testing");
   assert.equal(stop.disabled, false);
 });
+
+test("testing an unsaved take calls recognition without changing the draft", async t => {
+  const { p } = setup(t);
+  const bytes = p._lastWav = new Uint8Array([0, 1, 2]);
+  const calls = [];
+  p._call = async request => {
+    calls.push(request);
+    return { available: true, accepted: true, candidate_user_id: "bob" };
+  };
+  p._render();
+  const button = p.shadowRoot.getElementById("testBtn");
+  assert.match(button.textContent, /Test against active voices/);
+  button.click();
+  await tick();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].type, "speaker_recognition/test_sample");
+  assert.equal(calls[0].wav_base64, "AAEC");
+  assert.match(p.shadowRoot.getElementById("voiceNotice").textContent, /Recognised as Bob/);
+  assert.deepEqual(p._status.staged.alice, [0, 1, 2, 4]);
+  assert.equal(p._lastWav, bytes);
+});
+
+test("whisper detection follows the verified source even if the speaker is unknown", t => {
+  const { p } = setup(t);
+  const result = p._status.live_test_result = {
+    session_id: "whisper", source_confirmed: false, accepted: false, whisper_pending: true,
+  };
+  p._activate("recognition");
+  const section = () => p.shadowRoot.querySelector('#liveResult [data-key="whisper"]');
+  assert.equal(section(), null);
+  result.source_confirmed = true;
+  p._render();
+  assert.match(section().textContent, /Analysis pending/);
+  section().open = true;
+  Object.assign(result, {
+    whisper_pending: false, whisper_available: true, whispering: true, whisper_score: .81,
+    whisper_diagnostics: { voicing_score: .12, spectral_centroid_hz: 1875 },
+  });
+  p._render();
+  assert.ok(section().open);
+  assert.match(section().querySelector("summary").textContent, /Whisper detection · Yes/);
+  assert.match(section().textContent, /1875 Hz/);
+  result.whispering = false;
+  p._render();
+  assert.match(section().querySelector("summary").textContent, /Whisper detection · No/);
+  result.whisper_available = false;
+  p._render();
+  assert.match(section().querySelector("summary").textContent, /Unavailable/);
+  assert.doesNotMatch(section().textContent, /1875 Hz/);
+});
