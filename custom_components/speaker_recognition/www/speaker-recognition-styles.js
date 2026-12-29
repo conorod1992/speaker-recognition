@@ -140,7 +140,8 @@ export const styles = `
   .prompt { overflow: hidden; padding: 25px 24px 12px; border-radius: 15px; background: var(--tint); text-align: center; }
   .prompt small { color: var(--accent); font-weight: 650; letter-spacing: 1.5px; text-transform: uppercase; font-size: 12px; }
   blockquote { font-size: clamp(22px, 3cqw, 29px); font-weight: 550; letter-spacing: -.6px; line-height: 1.28; margin: 14px auto 10px; max-width: 450px; text-wrap: balance; }
-  .wave { display: block; color: var(--accent); width: 100%; height: 60px; }
+  .wave { display: block; color: var(--accent); width: 100%; height: 60px;
+    mask-image: linear-gradient(90deg, #0005, #000 45%, #000 55%, #0005); }
   .steps { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 7px; margin: 12px 0 18px; }
   .steps button { font-size: 14px; font-weight: 550; padding: 4px; border-radius: 9px; }
   .steps .done { background: var(--tint); border-color: transparent; color: var(--accent); }
@@ -192,7 +193,7 @@ export const styles = `
   .metricTableWrap { overflow-x: auto; margin-top: 12px; }
   .metricTable { width: 100%; border-collapse: collapse; font-size: 14px; }
   .metricTable th, .metricTable td { text-align: start; padding: 7px; border-bottom: 1px solid var(--line); }
-  #voiceTask > .divider { margin-top: 16px; }
+  #voiceTask > .divider, #calibrationCard > .divider { margin-top: 16px; }
   .personPicker { position: relative; display: flex; align-items: center; min-height: 44px; margin-block: -6px; }
   .personPicker svg { width: 16px; height: 16px; margin-inline-start: 4px; transform: rotate(90deg); }
   .personPicker select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; }

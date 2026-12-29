@@ -1,13 +1,27 @@
 import { icon } from "./speaker-recognition-view.js";
 
-// Decorative waveform. Only the meter in the persistent recording controls
-// represents live audio from the microphone.
-const wave = '<svg class="wave" viewBox="0 0 480 70" preserveAspectRatio="none" aria-hidden="true">' +
-  Array.from({ length: 96 }, (_, i) => {
-    const height = 1 + Math.sin(i * .119) ** 4 * (.16 + .84 * Math.sin(i / 30) ** 2) * (10 + 20 * Math.sin(i * 1.98) ** 2);
-    return `<path d="M${i * 5 + 2} ${35 - height}v${2 * height}" stroke="currentColor"
-      stroke-linecap="round" stroke-width="2.6" opacity="${.28 + .58 * Math.sin(Math.PI * i / 96)}"/>`;
-  }).join("") + "</svg>";
+// The idle motif is decorative. Capture and playback use the actual microphone
+// levels. An imported file never shows a fabricated recording preview.
+export function waveform(levels) {
+  let path = "";
+  for (let i = 0; i < 96; i++) {
+    const height = levels
+      ? 1 + Math.round(31 * (levels[Math.floor(i * levels.length / 96)] || 0))
+      : Math.round(1 + Math.sin(i * .119) ** 4 * (.16 + .84 * Math.sin(i / 30) ** 2) * (10 + 20 * Math.sin(i * 1.98) ** 2));
+    path += `M${i * 5 + 2} ${35 - height}v${2 * height}`;
+  }
+  return path;
+}
+
+const idleWave = waveform();
+
+function renderWave(p) {
+  if (p._lastWav && !p._takeWave) return "";
+  const d = p._recording ? waveform(p._recording.levels) : p._takeWave || idleWave;
+  return `<svg class="wave" viewBox="0 0 480 70" preserveAspectRatio="none" aria-hidden="true">
+    <path d="${d}" stroke="currentColor" stroke-linecap="round" stroke-width="2.6"/>
+  </svg>`;
+}
 
 const voiceLabels = { active: "Active profile", checking: "Checking profile", paused: "Profile paused", new: "No profile yet" };
 
@@ -68,8 +82,10 @@ function profileWarnings(p, canRebuild) {
     [s.shadow_cleanup_deferred, "Re-enable the experimental engine to finish removing its voice profile copies."],
     [s.shadow_cleanup_pending, "Home Assistant will retry removing experimental profile copies."],
   ];
-  return `${blocked || restore || failed ? `<div class="message warning" id="trainingStatus" role="status">
-      ${p._escape((!blocked && restore) || progress?.message || p._t("Waiting for the backend. You can keep recording a draft."))}
+  const updating = progress?.state === "training" || progress?.state === "retrying";
+  const issue = restore || failed;
+  return `${updating || issue ? `<div class="message ${issue ? "warning" : ""}" id="trainingStatus" role="status">
+      ${p._escape(restore || progress?.message || p._t("Checking training status…"))}
       <button class="link" id="refreshTrainingBtn">${t("Check status")}</button>
     </div>` : ""}
     ${warnings.filter(([show]) => show).map(([, message]) => `<p class="warning">${t(message)}</p>`).join("")}
@@ -153,7 +169,7 @@ function recorder(p, prompt, replacing) {
         <button id="useBtn" class="primary" ${disabled}>${t("Use this take")}</button>
       </div>
       ${(s.backend_profiles || s.enrolled_users)?.length ? `<div class="row action">
-        <button id="testBtn" class="link" ${p._trainingBlocked() ? "disabled" : disabled}>${t("Test profile")}</button>
+        <button id="testBtn" class="link" ${p._trainingBlocked() ? "disabled" : disabled}>${t("Test against active voices")}</button>
       </div>` : ""}`;
   } else if (p._source === "sat") {
     controls = satellites.length ? `<div class="row action">
@@ -189,7 +205,7 @@ function recorder(p, prompt, replacing) {
     <div class="prompt" data-key="prompt">
       <small>${replacing ? t("Replacement phrase") : t("Phrase {n} of {total}", { n: prompt + 1, total: s.phrases.length })}</small>
       <blockquote>“${p._escape(s.phrases[prompt])}”</blockquote>
-      ${wave}
+      ${renderWave(p)}
     </div>
     ${controls}
   </div>`;

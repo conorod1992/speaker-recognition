@@ -996,7 +996,11 @@ test("recording strip stays operable across tasks and keeps the originating pers
   assert.match(node.textContent, /Recording · Alice · Phrase 4/);
   assert.equal(root.getElementById("userSelect").disabled, true);
   assert.ok([...root.querySelectorAll("[data-sample]")].every(button => button.disabled));
+  const wave = () => root.querySelector(".wave path").getAttribute("d");
+  const silence = wave();
   p._recording.processor.onaudioprocess({ inputBuffer: { getChannelData: () => new w.Float32Array(16000).fill(.25) } });
+  const signal = wave();
+  assert.notEqual(signal, silence);
   assert.ok(root.getElementById("level").value > .6);
   root.getElementById("tab-settings").click();
   assert.equal(root.getElementById("capture"), node);
@@ -1006,6 +1010,7 @@ test("recording strip stays operable across tasks and keeps the originating pers
   assert.equal(m.tracks[0].stopped, true);
   assert.equal(p._panelSection, "enrollment");
   assert.ok(p._lastWav);
+  assert.equal(wave(), signal);
   assert.equal(p._sampleIndex, 3);
   assert.equal(p._userId, "alice");
   assert.ok(root.getElementById("useBtn"));
@@ -1571,6 +1576,7 @@ test("capture, training and discard are bound to the displayed person's exact dr
     throw { code: "profile_changed", message: "Recordings changed." };
   };
   await p._importWav({ size: 2, arrayBuffer: async () => new ArrayBuffer(2) });
+  assert.equal(p.shadowRoot.querySelector(".wave"), null);
   p._status.draft_confirmations.alice = "alice-2";
   w.confirm = () => false;
   await p._useRecording();

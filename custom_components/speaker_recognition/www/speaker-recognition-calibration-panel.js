@@ -168,7 +168,7 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
   }
 
   async _playReviewAudio(decisionId) {
-    if (this._audioRequests.has(decisionId) || this._settingsBusy === "privacy" || this._history?.retention?.enabled === false) return;
+    if (this._audioRequests.has(decisionId) || ["privacy", "cleanup"].includes(this._settingsBusy) || this._history?.retention?.enabled === false) return;
     let url = this._reviewAudioUrls.get(decisionId);
     if (!url) {
       const generation = this._playbackGeneration;
@@ -219,7 +219,7 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
 
 
   async _reviewWrite(message, saved) {
-    if (this._reviewBusy) return;
+    if (this._reviewBusy || this._settingsBusy === "cleanup") return;
     if (message.type.includes("/review_dismiss")) {
       // HA can remove a recording from memory before persistence fails.
       this._playbackGeneration++;

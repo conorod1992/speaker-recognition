@@ -1,7 +1,7 @@
 import { icon, updateView } from "./speaker-recognition-view.js";
 import { styles } from "./speaker-recognition-styles.js";
 import { translate } from "./speaker-recognition-locales.js";
-import { renderVoices } from "./speaker-recognition-voices.js";
+import { renderVoices, waveform } from "./speaker-recognition-voices.js";
 
 class SpeakerRecognitionPanel extends HTMLElement {
   constructor() {
@@ -100,6 +100,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
     this._lastLevel = 0;
     this._lastWav = null;
     this._takeConfirmation = null;
+    this._takeWave = null;
   }
 
   _t(message, values) {
@@ -360,11 +361,12 @@ class SpeakerRecognitionPanel extends HTMLElement {
         // Display a log-scaled RMS level over the last input buffer, -60 to 0 dBFS.
         this._lastLevel = Math.max(0, Math.min(1, 1 + Math.log10(Math.sqrt(sum / samples.length)) / 3));
         this._recording.peak = Math.max(this._recording.peak, peak);
+        this._recording.levels.push(this._lastLevel);
         this._updateMeter();
       };
       source.connect(processor);
       processor.connect(context.destination);
-      this._recording = { stream, context, source, processor, chunks, sampleRate: context.sampleRate, started: Date.now(), peak: 0 };
+      this._recording = { stream, context, source, processor, chunks, levels: [], sampleRate: context.sampleRate, started: Date.now(), peak: 0 };
       this._recording.timer = setInterval(() => this._updateMeter(), 250);
       for (const track of stream.getTracks()) {
         track.onended = () => {
@@ -394,6 +396,8 @@ class SpeakerRecognitionPanel extends HTMLElement {
     const elapsed = this.shadowRoot.getElementById("elapsed");
     if (!this._recording || !meter || !elapsed) return;
     meter.value = this._lastLevel;
+    const wave = this.shadowRoot.querySelector("#recorder .wave path");
+    if (wave) wave.setAttribute("d", waveform(this._recording.levels));
     elapsed.textContent = "0:" + String(Math.floor((Date.now() - this._recording.started) / 1000)).padStart(2, "0");
   }
 
@@ -430,6 +434,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
       this._render();
       return;
     }
+    this._takeWave = waveform(rec.levels);
     this._lastWav = this._encodeWav(samples, rec.sampleRate);
     this._sampleNote = rec.peak >= .999 ? this._t("The audio may clip. Try moving a little further away.")
       : rec.peak < .02 ? this._t("Very quiet audio. Try moving closer to the microphone.") : "";
@@ -843,7 +848,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
   async _testProfile() {
     if (this._busy || this._recordingPending || this._recording || this._trainingBlocked()) return;
     if (!this._lastWav) {
-      this._notify(this._t("Record a phrase first, then choose Test profile."));
+      this._notify(this._t("Record a phrase first, then test it against active voices."));
       this._render();
       return;
     }
@@ -1039,7 +1044,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
           </button>`).join("")}
         </nav>
         <div id="capture" class="capture">${this._captureStrip()}</div>
-        ${offline ? this._notice(this._t("Recognition service unavailable. Check the app and connection settings. Your saved profiles are retained."), "warning", "offline") : ""}
+        ${offline ? this._notice(this._t("Recognition service unavailable. Check the connection in Settings. You can still record drafts."), "warning", "offline") : ""}
         ${sections.map(([key]) => `<div id="panel-${key}" role="tabpanel" aria-labelledby="tab-${key}"
           ${active === key ? 'tabindex="0"' : "hidden"}>${active === key ? content : ""}</div>`).join("")}`}
     `);

@@ -26,7 +26,7 @@ class SpeakerRecognitionTestPanel extends BasePanel {
   }
 
   async _loadEnhancementPreview(sequence) {
-    if (this._settingsBusy === "privacy" || this._history?.retention?.enabled === false) return;
+    if (["privacy", "cleanup"].includes(this._settingsBusy) || this._history?.retention?.enabled === false) return;
     this._clearEnhancementPreview();
     const request = this._enhancementRequest = {};
     this._enhancementBusy = true;
