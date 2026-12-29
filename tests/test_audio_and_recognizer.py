@@ -5,6 +5,7 @@ import importlib.util
 import logging
 from io import BytesIO
 from pathlib import Path
+import struct
 import wave
 
 import numpy as np
@@ -55,6 +56,21 @@ def _audio_input(samples: list[int], sample_rate: int = 16000) -> AudioInput:
 
 def _samples(user: str, audio: AudioInput, count: int = 3) -> list[VoiceSample]:
     return [VoiceSample(user=user, audio=audio) for _ in range(count)]
+
+
+def test_pcm_downmix_preserves_signed_rounding_and_frame_validation():
+    audio = _load_integration_audio_module()
+    values = (-32768, -32767, -2, -1, 0, 1, 2, 32766, 32767)
+    pairs = [(a, b) for a in values for b in values]
+    data = b"".join(struct.pack("<hh", a, b) for a, b in pairs)
+    expected = b"".join(struct.pack("<h", (a + b) // 2) for a, b in pairs)
+    assert audio.pcm_to_mono(data, 2) == expected
+    assert audio.pcm_to_mono(data, 1) is data
+    assert audio.pcm_to_mono(b"", 2) == b""
+    assert audio.pcm_to_mono(struct.pack("<hhh", -1, 2, -5), 3) == struct.pack("<h", -2)
+    for n in (1, 2, 3):
+        with pytest.raises(ValueError, match="incomplete"):
+            audio.pcm_to_mono(data[:-n], 2)
 
 
 def test_wav_training_audio_is_decoded_to_mono_pcm() -> None:

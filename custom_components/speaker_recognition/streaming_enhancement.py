@@ -5,8 +5,26 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from collections.abc import AsyncIterable, AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
+import struct
+
+
+@dataclass
+class _Notch:
+    """Two previous input and output samples for one notch on one channel."""
+
+    x1: float = 0.0
+    x2: float = 0.0
+    y1: float = 0.0
+    y2: float = 0.0
+
+    def filter(self, sample: float, coefficients: tuple[float, ...]) -> float:
+        b0, b1, b2, a1, a2 = coefficients
+        output = b0 * sample + b1 * self.x1 + b2 * self.x2 - a1 * self.y1 - a2 * self.y2
+        self.x2, self.x1 = self.x1, sample
+        self.y2, self.y1 = self.y1, output
+        return output
 
 
 @dataclass
@@ -15,14 +33,8 @@ class _FilterState:
 
     hp_previous_input: float = 0.0
     hp_previous_output: float = 0.0
-    notch_50_x1: float = 0.0
-    notch_50_x2: float = 0.0
-    notch_50_y1: float = 0.0
-    notch_50_y2: float = 0.0
-    notch_100_x1: float = 0.0
-    notch_100_x2: float = 0.0
-    notch_100_y1: float = 0.0
-    notch_100_y2: float = 0.0
+    notch_50: _Notch = field(default_factory=_Notch)
+    notch_100: _Notch = field(default_factory=_Notch)
 
 
 def _clip_int16(value: float) -> int:
@@ -74,25 +86,6 @@ class StreamingBasicDSP:
         self._notch_50 = _notch_coefficients(sample_rate, 50.0)
         self._notch_100 = _notch_coefficients(sample_rate, 100.0)
 
-    @staticmethod
-    def _apply_notch(
-        sample: float,
-        coefficients: tuple[float, float, float, float, float],
-        state: _FilterState,
-        prefix: str,
-    ) -> float:
-        b0, b1, b2, a1, a2 = coefficients
-        x1 = getattr(state, f"{prefix}_x1")
-        x2 = getattr(state, f"{prefix}_x2")
-        y1 = getattr(state, f"{prefix}_y1")
-        y2 = getattr(state, f"{prefix}_y2")
-        output = b0 * sample + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
-        setattr(state, f"{prefix}_x2", x1)
-        setattr(state, f"{prefix}_x1", sample)
-        setattr(state, f"{prefix}_y2", y1)
-        setattr(state, f"{prefix}_y1", output)
-        return output
-
     def _filter_sample(self, sample: float, channel: int) -> float:
         state = self._states[channel]
         high_passed = self._hp_alpha * (
@@ -100,10 +93,8 @@ class StreamingBasicDSP:
         )
         state.hp_previous_input = sample
         state.hp_previous_output = high_passed
-        filtered = self._apply_notch(
-            high_passed, self._notch_50, state, "notch_50"
-        )
-        return self._apply_notch(filtered, self._notch_100, state, "notch_100")
+        filtered = state.notch_50.filter(high_passed, self._notch_50)
+        return state.notch_100.filter(filtered, self._notch_100)
 
     def _attenuate_frame(self, frame: list[float]) -> bytes:
         if not frame:
@@ -144,17 +135,13 @@ class StreamingBasicDSP:
         complete = data[:complete_length]
         self._byte_pending = data[complete_length:]
 
-        for offset in range(0, len(complete), 2):
-            sample_index = offset // 2
-            channel = sample_index % self._channels
-            sample = int.from_bytes(complete[offset : offset + 2], "little", signed=True)
-            self._filtered_pending.append(self._filter_sample(float(sample), channel))
-
         output = bytearray()
-        while len(self._filtered_pending) >= self._frame_samples:
-            frame = self._filtered_pending[: self._frame_samples]
-            del self._filtered_pending[: self._frame_samples]
-            output.extend(self._attenuate_frame(frame))
+        for sample_index, (sample,) in enumerate(struct.iter_unpack("<h", complete)):
+            channel = sample_index % self._channels
+            self._filtered_pending.append(self._filter_sample(float(sample), channel))
+            if len(self._filtered_pending) == self._frame_samples:
+                output.extend(self._attenuate_frame(self._filtered_pending))
+                self._filtered_pending.clear()
         return bytes(output)
 
     def flush(self) -> bytes:
@@ -180,7 +167,7 @@ async def async_enhance_stt_stream(
     the causal DSP path without waiting for the complete utterance.
     """
     prefix = bytearray()
-    passthrough = False
+    passthrough: bool | None = None
     processor = StreamingBasicDSP(sample_rate, channels)
 
     async for chunk in stream:
@@ -188,12 +175,12 @@ async def async_enhance_stt_stream(
             yield chunk
             continue
 
-        if len(prefix) < 12:
+        if passthrough is None:
             prefix.extend(chunk)
             if len(prefix) < 12:
                 continue
-            if prefix.startswith(b"RIFF") and prefix[8:12] == b"WAVE":
-                passthrough = True
+            passthrough = prefix.startswith(b"RIFF") and prefix[8:12] == b"WAVE"
+            if passthrough:
                 yield bytes(prefix)
                 prefix.clear()
                 continue

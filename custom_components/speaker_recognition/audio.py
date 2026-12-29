@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from array import array
 from io import BytesIO
 from pathlib import Path
+import struct
+import sys
 import wave
 
 UNSUPPORTED_WAV_MESSAGE = (
@@ -91,6 +94,14 @@ def pcm_to_mono(pcm_data: bytes, channels: int) -> bytes:
         return pcm_data
     if len(pcm_data) % (channels * 2):
         raise ValueError("PCM audio has an incomplete audio frame")
+
+    if channels == 2:
+        # Floor division preserves the historical rounding of negative odd sums.
+        pairs = struct.iter_unpack("<hh", pcm_data)
+        samples_mono = array("h", ((left + right) // 2 for left, right in pairs))
+        if sys.byteorder != "little":
+            samples_mono.byteswap()
+        return samples_mono.tobytes()
 
     mono = bytearray()
     for offset in range(0, len(pcm_data), channels * 2):
