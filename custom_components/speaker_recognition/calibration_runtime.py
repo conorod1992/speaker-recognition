@@ -53,7 +53,7 @@ async def _inputs(hass, history) -> CalibrationInputs:
     if isinstance(runtime, SpeakerRecognition):
         engine = runtime.engine_id
         eligible = await runtime._eligible_users()
-        active_users = frozenset(eligible & runtime.enrolled_users)
+        active_users = frozenset((eligible & runtime.enrolled_users) - runtime.restore_failures)
         profiles = runtime.profile_signature(set(active_users))
         policy = runtime.backend_policy
     elif main is not None and main.options.get(CONF_VOICE_SAMPLES):
@@ -73,7 +73,8 @@ def _calculate(inputs: CalibrationInputs, records: list[dict]) -> dict:
     records = [row for row in records if row.get('feedback')]
     comparable = [
         row for row in records
-        if row.get("engine_id", "resemblyzer") == inputs.engine
+        if inputs.profiles and inputs.profiles != "unavailable"
+        and row.get("engine_id", "resemblyzer") == inputs.engine
         and row.get("profile_signature") == inputs.profiles
     ]
     policy = {"min_similarity": inputs.similarity, "min_margin": inputs.margin}

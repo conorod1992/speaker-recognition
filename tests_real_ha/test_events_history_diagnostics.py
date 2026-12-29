@@ -357,17 +357,27 @@ async def test_config_entry_diagnostics_remain_useful_while_backend_is_offline(
 async def test_joint_calibration_recalculates_stale_recommendation_from_stored_history(
     hass, hass_ws_client, hass_storage,
 ):
+    from unittest.mock import AsyncMock
+    from custom_components.speaker_recognition.recognition import SpeakerRecognition
+
     entry = _main_entry(hass)
+    runtime = SpeakerRecognition(hass, [])
+    runtime._enrolled_users = {"alice", "bob"}
+    runtime._eligible_users = AsyncMock(return_value=runtime.enrolled_users)
+    runtime._revisions = {"alice": "a1", "bob": "b1"}
+    signature = runtime.profile_signature(runtime.enrolled_users)
     resident_records = [dict(
         decision_id=str(i), feedback="missed_speaker", actual_user_id="alice",
         created_at=f"2026-11-{1 if i < 9 else 2:02d}T12:00:00+00:00",
-        candidate_user_id="alice", similarity=0.8, margin=0.02,
+        candidate_user_id="alice", similarity=0.8, margin=0.02, profile_signature=signature,
+        all_scores={"alice": .8, "bob": .78},
         user_id=None, accepted=False, identity_eligible=False,
     ) for i in range(15)]
     guest_records = [dict(
         decision_id=f"guest-{i}", feedback="wrong_speaker", actual_user_id=None,
         created_at="2026-11-02T12:00:00+00:00",
-        candidate_user_id="alice", similarity=0.3, margin=0.02,
+        candidate_user_id="alice", similarity=0.3, margin=0.02, profile_signature=signature,
+        all_scores={"alice": .3, "bob": .28},
         user_id=None, accepted=False, identity_eligible=False,
     ) for i in range(3)]
     hass_storage[f"{DOMAIN}.decision_history"] = {
@@ -375,6 +385,7 @@ async def test_joint_calibration_recalculates_stale_recommendation_from_stored_h
         "data": {"records": resident_records + guest_records},
     }
     await _setup_integration(hass)
+    entry.runtime_data = runtime
     client = await hass_ws_client(hass)
     await client.send_json_auto_id({"type": f"{DOMAIN}/calibration_analysis"})
     analysis = (await client.receive_json())["result"]["backend"]["analysis"]

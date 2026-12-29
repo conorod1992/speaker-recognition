@@ -14,7 +14,16 @@ pytestmark = pytest.mark.asyncio
 
 async def test_recommendation_respects_changed_backend_policy(hass, hass_ws_client, hass_storage):
     """Old .05 margin gate rejected guests that now clear a .01 gate."""
+    from unittest.mock import AsyncMock
+    from custom_components.speaker_recognition.recognition import SpeakerRecognition
+
     main = assist._main_entry(hass)
+    proxy = assist._conversation_entry(hass, threshold=0.80)
+    recognizer = SpeakerRecognition(hass, [])
+    recognizer._enrolled_users = {"alice", "bob"}
+    recognizer._eligible_users = AsyncMock(return_value=recognizer.enrolled_users)
+    recognizer._revisions = {"alice": "a1", "bob": "b1"}
+    signature = recognizer.profile_signature(recognizer.enrolled_users)
     hass.config_entries.async_update_entry(main, options={
         "acceptance_thresholds": {"min_similarity": 0.55, "min_margin": 0.01}
     })
@@ -23,24 +32,30 @@ async def test_recommendation_respects_changed_backend_policy(hass, hass_ws_clie
         created_at=f"2026-11-{1 if i < 9 else 2:02d}T12:00:00+00:00",
         candidate_user_id="alice", similarity=0.65, confidence=0.65, margin=0.12,
         user_id="alice", accepted=True, identity_eligible=False,
+        profile_signature=signature, conversation_entry_id=proxy.entry_id,
+        identity_applied=False, all_scores={"alice": .65, "bob": .53},
     ) for i in range(12)]
     records += [dict(
         decision_id=f"guest-{i}", feedback="correct", actual_user_id=None,
         created_at="2026-11-02T12:00:00+00:00",
         candidate_user_id="alice", similarity=0.72, confidence=0.72, margin=0.02,
         user_id=None, accepted=False, identity_eligible=False,
+        profile_signature=signature, conversation_entry_id=proxy.entry_id,
+        identity_applied=False, all_scores={"alice": .72, "bob": .70},
     ) for i in range(3)]
     key = "speaker_recognition.decision_history"
     hass_storage[key] = {"version": 1, "minor_version": 1, "key": key,
                          "data": {"records": records}}
     await _setup_integration(hass)
-    assist._conversation_entry(hass, threshold=0.80)
+    main.runtime_data = recognizer
     client = await hass_ws_client(hass)
     await client.send_json_auto_id({"type": "speaker_recognition/calibration_analysis"})
     result = (await client.receive_json())["result"]
     assert result["backend"]["analysis"]["current_policy"]["min_margin"] == 0.01
     analysis = result["conversation_entries"][0]["analysis"]
     assert analysis["current_threshold"] == 0.80
+    assert analysis["labelled_count"] == 15
+    assert analysis["threshold_actionable_misses"] == 12
     threshold = analysis["recommended_threshold"]
     # All three guests clear today's backend. A threshold <= .72 admits them.
     assert threshold is None or threshold > 0.72, analysis["recommended_metrics"]
@@ -120,6 +135,15 @@ async def test_proxy_roster_and_engine_do_not_mix():
     for proxy in result["conversation_entries"]:
         assert proxy["analysis"]["labelled_count"] == 1
         assert proxy["analysis"]["excluded_count"] == 4
+
+
+async def test_missing_signatures_are_excluded_even_when_both_are_unknown():
+    inputs = runtime.CalibrationInputs(1, "main", "resemblyzer", None, .55, .05, ())
+    row = dict(candidate_user_id="alice", user_id="alice", similarity=.8, margin=None,
+               feedback="missed_speaker", actual_user_id="alice", identity_applied=False)
+    result = runtime._calculate(inputs, [row] * 16)
+    assert result["backend"]["analysis"]["excluded_count"] == 16
+    assert result["backend"]["analysis"]["labelled_count"] == 0
 
 
 async def test_observed_results_include_every_turn_and_separate_applied_identities():

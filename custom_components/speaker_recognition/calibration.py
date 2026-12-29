@@ -116,6 +116,15 @@ def _raw_trial(record: dict[str, Any]) -> _EngineTrial | None:
             or not _has_ground_truth(record)):
         return None
     candidate = record.get("candidate_user_id")
+    actual = _actual_user_for_engine_trial(record)
+    scores = record.get("all_scores")
+    if scores is not None and (
+        not isinstance(scores, dict) or not isinstance(candidate, str)
+        or candidate not in scores or (actual is not None and actual not in scores)
+    ):
+        # A resident missing from the scored roster could never have been
+        # identified by changing either threshold.
+        return None
     similarity = record.get("similarity")
     margin = record.get("margin")
     if (not isinstance(candidate, str) or not candidate
@@ -126,7 +135,7 @@ def _raw_trial(record: dict[str, Any]) -> _EngineTrial | None:
                 and len(record["all_scores"]) > 1)):
         return None
     return _EngineTrial(
-        actual_user_id=_actual_user_for_engine_trial(record),
+        actual_user_id=actual,
         candidate_user_id=candidate, similarity=float(similarity),
         margin=float(margin) if margin is not None else None, latency_seconds=None,
     )
@@ -570,6 +579,8 @@ def _proxy_impact(
                 "correct_identity": metrics.correct_identity,
                 "wrong_speaker": metrics.wrong_speaker,
                 "false_accepts": metrics.false_accepts,
+                "false_unknowns": metrics.false_unknowns,
+                "score": metrics.score,
             }
         impacts.append(impact)
     return impacts
@@ -632,7 +643,7 @@ def analyze_backend_thresholds(
         or evaluated.wrong_speaker > baseline.wrong_speaker
         or any(
             item["proposed"][key] > item["current"][key]
-            for item in impacts for key in ("wrong_speaker", "false_accepts")
+            for item in impacts for key in ("wrong_speaker", "false_accepts", "score")
         )
     ):
         evidence["status"] = "validation_failed"

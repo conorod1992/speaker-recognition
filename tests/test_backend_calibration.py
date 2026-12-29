@@ -137,6 +137,27 @@ def test_finer_policy_rescues_residents_but_only_where_the_proxy_allows_it():
     assert low["current"]["correct_identity"] == 0
 
 
+def test_missing_resident_cannot_provide_positive_evidence_for_thresholds():
+    absent = dict(record(.8, margin=None, actual="bob"), all_scores={"alice": .8})
+    result = analyze(days([absent] * 9, [absent] * 6), DEFAULT)
+    assert result["labelled_count"] == 0
+    assert result["recommended_policy"] is None
+
+
+def test_apparent_backend_gain_cannot_trade_away_correct_assist_identities():
+    # Backend gains five residents and excludes three guests, but the
+    # proxy already rejected the guests and would lose both correct matches.
+    rows = [record(.50, .11, accepted=False)] * 5 + [record(.60, .07, actual=None)] * 3
+    rows += [record(.75, .06)] * 2
+    examples = days(rows, rows)
+    assert analyze(examples, DEFAULT)["recommended_policy"] == {"min_similarity": .5, "min_margin": .08}
+    for row in examples:
+        row.update(conversation_entry_id="strict", identity_applied=row["similarity"] >= .7)
+    result = analyze(examples, DEFAULT, proxy_thresholds={"strict": .7})
+    assert result["evidence"]["status"] == "validation_failed"
+    assert result["recommended_policy"] is None
+
+
 def test_policy_sweep_matches_exhaustive_joint_search_with_ties_and_off_grid_values():
     import random
     rng = random.Random(351)

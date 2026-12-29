@@ -94,10 +94,11 @@ def _editable_settings(entry: ConfigEntry) -> dict[str, Any]:
     """Return only the public fields that may be edited on a single form."""
     kind = entry.data.get(CONF_ENTRY_TYPE, ENTRY_TYPE_MAIN)
     if kind == ENTRY_TYPE_MAIN:
+        defaults = getattr(getattr(entry, "runtime_data", None), "backend_policy", None)
         return {
             CONF_BACKEND_URL: effective_backend_url(entry.data, entry.options),
             "acceptance_thresholds": entry.options.get(
-                "acceptance_thresholds", {"min_similarity": 0.55, "min_margin": 0.05}
+                "acceptance_thresholds", defaults or {"min_similarity": 0.55, "min_margin": 0.05}
             ),
         }
     if kind == ENTRY_TYPE_STT:

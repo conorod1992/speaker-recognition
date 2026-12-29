@@ -393,6 +393,28 @@ async def test_sidebar_native_stt_round_trip_retains_wait_and_dsp(hass, hass_ws_
 
 
 @pytest.mark.asyncio
+async def test_settings_read_live_backend_defaults_before_any_override(hass, hass_ws_client):
+    from custom_components.speaker_recognition.recognition import SpeakerRecognition
+
+    entry = _entry(hass, entry_type=ENTRY_TYPE_MAIN, title="Service",
+                   data={CONF_BACKEND_URL: "http://127.0.0.1:8099"})
+    await _setup_integration(hass)
+    runtime = SpeakerRecognition(hass, [])
+    runtime.backend_policy = {"min_similarity": .678, "min_margin": .091}
+    entry.runtime_data = runtime
+    client = await hass_ws_client(hass)
+    await client.send_json_auto_id({"type": f"{DOMAIN}/settings"})
+    assert (await client.receive_json())["result"]["main"]["acceptance_thresholds"] == runtime.backend_policy
+    await client.send_json_auto_id({
+        "type": f"{DOMAIN}/update_settings", "entry_id": entry.entry_id,
+        "expected": {"acceptance_thresholds": runtime.backend_policy},
+        "acceptance_thresholds": dict(runtime.backend_policy, min_similarity=.61),
+    })
+    assert (await client.receive_json())["success"]
+    assert entry.options["acceptance_thresholds"]["min_margin"] == .091
+
+
+@pytest.mark.asyncio
 async def test_partial_provider_edit_keeps_calibration_and_rejects_stale_thresholds(hass, hass_ws_client):
     proxy = _entry(
         hass, entry_type=ENTRY_TYPE_CONVERSATION, title="Voice",
