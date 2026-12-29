@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timezone
 from math import ceil, isfinite
@@ -208,6 +209,10 @@ def analyze_thresholds(
     """Return conservative HA-threshold guidance from explicitly labelled decisions."""
     labelled = []
     for record in records:
+        # A signed-in turn is useful acoustic evidence, but changing an
+        # identity threshold cannot replace its existing HA context.
+        if "identity_applied" in record and type(record["identity_applied"]) is not bool:
+            continue
         if backend_policy is not None:
             trial = _raw_trial(record)
             if trial is None:
@@ -387,8 +392,8 @@ def _evaluate_engine(
     )
     return EngineMetrics(
         engine_id=engine_id,
-        similarity_threshold=round(similarity_threshold, 2),
-        margin_threshold=round(margin_threshold, 2),
+        similarity_threshold=similarity_threshold,
+        margin_threshold=margin_threshold,
         trials=len(trials),
         correct_identity=correct_identity,
         correct_rejection=correct_rejection,
@@ -503,10 +508,81 @@ def analyze_engine_comparison(records: Iterable[dict[str, Any]]) -> dict[str, An
     return result
 
 
+def _tune_policy(
+    trials: list[_EngineTrial], similarity: float, margin: float
+) -> tuple[float, float]:
+    """Scan both 0.01 grids, including the exact saved settings, on earlier days.
+
+    Start from rejecting everyone. Each qualifying trial removes one miss
+    for a known speaker and/or adds a wrong identity. Bucket these changes by
+    the highest margin they clear. A descending sum now scores all margins
+    without replaying and allocating metrics for every pair of settings.
+    """
+    grid = {step / 100 for step in range(101)}
+    margins = sorted(grid | {margin})
+    known = sum(t.actual_user_id is not None for t in trials)
+    remaining = sorted(trials, key=lambda t: t.similarity)
+    residents = [0] * len(margins)
+    errors = [0] * len(margins)
+    best = None
+    selected = (similarity, margin)
+    for minimum in sorted(grid | {similarity}, reverse=True):
+        while remaining and remaining[-1].similarity >= minimum:
+            trial = remaining.pop()
+            if trial.margin == 0:  # Ties never pass, even with no minimum lead.
+                continue
+            index = len(margins) - 1 if trial.margin is None else bisect_right(margins, trial.margin) - 1
+            residents[index] += trial.actual_user_id is not None
+            errors[index] += trial.actual_user_id != trial.candidate_user_id
+        misses, wrong = known, 0
+        for index in reversed(range(len(margins))):
+            gap = margins[index]
+            misses -= residents[index]
+            wrong += errors[index]
+            score = FALSE_ACCEPT_WEIGHT * wrong + MISSED_SPEAKER_WEIGHT * misses
+            rank = (score, wrong, abs(minimum - similarity) + abs(gap - margin), -minimum, -gap)
+            if best is None or rank < best:
+                best = rank
+                selected = (minimum, gap)
+    return selected
+
+
+def _proxy_impact(
+    validation: list[dict[str, Any]], thresholds: dict[str, float],
+    current: dict[str, float], proposed: dict[str, float],
+) -> list[dict[str, Any]]:
+    """Replay both gates on the same anonymous, held-out turns for each proxy."""
+    impacts = []
+    for entry_id, minimum in thresholds.items():
+        trials = [
+            row["trial"] for row in validation
+            if row.get("conversation_entry_id") == entry_id
+            and type(row.get("identity_applied")) is bool
+        ]
+        if not trials:
+            continue
+        impact: dict[str, Any] = {"entry_id": entry_id, "trials": len(trials)}
+        for name, policy in (("current", current), ("proposed", proposed)):
+            metrics = _evaluate_engine(
+                "replay", trials, max(minimum, policy["min_similarity"]), policy["min_margin"]
+            )
+            impact[name] = {
+                "correct_identity": metrics.correct_identity,
+                "wrong_speaker": metrics.wrong_speaker,
+                "false_accepts": metrics.false_accepts,
+            }
+        impacts.append(impact)
+    return impacts
+
+
 def analyze_backend_thresholds(
-    records: Iterable[dict[str, Any]], current_policy: dict[str, float], *, engine_id: str = "resemblyzer"
+    records: Iterable[dict[str, Any]],
+    current_policy: dict[str, float],
+    *,
+    engine_id: str = "resemblyzer",
+    proxy_thresholds: dict[str, float] | None = None,
 ) -> dict[str, Any]:
-    """Enumerate a small joint grid using existing explicit feedback and raw scores.
+    """Tune a joint grid using existing explicit feedback and raw scores.
 
     Missing raw evidence is excluded rather than reconstructed from confidence or
     an accepted identity. A None margin retains the backend's single-profile rule.
@@ -527,6 +603,7 @@ def analyze_backend_thresholds(
         "current_policy": dict(current_policy),
         "current_metrics": asdict(current),
         "recommended_policy": None,
+        "proxy_impact": [],
         "recommended_metrics": None,
         "validation_current_metrics": None,
         "evidence": evidence,
@@ -535,20 +612,9 @@ def analyze_backend_thresholds(
     }
     if evidence["status"] != "ready":
         return result
-    # At most 22 x 22 operating points, including the exact current policy so a
-    # tie never needlessly moves it onto the grid. No model inference is involved.
-    similarities = sorted({step / 20 for step in range(21)} | {similarity})
-    margins = sorted({step / 20 for step in range(21)} | {margin})
     tuning_trials = [record["trial"] for record in tuning]
     validation_trials = [record["trial"] for record in validation]
-    best_similarity, best_margin, _ = min(
-        ((s, m, _evaluate_engine(engine_id, tuning_trials, s, m)) for s in similarities for m in margins),
-        key=lambda trial: (
-            trial[2].score, trial[2].false_identifications,
-            abs(trial[0] - similarity) + abs(trial[1] - margin),
-            -trial[0], -trial[1],
-        ),
-    )
+    best_similarity, best_margin = _tune_policy(tuning_trials, similarity, margin)
     policy = {"min_similarity": best_similarity, "min_margin": best_margin}
     if (
         (best_similarity < similarity or best_margin < margin)
@@ -559,14 +625,20 @@ def analyze_backend_thresholds(
     baseline = _evaluate_engine(engine_id, validation_trials, similarity, margin)
     evaluated = _evaluate_engine(engine_id, validation_trials, best_similarity, best_margin)
     result["validation_current_metrics"] = asdict(baseline)
+    impacts = _proxy_impact(validation, proxy_thresholds or {}, current_policy, policy)
     if policy != current_policy and (
         evaluated.score >= baseline.score
         or evaluated.false_accepts > baseline.false_accepts
         or evaluated.wrong_speaker > baseline.wrong_speaker
+        or any(
+            item["proposed"][key] > item["current"][key]
+            for item in impacts for key in ("wrong_speaker", "false_accepts")
+        )
     ):
         evidence["status"] = "validation_failed"
         return result
     result["ready"] = True
     result["recommended_policy"] = policy
+    result["proxy_impact"] = impacts
     result["recommended_metrics"] = asdict(evaluated)
     return result

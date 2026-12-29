@@ -42,7 +42,7 @@ def test_similarity_sensitive_misses_recovered():
     guest = record(0.3, actual=None, accepted=False)
     result = analyze(days([miss] * 9, [miss] * 6 + [guest] * 3), DEFAULT)
     assert result["current_metrics"]["false_unknowns"] == 15
-    assert result["recommended_policy"]["min_similarity"] == 0.5
+    assert result["recommended_policy"]["min_similarity"] == 0.51
     assert result["recommended_metrics"]["correct_identity"] == 6
     assert result["validation_current_metrics"]["false_unknowns"] == 6
 
@@ -51,7 +51,7 @@ def test_margin_sensitive_misses_recovered():
     miss = record(margin=0.02, accepted=False)
     guest = record(0.3, actual=None, accepted=False)
     result = analyze(days([miss] * 9, [miss] * 6 + [guest] * 3), DEFAULT)
-    assert result["recommended_policy"] == {"min_similarity": 0.55, "min_margin": 0.0}
+    assert result["recommended_policy"] == {"min_similarity": 0.55, "min_margin": 0.02}
     assert result["recommended_metrics"]["correct_identity"] == 6
 
 
@@ -92,7 +92,7 @@ def test_false_accepts_outweigh_misses():
 def test_unknown_examples_and_margin_discrimination():
     rows = [record(margin=0.3)] * 10 + [record(margin=0.06, actual=None)] * 5
     result = analyze(days(rows, rows), DEFAULT)
-    assert result["recommended_policy"] == {"min_similarity": 0.55, "min_margin": 0.1}
+    assert result["recommended_policy"] == {"min_similarity": 0.55, "min_margin": 0.07}
     assert result["recommended_metrics"]["correct_rejection"] == 5
     assert result["recommended_metrics"]["correct_identity"] == 10
 
@@ -118,3 +118,40 @@ def test_deterministic_and_off_grid_policy_preserved():
     assert checked["validation_current_metrics"] == result["recommended_metrics"]
     guest = record(0.3, actual=None, accepted=False)
     assert analyze(days([record()] * 9, [record()] * 3 + [guest] * 3), policy)["recommended_policy"] == policy
+
+
+def test_finer_policy_rescues_residents_but_only_where_the_proxy_allows_it():
+    resident = dict(record(.54, margin=None, accepted=False), identity_applied=False)
+    guest = dict(record(.51, margin=None, actual=None, accepted=False), identity_applied=False)
+    rows = [dict(row, conversation_entry_id=proxy) for proxy in ("strict", "open")
+            for row in [resident] * 3 + [guest] * 2]
+    rows.append(dict(resident, identity_applied=None, conversation_entry_id="open"))
+    result = analyze(days(rows, rows), DEFAULT, proxy_thresholds={"strict": .75, "open": 0})
+    assert result["recommended_policy"] == {"min_similarity": .54, "min_margin": .05}
+    assert result["recommended_metrics"]["correct_identity"] == 7
+    assert result["recommended_metrics"]["false_accepts"] == 0
+    strict, low = result["proxy_impact"]
+    assert strict["current"] == strict["proposed"]
+    assert low["trials"] == 5
+    assert low["proposed"]["correct_identity"] == 3
+    assert low["current"]["correct_identity"] == 0
+
+
+def test_policy_sweep_matches_exhaustive_joint_search_with_ties_and_off_grid_values():
+    import random
+    rng = random.Random(351)
+    raw = MODULE["_raw_trial"]
+    trials = [
+        raw(record(rng.choice([.0, .319, .55, .893, 1, -.1]),
+                   margin=rng.choice([.0, None, .046, .1, .9, 1.2]),
+                   actual=rng.choice(["alice", "bob", None])))
+        for _ in range(32)
+    ]
+    current = (.553, .046)
+    def rank(pair):
+        s, m = pair
+        metric = MODULE["_evaluate_engine"]("test", trials, s, m)
+        return (metric.score, metric.false_identifications, abs(s-.553) + abs(m-.046), -s, -m)
+    grid = {n / 100 for n in range(101)}
+    full = min(((s, m) for s in grid | {.553} for m in grid | {.046}), key=rank)
+    assert MODULE["_tune_policy"](trials, *current) == full

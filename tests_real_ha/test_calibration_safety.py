@@ -111,7 +111,7 @@ async def test_proxy_roster_and_engine_do_not_mix():
     )
     row = dict(candidate_user_id="alice", user_id="alice", similarity=0.76, margin=0.1,
                feedback="missed_speaker", actual_user_id="alice",
-               profile_signature="current", conversation_entry_id="p1")
+               profile_signature="current", conversation_entry_id="p1", identity_applied=False)
     result = runtime._calculate(inputs, [
         row, dict(row, engine_id="another"), dict(row, profile_signature="old"),
         dict(row, conversation_entry_id="p2"), dict(row, conversation_entry_id=None),
@@ -157,6 +157,31 @@ async def test_observed_results_include_every_turn_and_separate_applied_identiti
         {"source": "stt.office", "count": 3, "p50_ms": 200, "p95_ms": 200},
     ]
     assert "alice" not in repr(report) and "bob" not in repr(report)
+
+
+async def test_signed_in_and_unknown_contexts_do_not_prove_an_identity_change():
+    inputs = runtime.CalibrationInputs(
+        1, "main", "resemblyzer", "current", .55, .05,
+        (("p1", "One", None, .8),),
+    )
+    rows = [
+        dict(candidate_user_id="alice", user_id="alice", similarity=.73, margin=.30,
+             feedback="missed_speaker", actual_user_id="alice", identity_applied=None,
+             created_at=f"2026-03-0{day}T08:00:00+00:00",
+             profile_signature="current", conversation_entry_id="p1")
+        for day in (1, 2) for _ in range(9)
+    ]
+    rows += [dict(rows[-1], actual_user_id=None, user_id=None, feedback="correct",
+                  similarity=.31, accepted=False)] * 3
+    del rows[0]["identity_applied"]
+    result = runtime._calculate(inputs, rows)
+    assert result["backend"]["analysis"]["labelled_count"] == 21
+    analysis = result["conversation_entries"][0]["analysis"]
+    assert analysis["labelled_count"] == analysis["potential_recoveries"] == 0
+    assert analysis["recommended_threshold"] is None
+    applicable = [dict(row, identity_applied=False) for row in rows]
+    checked = runtime._calculate(inputs, applicable)
+    assert checked["conversation_entries"][0]["analysis"]["recommended_threshold"] == .73
 
 
 async def test_calibration_displays_unlabelled_timeouts_without_treating_them_as_guests(hass):

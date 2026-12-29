@@ -329,7 +329,7 @@ async def test_joint_calibration_recalculates_stale_recommendation_from_stored_h
     client = await hass_ws_client(hass)
     await client.send_json_auto_id({"type": f"{DOMAIN}/calibration_analysis"})
     analysis = (await client.receive_json())["result"]["backend"]["analysis"]
-    assert analysis["recommended_policy"] == {"min_similarity": 0.55, "min_margin": 0.0}
+    assert analysis["recommended_policy"] == {"min_similarity": 0.55, "min_margin": 0.02}
     await client.send_json_auto_id({"type": f"{DOMAIN}/apply_recommended_backend_thresholds", "entry_id": entry.entry_id})
     applied = await client.receive_json()
     assert applied["success"]

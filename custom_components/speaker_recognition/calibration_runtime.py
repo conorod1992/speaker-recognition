@@ -76,10 +76,12 @@ def _calculate(inputs: CalibrationInputs, records: list[dict]) -> dict:
     policy = {"min_similarity": inputs.similarity, "min_margin": inputs.margin}
     entries = []
     for entry_id, title, source, threshold in inputs.proxies:
-        # Legacy decisions are usable only in a single unversioned context.
-        scoped = [row for row in comparable if row.get("conversation_entry_id") == entry_id
-                  or (inputs.profiles is None and len(inputs.proxies) == 1
-                      and "identity_applied" not in row and row.get("conversation_entry_id") is None)]
+        # Do not infer identity applicability from STT, existing signed-in
+        # contexts or old decisions without an explicit anonymous outcome.
+        scoped = [
+            row for row in comparable if row.get("conversation_entry_id") == entry_id
+            and type(row.get("identity_applied")) is bool
+        ]
         analysis = analyze_thresholds(scoped, threshold, policy)
         analysis["excluded_count"] = len(records) - analysis["labelled_count"]
         entries.append({
@@ -87,7 +89,10 @@ def _calculate(inputs: CalibrationInputs, records: list[dict]) -> dict:
         })
     backend = None
     if inputs.main:
-        analysis = analyze_backend_thresholds(comparable, policy, engine_id=inputs.engine)
+        analysis = analyze_backend_thresholds(
+            comparable, policy, engine_id=inputs.engine,
+            proxy_thresholds={entry[0]: entry[3] for entry in inputs.proxies},
+        )
         analysis["excluded_count"] = len(records) - analysis["labelled_count"]
         backend = {"entry_id": inputs.main, "analysis": analysis}
     return {
