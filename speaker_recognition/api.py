@@ -17,7 +17,7 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from speaker_recognition.const import MAX_REQUEST_BODY_BYTES
-from speaker_recognition.engines import InsufficientSpeechError
+from speaker_recognition.engines import EngineLoadError, InsufficientSpeechError
 from speaker_recognition.model_access import ModelAccess, PreviewBusy, PreviewQueue
 from speaker_recognition.models import (
     ErrorResponse,
@@ -331,6 +331,13 @@ def train(request: TrainingRequest) -> TrainingResult:
         _TRAINING_SLOTS.release()
 
 
+def _shadow_load_failure(error: EngineLoadError) -> HTTPException:
+    """Keep local paths and download details out of health and client errors."""
+    shadow_service.record_error(error)
+    _LOGGER.warning("Experimental model could not load (%s)", type(error.__cause__).__name__)
+    return HTTPException(status_code=503, detail="Experimental shadow model unavailable")
+
+
 @app.post(
     "/shadow/train",
     response_model=TrainingResult,
@@ -354,6 +361,8 @@ def train_shadow(request: ShadowTrainingRequest) -> TrainingResult:
         result = shadow_service.recognizer.train(request)
         shadow_service.clear_error()
         return result
+    except EngineLoadError as error:
+        raise _shadow_load_failure(error) from error
     except ValueError as error:
         if isinstance(error, RevisionConflict):
             raise HTTPException(status_code=409, detail=str(error)) from error
@@ -407,7 +416,7 @@ def sync_shadow_profiles(request: ProfileSyncRequest) -> ProfileSyncResult:
     try:
         shadow = shadow_service.recognizer
         removed_users = shadow.sync_profiles(set(request.desired_users), request.remove_revisions)
-        shadow_service.clear_error()
+        shadow_service.clear_error(storage_only=True)
         return ProfileSyncResult(
             enrolled_users=shadow.enrolled_users,
             removed_users=removed_users,
@@ -491,6 +500,10 @@ def recognize_shadow(request: RecognitionRequest) -> ShadowRecognitionScores:
         shadow_service.clear_error()
     except HTTPException:
         raise
+    except EngineLoadError as error:
+        raise _shadow_load_failure(error) from error
+    except RevisionConflict as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     except (ValueError, RuntimeError) as error:
         _LOGGER.warning("Experimental shadow scoring failed: %s", error)
         raise HTTPException(status_code=400, detail=str(error)) from error

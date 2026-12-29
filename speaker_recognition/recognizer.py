@@ -20,7 +20,9 @@ from numpy.typing import NDArray
 
 from speaker_recognition import profile_storage
 from speaker_recognition.const import DEFAULT_ENGINE_ID
-from speaker_recognition.engines import InsufficientSpeechError, SpeakerEmbeddingEngine, create_engine
+from speaker_recognition.engines import (
+    EngineLoadError, InsufficientSpeechError, SpeakerEmbeddingEngine, create_engine,
+)
 from speaker_recognition.model_access import PreviewBusy
 from speaker_recognition.models import (
     AudioInput,
@@ -689,7 +691,7 @@ class SpeakerRecognizer:
                     request_dimension = embedding.size
                     embeddings.append(embedding)
                     numbers.append(sample_number)
-                except RevisionConflict:
+                except (RevisionConflict, EngineLoadError):
                     raise
                 except Exception as error:
                     failed_samples[user_id].append(sample_number)

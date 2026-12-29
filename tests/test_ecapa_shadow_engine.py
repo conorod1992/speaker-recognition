@@ -6,12 +6,15 @@ import base64
 from pathlib import Path
 import sys
 
+from fastapi import HTTPException
 import numpy as np
 import pytest
 
 from speaker_recognition.const import DEFAULT_SHADOW_ENGINE, ECAPA_ENGINE_ID
 from speaker_recognition.engines import EcapaTdnnEngine, available_engines
-from speaker_recognition.models import AudioInput, Config
+from speaker_recognition.models import (
+    AudioInput, Config, ProfileSyncRequest, RecognitionRequest, ShadowTrainingRequest,
+)
 
 
 def _pcm_sine(sample_rate: int, seconds: float = 0.2) -> bytes:
@@ -91,3 +94,71 @@ def test_damaged_primary_journal_still_fails_startup(tmp_path):
     (tmp_path / ".speaker-transaction.json").write_bytes(b"{")
     with pytest.raises(ValueError):
         SpeakerRecognizer(Config(embeddings_directory=str(tmp_path)), engine=recognizer.engine)
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, OSError])
+def test_optional_load_failure_stops_batch_and_recovers_on_retry(tmp_path, monkeypatch, failure):
+    import torch
+
+    from speaker_recognition import api
+    from speaker_recognition.shadow import ShadowRecognitionService
+
+    class Classifier:
+        def encode_batch(self, tensor, normalize):
+            return torch.ones(1, 1, 192)
+
+    available = False
+    attempts = 0
+
+    def load():
+        nonlocal attempts
+        attempts += 1
+        if not available:
+            raise failure("private model path")
+        return Classifier()
+
+    shadow = ShadowRecognitionService()
+    shadow.configure(Config(embeddings_directory=str(tmp_path), shadow_engine=ECAPA_ENGINE_ID))
+    monkeypatch.setattr(api, "shadow_service", shadow)
+    monkeypatch.setattr(shadow.recognizer.engine, "_load_classifier", load)
+    before = api.health_check()
+    request = ShadowTrainingRequest(voice_samples=[
+        {"user": "test", "audio": {"audio_data": base64.b64encode(
+            _pcm_sine(16000) + bytes((i, 0))
+        ).decode()}} for i in range(6)
+    ])
+    with pytest.raises(HTTPException) as unavailable:
+        api.train_shadow(request)
+    assert unavailable.value.status_code == 503
+    assert "private" not in unavailable.value.detail
+    assert attempts == 1 and not shadow.recognizer.enrolled_users
+    assert api.health_check().shadow_error == "EngineLoadError"
+    api.sync_shadow_profiles(ProfileSyncRequest(desired_users=[], remove_revisions={}))
+    assert api.health_check().shadow_error == "EngineLoadError"
+
+    available = True
+    result = api.train_shadow(request)
+    assert result.accepted_samples == {"test": 6}
+    assert api.health_check().shadow_error is None
+    turn = RecognitionRequest(audio=request.voice_samples[0].audio, profile_revisions=result.profile_revisions)
+    available = False
+    with pytest.raises(HTTPException) as unavailable:
+        api.recognize_shadow(turn)
+    assert unavailable.value.status_code == 503
+    assert "private" not in unavailable.value.detail
+    after = api.health_check()
+    assert after.shadow_error == "EngineLoadError"
+    assert after.shadow_profile_revisions == result.profile_revisions
+    assert after.status == before.status and after.profile_revisions == before.profile_revisions
+    available = True
+    assert api.recognize_shadow(turn).candidate_user_id == "test"
+    assert api.health_check().shadow_error is None
+
+    # Stale rosters and invalid recordings are not model outages.
+    with pytest.raises(HTTPException) as conflict:
+        api.recognize_shadow(RecognitionRequest(audio=turn.audio, profile_revisions={"test": "stale"}))
+    assert conflict.value.status_code == 409
+    with pytest.raises(HTTPException) as invalid:
+        api.recognize_shadow(RecognitionRequest(audio=AudioInput(audio_data="AAA=")))
+    assert invalid.value.status_code == 400
+    assert api.health_check().shadow_error is None
