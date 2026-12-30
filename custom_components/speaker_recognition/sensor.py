@@ -120,14 +120,18 @@ class LastSpeakerSensor(SensorEntity):
     @callback
     def _source_changed(self, event: Event[EventStateChangedData]) -> None:
         before = event.data["old_state"]
+        after = event.data["new_state"]
         if self.available and before and before.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN):
-            # Listening, processing and responding all mean available.
-            return
+            # A local intent may never reach Conversation. Invalidate the
+            # previous turn on entry to listening, before STT allocates the
+            # new sequence. Attribute updates must not discard that sequence.
+            if not after or after.state != "listening" or before.state == "listening":
+                return
         self._reset_source()
         self.async_write_ha_state()
 
     def _reset_source(self) -> None:
-        """Ignore slow in-flight turns from before this connection or rename."""
+        """Ignore turns already in flight before listening, reconnect or rename."""
         self._last_sequence = max(
             self._last_sequence, self.hass.data[DOMAIN].get("utterance_sequence", 0)
         )

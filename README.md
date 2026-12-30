@@ -378,8 +378,9 @@ Both proxies must handle the same request. The sensor reports a permitted
 voice match, including in personalization-only mode, even when speaker notes
 are off. A signed-in account alone never supplies a name. The next correlated
 unknown or restricted match clears it. The state also expires after five
-minutes and is not restored after a restart. Local intents that bypass the
-Conversation proxy do not update it. The earlier
+minutes and is not restored after a restart. The sensor clears the previous
+name as soon as the satellite starts listening. Local intents that bypass
+the Conversation proxy leave the sensor unknown. The earlier
 `speaker_recognition_detected` event remains a recognition result, before
 the Conversation proxy knows which satellite handled the request.
 

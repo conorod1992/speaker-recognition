@@ -102,6 +102,41 @@ async def test_two_satellites_late_discovery_policy_and_ordering(hass, main, mon
     assert hass.states.is_state(kitchen, STATE_UNKNOWN)
 
 
+async def test_listening_clears_only_this_room_before_local_intents(hass, main):
+    hass.states.async_set(STUDY, "idle")
+    await hass.async_block_till_done()
+    kitchen, study = await enable(hass, main, KITCHEN, STUDY)
+    async_dispatcher_send(hass, SIGNAL_SATELLITE_TURN, KITCHEN, 1, "Alice")
+    async_dispatcher_send(hass, SIGNAL_SATELLITE_TURN, STUDY, 2, "Bob")
+    await hass.async_block_till_done()
+    assert hass.states.is_state(kitchen, "Alice")
+
+    # A guest triggers a local sentence. No Conversation result follows.
+    # An earlier unfinished request must not restore Alice's name either.
+    hass.data[DOMAIN]["utterance_sequence"] = 3
+    hass.states.async_set(KITCHEN, "listening")
+    assert hass.states.is_state(kitchen, STATE_UNKNOWN)
+    hass.data[DOMAIN]["utterance_sequence"] = 4
+    hass.states.async_set(KITCHEN, "processing")
+    async_dispatcher_send(hass, SIGNAL_SATELLITE_TURN, KITCHEN, 3, "Alice")
+    hass.states.async_set(KITCHEN, "idle")
+    await hass.async_block_till_done()
+    assert hass.states.is_state(kitchen, STATE_UNKNOWN)
+    assert hass.states.is_state(study, "Bob")
+
+    # A same-state update must not mask the current request or its result.
+    hass.states.async_set(KITCHEN, "listening")
+    hass.data[DOMAIN]["utterance_sequence"] = 5
+    hass.states.async_set(KITCHEN, "listening", {"friendly_name": "Kitchen"})
+    hass.states.async_set(KITCHEN, "processing")
+    async_dispatcher_send(hass, SIGNAL_SATELLITE_TURN, KITCHEN, 5, "Bob")
+    await hass.async_block_till_done()
+    hass.states.async_set(KITCHEN, "responding")
+    assert hass.states.is_state(kitchen, "Bob")
+    hass.states.async_set(KITCHEN, "listening")
+    assert hass.states.is_state(kitchen, STATE_UNKNOWN)
+
+
 async def test_unauthorized_sources_and_unrelated_turns_do_not_publish(hass, main, monkeypatch):
     entry = _conversation_entry(hass)
     proxy = _proxy_entity(hass, main, entry)
