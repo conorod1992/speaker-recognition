@@ -1,16 +1,20 @@
 # Experimental ECAPA shadow evaluation
 
-The application can optionally run SpeechBrain ECAPA-TDNN as a non-authoritative shadow engine while Resemblyzer continues to make every Home Assistant identity decision.
+The full installation can compare SpeechBrain ECAPA-TDNN in the background
+while either Resemblyzer or [CAM++](campplus.md) handles live requests.
 
 ## Enable it
 
-For the Home Assistant app, set `shadow_engine` to `ecapa_tdnn` and restart the app. Leave it at the default `none` for normal operation. The first shadow training run downloads the pinned `speechbrain/spkrec-ecapa-voxceleb` model into the configured model cache; subsequent starts reuse that cache.
+Set `shadow_engine` to `ecapa_tdnn`, restart the app and reload the integration.
+Leave the default `none` to disable comparison. The first shadow training run
+downloads the pinned `speechbrain/spkrec-ecapa-voxceleb` model into the
+configured model cache. Subsequent starts reuse that cache.
 
 For Docker Compose, set `SHADOW_ENGINE=ecapa_tdnn` before starting the service.
 
 ## Safety and performance behavior
 
-- Resemblyzer remains the authoritative `/recognize` engine.
+- Only the configured primary engine serves `/recognize`.
 - ECAPA uses separate persisted profiles under `embeddings/shadow/ecapa_tdnn`.
 - Existing enrollment WAVs are reused to build shadow profiles; users do not need to re-enroll.
 - HA rebuilds missing or outdated paired profiles in the background. Versioned training checks the authoritative revision before using the recordings. A different unpaired copy is left untouched.

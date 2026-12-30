@@ -14,6 +14,13 @@ agent. Speaker recognition runs in parallel with STT where possible, then the
 conversation proxy can attach the recognised Home Assistant user to that exact
 Assist turn.
 
+> [!WARNING]
+> A guest or a replayed recording can match an enrolled voice. Keep sensitive
+> actions behind separate authorization. After upgrading, review **Settings →
+> Voice permissions** for each Conversation proxy. Administrators and owners
+> are excluded by default, including on existing proxies. Choose
+> **Personalization only** to keep anonymous turns anonymous.
+
 > [!IMPORTANT]
 > For a normal Home Assistant installation, Speaker Recognition has **two
 > parts**:
@@ -40,7 +47,9 @@ Assist turn.
 - 📊 Shows recognition timing, similarity, margin and added Assist latency
 - 🧭 Stores decision metadata and, by default, up to ten playable review clips
 - ✅ Accepts explicit feedback on correct, wrong-speaker and missed decisions
-- 🎚️ Can recommend a Home Assistant confidence threshold from labelled real use
+- 🎚️ Can recommend thresholds from labelled real requests
+- 📈 Compares [CAM++](docs/campplus.md) or [ECAPA](docs/ecapa-shadow-evaluation.md) against the active model in the background
+- 🛰️ Offers an optional [last speaker sensor](#last-speaker-sensors) for each satellite
 - 🔄 Retraining one user does not replace other users' profiles
 - 💾 Trained voice profiles are retained across restarts
 - 🐳 Can also run separately using Docker
@@ -146,7 +155,9 @@ Replace `192.168.1.100` with the IP address of your Home Assistant system.
 Open **Speaker Recognition** in the Home Assistant sidebar as an administrator.
 The panel follows the Home Assistant theme. Its main controls support English
 and German. The panel and the configuration flow share the same English
-enrollment phrases.
+enrollment phrases. The setup checklist shows the next unfinished step above
+your voices and collapses once setup is complete. Use the menu button at the
+top left to return to the Home Assistant sidebar.
 
 | Where | What you can do |
 | --- | --- |
@@ -163,8 +174,9 @@ enrollment phrases.
 
 1. Open **Voices**. Choose a Home Assistant user from the name at the top
    or from **Household voices**.
-2. Select **This device**, **Satellite** or **WAV file**. Use the satellite
-   you normally speak to when possible.
+2. Use **Satellite** with the microphone and room you normally speak in.
+   The panel selects it first when available. Choose **This device** or
+   **WAV file** to use a different recording source.
 3. Read the displayed phrase naturally. For a browser recording, select
    **Start recording**, then **Stop**. Play the take, then choose **Retake**
    or **Use this take**. The latter saves the draft to Home Assistant.
@@ -181,7 +193,7 @@ Browser recording uses the normal browser microphone permission. Most browsers
 only expose microphone APIs in a secure context, normally **HTTPS** or
 `localhost`.
 
-The level meter shows microphone input. If you switch tabs after recording
+The level meter shows microphone input and the countdown shows the time left. If you switch tabs after recording
 starts, **Stop** and **Cancel** stay visible with the original name and phrase.
 Changing tabs while permission is pending cancels the request. Recording stops
 after 30 seconds or when you leave the panel.
@@ -234,6 +246,26 @@ After changing backend, review **Confirm the backend profile** before selecting
 the WAVs. A newer or unpaired remote copy is excluded until you approve the
 replacement. Use a separate backend for each installation.
 
+### When profile storage needs repair
+
+If the app cannot determine which files were committed, it keeps `/health`
+available and pauses matching and writes. **Voice profile recovery needed**
+appears in **Settings → System → Repairs**. Back up the entire embeddings
+directory, HA configuration and enrollment media before doing anything else.
+
+- To preserve the previous model state, restore a known-good backup and
+  restart the app. Check storage permissions and free space.
+- For a damaged transaction journal, the repair can offer a rebuild.
+  Verify the file and profile counts. Confirmation moves the active model's
+  profiles, backups and journal into a private quarantine folder and starts
+  with no active voices. HA checks the saved recordings before requesting
+  this change, then rebuilds from them. Profiles without usable recordings
+  may require fresh enrollment. Closing the repair leaves the files in place.
+- If the files change, HA cannot verify the recordings or the app cannot
+  safely copy the files, resolve the reported problem before retrying.
+  Keep quarantine folders protected until you have checked the new profiles.
+  They contain voice data and are outside normal profile cleanup.
+
 ### Removing a profile
 
 In **Voices**, open **Manage profile → Remove selected voice** or find a former user under
@@ -249,9 +281,10 @@ older releases, are eligible for automatic deletion.
 Inactive accounts are excluded from matching. If someone left before finishing
 enrollment, use **Discard recordings** under **Inactive or deleted accounts** to
 remove their draft. Profile removal remains an explicit administrator action.
-If an engine is offline, check the panel for cleanup status. A disabled shadow
-engine must be enabled again to reconcile its stored copies. An independently
-changed copy is preserved. Use **Clear review audio** separately to
+If an engine is offline, check the panel for cleanup status. Switch back to
+each previously used primary or shadow engine in the same role and reload the
+integration to reconcile any deferred removals. Independently changed copies
+are preserved. Use **Clear review audio** separately to
 remove retained review clips.
 
 If a managed WAV is locked or storage is unavailable, the panel reports
@@ -291,8 +324,9 @@ recognition engine becomes warm. Later recognitions are normally faster.
 A transcription on its own can be provisional. The result names the satellite
 once the Assist task or Conversation source confirms it. Setup is verified
 when both proxies handle the turn and Assist applies the expected identity.
-A signed-in request keeps its existing user. Repeat the test after changing
-the profiles.
+A signed-in request keeps its existing user. In **Personalization only**, a
+correct anonymous match completes setup as **Verified voice only**. Repeat the test
+after changing profiles or permissions.
 
 Sentence triggers and preferred local intents can answer a question such as
 “What time is it?” before the Conversation proxy runs. Those paths do not
@@ -332,6 +366,29 @@ turns.
 
 ---
 
+## Last speaker sensors
+
+To use a name in an automation, open the integration's entities under
+**Settings → Devices & services**. Enable **Last speaker on …** for each
+desired Assist satellite. These sensors start disabled. Their state is a
+display name and their `satellite_id` attribute identifies the satellite.
+Names can be shared by multiple people. Use them only for personalization.
+
+Both proxies must handle the same request. The sensor reports a permitted
+voice match, including in personalization-only mode, even when speaker notes
+are off. A signed-in account alone never supplies a name. The next correlated
+unknown or restricted match clears it. The state also expires after five
+minutes and is not restored after a restart. Local intents that bypass the
+Conversation proxy do not update it. The earlier
+`speaker_recognition_detected` event remains a recognition result, before
+the Conversation proxy knows which satellite handled the request.
+
+Other users and automations with access to the entity may see
+the name. Recorder can keep its history after the state expires. Exclude the
+entity from Recorder before enabling it if you do not want that history.
+
+---
+
 # Recognition calibration
 
 Open **Review** to see pending requests. The badge counts the entire queue.
@@ -339,11 +396,12 @@ Use **Older** and **Newer** to move through it. **Reviewed** shows past labels.
 Home Assistant keeps up to 200 recent decisions with scores, timings and
 feedback. It does not store transcripts in decision history.
 
-- For **Matched**, choose **Correct** or **Wrong person**. If the person
-  has no profile, choose **Unenrolled guest** when correcting the result.
-- For **No match**, choose **Unenrolled guest** or **Missed speaker** and
-  select the actual person. Judge who spoke, even if a signed-in user kept
-  their identity.
+- Answer **Was this Alex?** or **Was this an unenrolled guest?** with **Yes**
+  or **No**. After **No**, choose who spoke. Select **Unenrolled guest**
+  only for a person without a profile. Judge the voice match even if Assist
+  kept a signed-in account.
+- New requests appear live. While listening to a clip or choosing a correction,
+  use the new requests button when you are ready to see them.
 - Use **Undo** to reverse the latest feedback edit. To revisit an older
   label, open **Reviewed → Change feedback**. Labels cannot change who
   handled an earlier command.
@@ -419,7 +477,12 @@ Go to **Review → Improve accuracy** and select the Conversation proxy.
 Choose **Apply recommendation** to save a verified change. If the evidence
 or policy changed, refresh the analysis. Only anonymous turns with an
 observed Conversation outcome for that proxy inform the identity threshold.
+The calculation excludes account use blocked by voice permissions.
 Signed-in turns can still inform acoustic matching.
+
+With CAM++ running in the background, open **Compare with CAM++** to
+[compare guest accepts, resident matches and timing](docs/campplus.md)
+on the same labelled turns.
 
 Home Assistant runs the calculation in its executor and shares the cached
 result across concurrent requests. It replays the current backend gates before
@@ -447,14 +510,16 @@ there is enough evidence to change them.
 
 ### Advanced recognition thresholds
 
-Under **Settings**, expand **Recognition service connection** and then
-**Advanced recognition thresholds**. Administrators can set minimum accepted
-similarity (default **0.55**) and minimum accepted margin
-(default **0.05**). Both accept values from 0 to 1. With margin set to zero, any
+Use **Settings → Recognition strictness** for everyday tuning. This minimum
+similarity defaults to **0.55** for Resemblyzer or **0.45** for CAM++.
+Expand **Advanced recognition thresholds** to set **Minimum lead**, the
+required margin over the next person (default **0.05**). Both accept values from 0 to 1. With margin set to zero, any
 positive gap is sufficient. Exact ties remain unknown. A single profile has no
 competing margin. Lowering either threshold can increase incorrect identities.
-These backend gates are separate from the Conversation proxy's minimum identity
-confidence, which continues to govern whether an accepted identity is applied.
+The integration saves both settings separately for each model. Each Conversation
+proxy can require a stronger match using the same score. Its optional
+**Identity threshold** defaults to zero. A lower value there cannot undo a
+backend rejection. Review existing proxy overrides when changing models.
 
 The existing HA config entry persists the policy. HA sends it with each
 recognition request and the authoritative backend applies and echoes it. This
@@ -596,12 +661,21 @@ To add it:
 1. Open Speaker Recognition under **Settings → Devices & services**.
 2. Choose **Add Conversation proxy**.
 3. Select your existing conversation agent.
-4. Set the **Minimum confidence** required before a detected speaker is used.
+4. Choose **Voice identity permissions**. Leave **Minimum confidence** at zero
+   unless this proxy needs a stricter minimum than the active voice model.
 
-When the recognition result is accepted and clears the configured threshold,
-the proxy can enrich a turn that does not already have a Home Assistant user.
-An existing Home Assistant `Context.user_id` is preserved rather than
-silently overwritten.
+Review **Voice permissions** in the panel's **Settings** for each proxy.
+
+| Choice | What happens on an anonymous request with an accepted match |
+| --- | --- |
+| **Personalization only** | Assist keeps the request and chat session anonymous. Enable the [speaker note](#speaker-note) separately to tell an AI agent the matched name. |
+| **Non-administrator accounts** (default) | Assist can act as a matched ordinary user. Administrator and owner matches supply neither account nor name to the agent. |
+| **All accounts, including administrators** | Assist can also act as the matched administrator or owner. A mistaken match could grant those privileges to a guest. |
+
+Signed-in requests keep their existing account. A voice permission controls
+use of a match by the proxy. The underlying agent can still perform whatever
+actions it already permits on anonymous requests. Restrict its exposed tools
+and entities accordingly.
 
 Your original conversation agent continues to handle the request.
 
@@ -613,8 +687,8 @@ after about 60 characters; a tool call after some text can also trigger streamin
 
 ### Speaker note
 
-By default, a recognized speaker reaches the agent as the Home Assistant user of
-the turn, which prompts can read as `user_name`. Recognition can change between two
+When the proxy applies an account, the agent can read the Home Assistant user
+of the turn as `user_name`. Recognition can change between two
 sentences, for example on a very short one. Home Assistant then renders a new system
 prompt. Anthropic can reject thinking blocks from earlier turns when the system
 prompt changes, causing an API error.
@@ -679,10 +753,11 @@ but in simplified terms:
 5. A match must satisfy the backend's similarity/ambiguity checks before it can
    be considered for the additional Home Assistant confidence threshold.
 
-The recognition engine uses
-[Resemblyzer](https://github.com/resemble-ai/Resemblyzer).
-
-Recognition confidence is useful evidence, not absolute proof of identity.
+[Resemblyzer](https://github.com/resemble-ai/Resemblyzer) is the default.
+You can [compare CAM++ and switch models](docs/campplus.md) without
+re-recording readable enrollment WAVs. Compare both household and guest
+voices on the microphones you actually use before relying on a new setting.
+A high score cannot verify identity.
 
 ---
 
@@ -1045,6 +1120,7 @@ cpu_threads: 1
 recognition_grace_ms: 180
 embeddings_dir: "/share/speaker_recognition/embeddings"
 model_cache_dir: "/share/speaker_recognition/models"
+primary_engine: "resemblyzer"
 shadow_engine: "none"
 api_token: ""
 allow_insecure_remote: false
@@ -1063,10 +1139,12 @@ environment variables:
 | `RECOGNITION_GRACE_MS` | Maximum wait for one overlapping request, 0–500 ms | `180` |
 | `EMBEDDINGS_DIR` | Voice-profile storage directory | `./embeddings` |
 | `MODEL_CACHE_DIR` | Cache for optional model files | `./models` |
-| `SHADOW_ENGINE` | Optional [comparison engine](docs/ecapa-shadow-evaluation.md) | `none` |
+| `PRIMARY_ENGINE` | Active model, `resemblyzer` or [`campplus`](docs/campplus.md) | `resemblyzer` |
+| `SHADOW_ENGINE` | Optional [`campplus`](docs/campplus.md) or [`ecapa_tdnn`](docs/ecapa-shadow-evaluation.md) comparison | `none` |
 | `API_TOKEN` | Bearer token for non-local API clients | empty |
 | `ALLOW_INSECURE_REMOTE` | Permit unauthenticated non-local clients | `false` |
 
+Restart the service and reload the integration after changing engines.
 Restart the service after changing the thread count. Compare the default
 with one or two threads on your own hardware before choosing an override.
 See [CPU thread tuning](speaker_recognition_addon/README.md#cpu-threads) for

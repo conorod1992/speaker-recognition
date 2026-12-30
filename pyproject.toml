@@ -1,7 +1,7 @@
 [project]
 name = "hass-speaker-recognition"
 version = "3.4.1"
-description = "Speaker recognition for Home Assistant using Resemblyzer"
+description = "Local speaker recognition for Home Assistant with Resemblyzer or CAM++"
 readme = "README.md"
 requires-python = "==3.9.*"
 dependencies = [

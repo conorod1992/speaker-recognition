@@ -28,6 +28,6 @@ services:
       - API_TOKEN=${API_TOKEN:?Set API_TOKEN before starting Speaker Recognition}
       - ALLOW_INSECURE_REMOTE=false
     volumes:
-      # Persist embeddings and optional downloaded shadow models.
+      # Persist embeddings and optional downloaded models.
       - ./embeddings:/data/embeddings
       - ./models:/data/models
