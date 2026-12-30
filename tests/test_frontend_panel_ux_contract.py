@@ -64,7 +64,9 @@ def test_browser_recording_is_bounded_and_controls_survive_navigation() -> None:
 
 def test_setup_readiness_uses_both_proxies_and_confirmed_satellite() -> None:
     panel = _source("settings-panel")
-    assert "test?.conversation_checked && test.source_confirmed && test.identity_applied" in panel
+    assert "test?.conversation_checked && test.source_confirmed && currentPolicy" in panel
+    assert "test.identity_applied || personalized" in panel
+    assert 'test.identity_blocked_reason === "personalization_only" && test.signed_in_context === false' in panel
     assert "test.user_id === test.expected_user_id" in panel
     assert "/config/voice-assistants" in panel
     assert 'data-field="min_confidence"' in panel
