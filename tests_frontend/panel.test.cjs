@@ -1413,6 +1413,89 @@ test("backend recommendations clear only confirmed competing edits and refresh t
   assert.equal(root.getElementById("backendUrl").value, "http://other:8099");
 });
 
+test("strictness saves only engine-specific thresholds, keeping independent proxy edits", async t => {
+  const { p, w } = setup(t);
+  const root = p.shadowRoot;
+  const q = selector => root.querySelector(selector);
+  p._settings.main.engine_id = "campplus";
+  p._activate("settings");
+  assert.match(q('[data-settings-entry="main"]').textContent, /CAM\+\+/);
+  assert.equal(q("#strictnessRange").closest("details"), null);
+  const override = q('[data-confidence="conversation"]');
+  assert.equal(override.closest("details").open, false);
+  changeField(w, override, "0.86", "input");
+  changeField(w, q("#strictnessRange"), "0.68", "input");
+  assert.equal(q("#backendSimilarity").value, "0.68");
+  const calls = [];
+  p._call = async msg => { calls.push(msg); return {}; };
+  p._refreshCalibration = async () => {};
+  const refresh = p._refreshSettings.bind(p);
+  p._refreshSettings = async () => {};
+  await q("#saveMainSettings").onclick();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].engine_id, "campplus");
+  assert.equal(calls[0].min_confidence, undefined);
+  assert.equal(calls[0].acceptance_thresholds.min_similarity, .68);
+  assert.equal(calls[0].acceptance_thresholds.min_margin, .05);
+  assert.equal(calls[0].expected.acceptance_thresholds.min_similarity, .55);
+  assert.equal(override.value, "0.86");
+  changeField(w, q("#backendSimilarity"), "0.64", "input");
+  assert.equal(q("#strictnessRange").value, "0.64");
+  p._hass = {};
+  p._call = async () => ({ ...p._settings, main: { ...p._settings.main, engine_id: "resemblyzer" } });
+  await refresh(true);
+  assert.equal(p._hasDraft("main", "acceptance_thresholds"), false);
+  assert.match(q("#settingsNotice").textContent, /engine changed/);
+  assert.equal(override.value, "0.86");
+});
+
+test("voice account permissions require explicit decisions and warn about admin access", async t => {
+  const { p, w } = setup(t);
+  const proxy = p._settings.conversation_entries[0];
+  Object.assign(proxy, { identity_policy: "non_admins", identity_policy_needs_review: true, speaker_note_enabled: false });
+  p._activate("settings");
+  const q = selector => p.shadowRoot.querySelector(selector);
+  const select = q('[data-field="identity_policy"]');
+  const save = () => q('[data-save-conversation="conversation"]').onclick();
+  const calls = [];
+  p._call = async msg => { calls.push(msg); return {}; };
+  p._refreshSettings = p._refreshCalibration = async () => {};
+  assert.equal(select.value, "");
+  changeField(w, select, "non_admins");
+  await save();
+  assert.equal(calls[0].expected.identity_policy, "non_admins");
+  assert.equal(calls[0].identity_policy, "non_admins");
+  assert.equal(proxy.identity_policy_needs_review, false);
+  changeField(w, select, "personalization_only");
+  assert.match(q(".policy").textContent, /speaker note/);
+  await save();
+  assert.equal(calls[1].identity_policy, "personalization_only");
+  assert.equal(calls[1].speaker_note_enabled, undefined);
+  changeField(w, select, "all_users");
+  assert.match(q(".policy .warning").textContent, /administrator permissions/);
+  w.confirm = () => false;
+  await save();
+  assert.equal(calls.length, 2);
+  w.confirm = () => true;
+  await save();
+  assert.equal(calls[2].expected.identity_policy, "personalization_only");
+  assert.equal(calls[2].identity_policy, "all_users");
+  assert.equal(calls[2].min_confidence, undefined);
+});
+
+test("signed-in requests take precedence over a blocked voice match", t => {
+  const { p } = setup(t);
+  const row = { accepted: true, user_id: "alice", decision_id: "id", identity_blocked_reason: "admin" };
+  p._history = { decisions: [row] };
+  p._activate("calibration");
+  const content = () => p.shadowRoot.querySelector(".reviewDecision").textContent;
+  assert.match(content(), /exclude administrators/);
+  row.signed_in_context = true;
+  p._render();
+  assert.match(content(), /signed-in user/);
+  assert.doesNotMatch(content(), /exclude administrators/);
+});
+
 test("manual threshold changes keep the edit baseline and invalidate cached guidance", async t => {
   const { p, w } = setup(t);
   twoProxies(p);

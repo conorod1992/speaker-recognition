@@ -169,6 +169,10 @@ export const styles = `
   details.setup > summary small { margin-inline-start: 6px; font-variant-numeric: tabular-nums; }
   .setup ol { display: flex; flex-wrap: wrap; list-style: none; gap: 8px 18px; padding: 0; font-size: 14px; }
   .setup li svg { margin-inline-end: 4px; width: 16px; }
+  .strictness { flex-wrap: nowrap; }
+  .strictness #strictnessRange { flex: 1; padding-inline: 0; }
+  .strictness #backendSimilarity { width: 92px; }
+  .policy { margin-top: 16px; }
   .note, .message { background: var(--quiet); padding: 12px 16px; border-radius: 12px; margin: 12px 0; }
   .message.good { background: var(--tint); }
   .message.warning { background: var(--danger-bg); }

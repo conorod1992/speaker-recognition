@@ -47,6 +47,13 @@ export function appliedOutcome(p, item) {
       ? "Waiting for the Conversation proxy" : "No Conversation result");
   }
   if (item.identity_applied === true) return p._label("Assist used {name}", { name: p._userName(item.user_id) });
+  const blocked = {
+    admin: "Voice permissions exclude administrators",
+    personalization_only: "Personalization only · No account applied",
+    inactive_user: "Account inactive",
+    stale_profile: "Voice profile changed · No account applied",
+  };
+  if (Object.hasOwn(blocked, item.identity_blocked_reason)) return p._label(blocked[item.identity_blocked_reason]);
   if (item.identity_applied === false) return p._label("Assist did not use a voice identity");
   return p._label(item.conversation_entry_id ? "Assist identity unconfirmed" : "No Conversation result");
 }
@@ -60,7 +67,7 @@ export function renderDetails(p, item) {
   if (!reasonFor(item) && item.similarity != null) {
     gates.push(["Similarity", item.similarity, thresholds?.min_similarity]);
     if (hasLead) gates.push(["Lead over runner-up", item.margin, thresholds?.min_margin, item.margin === 0]);
-    if (!item.signed_in_context && (item.conversation_checked || item.conversation_entry_id)) {
+    if (!item.signed_in_context && !item.identity_blocked_reason && (item.conversation_checked || item.conversation_entry_id)) {
       gates.push(["Assist identity", item.confidence, item.threshold]);
     }
   }

@@ -110,6 +110,7 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     const voices = (s.backend_profiles || []).filter(id => this._voiceState(id) === "active");
     const stt = this._settings.stt_entries?.length;
     const conversation = this._settings.conversation_entries?.length;
+    const reviewAccess = this._settings.conversation_entries?.some(entry => entry.identity_policy_needs_review);
     const satellite = s.satellites?.some(item => item.available);
     const test = s.live_test_result;
     const checked = Boolean(test?.conversation_checked && test.source_confirmed && test.identity_applied &&
@@ -126,11 +127,16 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     } else if (!stt || !conversation) {
       message = t(!stt ? "Add a speech-to-text proxy so Assist can check voices." : "Add a Conversation proxy so Assist can use matched identities.");
       action = `<a href="/config/integrations/integration/speaker_recognition">${t("Devices & services")}</a>`;
+    } else if (reviewAccess) {
+      message = t("Review which accounts this Conversation proxy can use. Administrator accounts are excluded by default.");
+      if (section !== "settings") action = `<button data-section="settings">${t("Open settings")}</button>`;
     } else if (satellite && !checked) {
       message = test?.source_confirmed && test.profile_signature && s.profile_signature && test.profile_signature !== s.profile_signature
         ? t("Voice profiles have changed since the last test. Test the updated voices on the satellite.")
         : test?.source_confirmed && test.conversation_checked && test.signed_in_context
         ? t("Both proxies responded. Assist kept the signed-in user. Test from a satellite without a signed-in user to verify voice identity.")
+        : test?.identity_blocked_reason === "personalization_only" || test?.identity_blocked_reason === "admin"
+        ? t("Voice permissions prevented account access. Test with an allowed user or review the Conversation proxy settings.")
         : t("Select both Speaker Recognition proxies in the satellite’s pipeline. Test with the expected person selected.");
       action = `<div class="row"><a href="/config/voice-assistants">${t("Voice assistants")}</a>
         ${section === "settings" ? `<button id="openSetupLiveTest" data-section="recognition">${t("Open satellite test")}</button>` : ""}</div>`;
@@ -138,6 +144,7 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     const steps = [
       [connected, "Connect the service"], [voices.length, "Enroll a voice"],
       [stt, "Add speech-to-text"], [conversation, "Add Conversation"],
+      ...(reviewAccess ? [[false, "Review voice permissions"]] : []),
       ...(satellite ? [[checked, "Test a satellite"]] : []),
     ];
     const next = steps.find(([done]) => !done);
@@ -155,9 +162,14 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
 
   _refreshSettings(silent = false) {
     return this._query("settings", { type: "speaker_recognition/settings" }, data => {
+      if (data.main && this._hasDraft(data.main.entry_id, "acceptance_thresholds") &&
+          data.main.engine_id !== this._settings?.main?.engine_id) {
+        this._clearDrafts(data.main.entry_id, ["acceptance_thresholds"]);
+        this._settingsTone = "warning";
+        this._settingsMessage = this._t("The recognition engine changed. Check its thresholds before editing again.");
+      } else if (!silent) this._settingsMessage = "";
       this._settings = data;
       this._syncRetention(data.review_audio);
-      if (!silent) this._settingsMessage = "";
     }, error => {
       this._settingsTone = "warning";
       this._settingsMessage = this._errorText(error);
@@ -179,7 +191,7 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     const property = name.split(".")[0];
     const original = this._originalValue(entry, name);
     const value = field.type === "checkbox" ? field.checked : field.value;
-    if (String(original) === String(value)) {
+    if (String(original) === String(value) && !(name === "identity_policy" && entry.identity_policy_needs_review)) {
       this._settingsDrafts.delete(key);
       if (!this._hasDraft(id, property)) this._editBase.delete(id + ":" + property);
     } else {
@@ -190,6 +202,10 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     if (name === "min_confidence") {
       const label = field.closest("[data-settings-entry]").querySelector("[data-confidence-label]");
       if (label) label.textContent = Number(value).toFixed(2);
+    }
+    if (name === "identity_policy") this._render();
+    if (name === "acceptance_thresholds.min_similarity" && value !== "") {
+      this.shadowRoot.getElementById("strictnessRange").value = value;
     }
   }
 
@@ -222,6 +238,7 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     this._inFlight.delete("analysis");
     const entry = this._entry(id);
     if (entry) Object.assign(entry, values);
+    if (entry && fields.includes("identity_policy")) entry.identity_policy_needs_review = false;
     this._clearDrafts(id, fields);
     this._calibration = null;
     this._render();
@@ -252,6 +269,8 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
       return;
     }
     if (!this._confirmConflicts(entry, expected)) return;
+    if (changes.identity_policy === "all_users" && !window.confirm(this._t("Allow administrator accounts by voice? A recording or mistaken match could give someone administrator permissions."))) return;
+    if (changes.acceptance_thresholds && entry.engine_id) changes.engine_id = entry.engine_id;
     return this._saveSettings({ entry_id: id, expected, ...changes }, id);
   }
 
@@ -306,6 +325,35 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
   }
 
 
+  _identityPolicy(entry, disabled) {
+    if (!entry.identity_policy) return "";
+    const t = this._label.bind(this);
+    const chosen = this._value(entry.entry_id, "identity_policy");
+    const undecided = entry.identity_policy_needs_review && !this._hasDraft(entry.entry_id, "identity_policy");
+    const choices = [
+      ["personalization_only", "Personalization only"],
+      ["non_admins", "Non-administrator accounts"],
+      ["all_users", "All accounts, including administrators"],
+    ];
+    return `<div class="policy" data-key="permissions">
+      <label>${t("Voice permissions")}
+        <select data-field="identity_policy" ${disabled}>
+          ${undecided ? `<option value="" selected disabled>${t("Review voice permissions")}</option>` : ""}
+          ${choices.map(([value, name]) => `<option value="${value}" ${!undecided && value === chosen ? "selected" : ""}>${t(name)}</option>`).join("")}
+        </select>
+      </label>
+      <div role="status">
+        ${undecided ? `<p class="warning">${t("Review which accounts this Conversation proxy can use. Administrator accounts are excluded by default.")}</p>` : ""}
+        ${chosen === "personalization_only"
+          ? `<p>${t("Voice matching never chooses an account. Signed-in users keep their account.")}</p>
+             ${entry.speaker_note_enabled === false ? `<p>${t("To pass a name to an AI agent, enable the speaker note in the proxy options under Devices & services.")}</p>` : ""}`
+          : `<p class="${chosen === "all_users" ? "warning" : ""}">${t(chosen === "all_users"
+              ? "A recording or false match could grant administrator permissions. Voice is not secure authentication."
+              : "Anonymous requests can use a matched non-administrator account. A recording or false match could grant that account’s permissions.")}</p>`}
+      </div>
+    </div>`;
+  }
+
   _renderService(entry, kind) {
     const t = this._label.bind(this);
     const id = entry.entry_id;
@@ -322,8 +370,9 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
       <label>${t(stt ? "Transcription provider" : "Conversation agent")}
         <select data-${kind}-entity="${e}" data-field="${provider}" ${disabled}>${options}</select>
       </label>
+      ${stt ? "" : this._identityPolicy(entry, disabled)}
       <details class="advancedSettings" data-key="advanced">
-        <summary>${t(stt ? "Audio processing and speaker wait" : "Identity threshold")}</summary>
+        <summary>${t(stt ? "Audio processing and speaker wait" : "Require a stronger match before applying an account")}</summary>
         ${stt ? `<label class="row"><input type="checkbox" data-field="use_basic_dsp" data-dsp="${e}"
           ${this._value(id, "use_basic_dsp") ? "checked" : ""} ${disabled}>${t("Basic DSP for transcription")}</label>
           <p>${t("Only the transcription provider receives cleaned audio. Recognition still uses the original.")}</p>
@@ -332,11 +381,11 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
               required value="${val("speaker_wait_ms", 300)}" ${disabled}>
           </label>
           <p>${t("A longer wait can reduce missed identities and delay Assist. Zero skips the extra wait.")}</p>`
-        : `<label>${t("Minimum similarity for Assist")} · <span data-confidence-label="${e}">${Number(this._value(id, "min_confidence", 0)).toFixed(2)}</span>
+        : `<label>${t("Identity threshold")} · <span data-confidence-label="${e}">${Number(this._value(id, "min_confidence", 0)).toFixed(2)}</span>
             <input type="range" min="0" max="1" step="0.01" value="${val("min_confidence", 0)}" data-confidence="${e}"
               data-field="min_confidence" ${disabled}>
           </label>
-          <p>${t("Higher values can reject more matched speakers. Signed-in requests keep their user.")}</p>`}
+          <p>${t("This extra minimum only affects this proxy. A value of zero uses the voice match alone. Signed-in requests keep their account.")}</p>`}
       </details>
       <button data-save-${kind}="${e}" data-save ${disabled}>${t("Save service")}</button>
     </section>`;
@@ -348,27 +397,33 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     const id = main.entry_id;
     const disabled = this._settingsBusy || this._calibrationBusy ? "disabled" : "";
     const value = (name, fallback) => this._escape(this._value(id, name, fallback));
-    return `<details class="card" data-key="connection-${this._escape(id)}" data-settings-entry="${this._escape(id)}">
-      <summary>${t("Recognition service connection")}</summary>
-      <label>${t("Recognition service address")}
-        <input id="backendUrl" autocomplete="off" data-field="backend_url" required value="${value("backend_url", "")}" ${disabled}>
-      </label>
+    const similarity = value("acceptance_thresholds.min_similarity", .55);
+    return `<section class="card" data-key="connection-${this._escape(id)}" data-settings-entry="${this._escape(id)}">
+      <h3>${t("Recognition strictness")}</h3>
+      <p>${t("Higher values reject weaker matches. Lower values can recognize more voices but may accept a guest.")}</p>
+      ${main.engine_id === "campplus" ? `<p class="warning">${t("CAM++ scores differ from Resemblyzer scores. Test residents and guests before lowering the minimum.")}</p>` : ""}
+      <div class="row strictness">
+        <input id="strictnessRange" aria-label="${t("Recognition strictness")}" type="range" min="0" max="1" step="0.01"
+          value="${similarity}" ${disabled}>
+        <input id="backendSimilarity" aria-label="${t("Minimum similarity")}" type="number" min="0" max="1" step="any"
+          required data-field="acceptance_thresholds.min_similarity" value="${similarity}" ${disabled}>
+      </div>
       <details class="advancedSettings" data-key="thresholds">
         <summary>${t("Advanced recognition thresholds")}</summary>
-        <div class="row">
-          <label>${t("Minimum similarity")}
-            <input id="backendSimilarity" type="number" min="0" max="1" step="any" required data-field="acceptance_thresholds.min_similarity"
-              value="${value("acceptance_thresholds.min_similarity", .55)}" ${disabled}>
-          </label>
-          <label>${t("Minimum lead")}
-            <input id="backendMargin" type="number" min="0" max="1" step="any" required data-field="acceptance_thresholds.min_margin"
-              value="${value("acceptance_thresholds.min_margin", .05)}" ${disabled}>
-          </label>
-        </div>
+        <label>${t("Minimum lead")}
+          <input id="backendMargin" type="number" min="0" max="1" step="any" required data-field="acceptance_thresholds.min_margin"
+            value="${value("acceptance_thresholds.min_margin", .05)}" ${disabled}>
+        </label>
         <p>${t("Raise similarity to reject weaker matches. The lead matters only when multiple voices are compared.")}</p>
       </details>
+      <details class="advancedSettings" data-key="address">
+        <summary>${t("Recognition service connection")}</summary>
+        <label>${t("Recognition service address")}
+          <input id="backendUrl" autocomplete="off" data-field="backend_url" required value="${value("backend_url", "")}" ${disabled}>
+        </label>
+      </details>
       <button data-save id="saveMainSettings" ${disabled}>${t("Save connection and thresholds")}</button>
-    </details>`;
+    </section>`;
   }
 
   _impact() {
@@ -414,9 +469,9 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
       ${this._setupHint("settings")}
       <div class="grid" data-key="services">
         <div class="stack">
+          ${this._renderConnection(settings.main)}
           ${(settings.stt_entries || []).map(entry => this._renderService(entry, "stt")).join("")}
           ${(settings.conversation_entries || []).map(entry => this._renderService(entry, "conversation")).join("")}
-          ${this._renderConnection(settings.main)}
           <div class="row"><a href="/config/integrations/integration/speaker_recognition">${t("Manage proxies")}</a>
             <a href="/config/voice-assistants">${t("Voice assistants")}</a></div>
         </div>
@@ -562,6 +617,12 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     on("saveReviewPrivacy", () => this._saveReviewPrivacy(false));
     on("clearReviewAudio", () => this._saveReviewPrivacy(true));
     on("deleteLocalData", () => this._deleteLocalData());
+    const slider = this.shadowRoot.getElementById("strictnessRange");
+    if (slider) slider.oninput = () => {
+      const number = this.shadowRoot.getElementById("backendSimilarity");
+      number.value = slider.value;
+      this._rememberDraft(number);
+    };
     for (const button of this.shadowRoot.querySelectorAll("[data-save]")) {
       button.onclick = () => this._submitSettings(button.closest("[data-settings-entry]"));
     }
