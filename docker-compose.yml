@@ -9,7 +9,8 @@ services:
       # Server configuration
       - HOST=0.0.0.0
       - PORT=8099
-      - CPU_THREADS=${CPU_THREADS:-0}
+      - CPU_THREADS=${CPU_THREADS:-1}
+      - RECOGNITION_GRACE_MS=${RECOGNITION_GRACE_MS:-180}
 
       # Logging configuration
       - LOG_LEVEL=INFO

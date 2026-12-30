@@ -530,7 +530,7 @@ Analysis is on capture only, coalesces rapid retakes, ignores stale results, and
 cancelled on integration unload. Each request handles at most six phrase samples plus six explicitly promoted clips.
 Promoted Assist clips are labelled separately and analysed when promoted, too.
 Live recognition gets priority between preview and training samples on one
-model worker. One live request can wait up to 60 ms for admission at the worker.
+model worker. One live request can wait up to 180 ms by default for the worker.
 A full slot or an expired wait produces HTTP 503. A newer preview for the same
 speaker supersedes an older one. The service rechecks profile revisions before
 publishing training results. See
@@ -1041,7 +1041,8 @@ host: "0.0.0.0"
 port: 8099
 log_level: "info"
 access_log: true
-cpu_threads: 0
+cpu_threads: 1
+recognition_grace_ms: 180
 embeddings_dir: "/share/speaker_recognition/embeddings"
 model_cache_dir: "/share/speaker_recognition/models"
 shadow_engine: "none"
@@ -1058,7 +1059,8 @@ environment variables:
 | `PORT` | API port | `8099` |
 | `LOG_LEVEL` | Logging level | `info` |
 | `ACCESS_LOG` | Enable HTTP access logging | `true` |
-| `CPU_THREADS` | Torch threads per operation, 1–64 or 0 for automatic | `0` |
+| `CPU_THREADS` | Native math and inference threads per operation, 1–64 or 0 for automatic | `1` in Docker and new app installs, `0` for the Python CLI |
+| `RECOGNITION_GRACE_MS` | Maximum wait for one overlapping request, 0–500 ms | `180` |
 | `EMBEDDINGS_DIR` | Voice-profile storage directory | `./embeddings` |
 | `MODEL_CACHE_DIR` | Cache for optional model files | `./models` |
 | `SHADOW_ENGINE` | Optional [comparison engine](docs/ecapa-shadow-evaluation.md) | `none` |

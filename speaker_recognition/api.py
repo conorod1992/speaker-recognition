@@ -46,7 +46,7 @@ _RECOGNIZER_LOCK = ModelAccess()
 _TRAINING_SLOTS = BoundedSemaphore(2)
 _TRAINING_LOCK = Lock()
 _PREVIEWS = PreviewQueue()
-_RECOGNITION_GRACE_SECONDS = 0.060
+_RECOGNITION_GRACE_SECONDS = config.recognition_grace_ms / 1000
 _SHADOW_LOCK = Lock()
 _WARMUP_STATUS: WarmupStatus = warm_encoder(recognizer)
 # Updated under the authoritative lock; health reads it if training holds the lock.
@@ -243,6 +243,7 @@ def health_check() -> HealthResponse:
         enrolled_users=enrolled_users,
         encoder_ready=_WARMUP_STATUS.ready,
         cpu_threads=config.cpu_threads,
+        recognition_grace_ms=config.recognition_grace_ms,
         warmup_seconds=_WARMUP_STATUS.seconds,
         warmup_error=_WARMUP_STATUS.error,
         engine_id=engine_id,

@@ -13,7 +13,10 @@ export ACCESS_LOG=$(bashio::config 'access_log')
 if bashio::config.has_value 'cpu_threads'; then
     export CPU_THREADS=$(bashio::config 'cpu_threads')
 else
-    export CPU_THREADS=0
+    export CPU_THREADS=1
+fi
+if bashio::config.has_value 'recognition_grace_ms'; then
+    export RECOGNITION_GRACE_MS=$(bashio::config 'recognition_grace_ms')
 fi
 export EMBEDDINGS_DIR=$(bashio::config 'embeddings_dir')
 if bashio::config.has_value 'model_cache_dir'; then

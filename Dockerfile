@@ -34,6 +34,7 @@ ENV HOST=0.0.0.0 \
     PORT=8099 \
     LOG_LEVEL=INFO \
     ACCESS_LOG=true \
+    CPU_THREADS=1 \
     EMBEDDINGS_DIR=/data/embeddings \
     MODEL_CACHE_DIR=/data/models \
     SHADOW_ENGINE=none \

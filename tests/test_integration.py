@@ -29,7 +29,8 @@ def start_api_server(port: int, workspace: Path) -> None:
     os.environ["SHADOW_ENGINE"] = "none"
     os.environ["API_TOKEN"] = ""
     sys.argv = ["speaker_recognition", "--host", API_HOST, "--port", str(port),
-                "--log-level", "error", "--no-access-log", "--cpu-threads", "1"]
+                "--log-level", "error", "--no-access-log", "--cpu-threads", "1",
+                "--recognition-grace-ms", "145"]
     from speaker_recognition.__main__ import main
 
     main()
@@ -109,6 +110,7 @@ async def test_train_and_recognize_speakers(api_server: str):
         health = await client.health_check()
         assert health.status == "healthy"
         assert health.cpu_threads == 1
+        assert health.recognition_grace_ms == 145
         assert health.scoped_diagnostics
 
         speaker1_audio_data, speaker1_rate = read_audio_file_as_base64(

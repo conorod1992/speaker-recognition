@@ -1,6 +1,7 @@
 """Main entry point for speaker recognition service."""
 
 import logging
+import os
 import warnings
 
 import typer
@@ -19,6 +20,7 @@ from speaker_recognition.const import (  # noqa: E402
     DEFAULT_LOG_LEVEL,
     DEFAULT_MODEL_CACHE_DIR,
     DEFAULT_PORT,
+    DEFAULT_RECOGNITION_GRACE_MS,
     DEFAULT_SHADOW_ENGINE,
     ENV_ACCESS_LOG,
     ENV_ALLOW_INSECURE_REMOTE,
@@ -29,8 +31,10 @@ from speaker_recognition.const import (  # noqa: E402
     ENV_LOG_LEVEL,
     ENV_MODEL_CACHE_DIR,
     ENV_PORT,
+    ENV_RECOGNITION_GRACE_MS,
     ENV_SHADOW_ENGINE,
     MAX_CPU_THREADS,
+    MAX_RECOGNITION_GRACE_MS,
 )
 from speaker_recognition.logging_config import configure_logging  # noqa: E402
 from speaker_recognition.models import config  # noqa: E402
@@ -75,8 +79,16 @@ def serve(
         "--cpu-threads",
         min=0,
         max=MAX_CPU_THREADS,
-        help="Torch CPU threads per operation. Zero preserves the runtime default.",
+        help="CPU threads per operation. Zero preserves runtime and environment defaults.",
         envvar=ENV_CPU_THREADS,
+    ),
+    recognition_grace_ms: int = typer.Option(
+        DEFAULT_RECOGNITION_GRACE_MS,
+        "--recognition-grace-ms",
+        min=0,
+        max=MAX_RECOGNITION_GRACE_MS,
+        help="Maximum wait for one overlapping live request, in milliseconds.",
+        envvar=ENV_RECOGNITION_GRACE_MS,
     ),
     embeddings_dir: str = typer.Option(
         DEFAULT_EMBEDDINGS_DIR,
@@ -118,6 +130,7 @@ def serve(
     config.log_level = log_level.upper()
     config.access_log = access_log
     config.cpu_threads = cpu_threads
+    config.recognition_grace_ms = recognition_grace_ms
     config.embeddings_directory = embeddings_dir
     config.model_cache_directory = model_cache_dir
     config.shadow_engine = shadow_engine
@@ -126,13 +139,15 @@ def serve(
 
     configure_logging(config.log_level)
 
-    # Torch configures this process-wide. Set it before constructing either
-    # model, and leave the runtime/environment in charge unless opted in.
+    # Native pools read the environment when NumPy, SciPy or Torch is imported.
+    # Keep these imports below the override and out of the CLI import path.
     if config.cpu_threads:
+        for variable in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+            os.environ[variable] = str(config.cpu_threads)
         import torch
 
         torch.set_num_threads(config.cpu_threads)
-        _LOGGER.info("Torch CPU threads per operation: %d", config.cpu_threads)
+        _LOGGER.info("CPU threads per operation: %d", config.cpu_threads)
 
     # Importing the service initializes the engine and recovers its journal.
     # Resolve CLI/environment options first so ./embeddings is never opened

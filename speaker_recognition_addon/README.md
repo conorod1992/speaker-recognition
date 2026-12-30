@@ -65,8 +65,10 @@ Enable or disable HTTP access logging.
 
 ### CPU threads
 
-Leave `cpu_threads` at **0** for the Torch runtime default. An integer
-from 1 through 64 sets the CPU threads per operation across both models.
+New installs use **1** to limit contention with speech recognition on shared
+hosts. Existing settings are preserved. Set `cpu_threads` to **0** to keep
+the native runtime and environment defaults, or 1–64 to set the thread
+count for OpenMP, OpenBLAS, MKL and inference.
 Restart the app to change it. The standalone service accepts
 `--cpu-threads` or `CPU_THREADS`. The `cpu_threads` field in `/health`
 reports the configured override, with zero meaning automatic.
@@ -77,6 +79,14 @@ without concurrent transcription and enrollment. From a repository
 checkout, `uv run python scripts/encoder_threads.py` times the bundled
 clips and compares their embeddings and scores. This local benchmark
 cannot establish recognition accuracy or measure whole Assist turns.
+
+### Overlapping requests
+
+One additional live recognition can wait up to `recognition_grace_ms`
+(default **180**, range 0–500). Set 0 to fail immediately when busy.
+Further arrivals get a busy response immediately. This setting does
+not extend the Home Assistant recognition deadline. The standalone
+equivalents are `--recognition-grace-ms` and `RECOGNITION_GRACE_MS`.
 
 ### Option: `embeddings_dir`
 
