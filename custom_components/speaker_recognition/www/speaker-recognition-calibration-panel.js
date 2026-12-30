@@ -704,8 +704,6 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
           if (feedback !== "correct" && !select?.value) return;
           const item = this._history?.decisions.find(value => value.decision_id === id);
           if (!item) return;
-          const guest = select?.value === "__unknown__" || (feedback === "correct" && !item.accepted && !item.identity_eligible);
-          if (guest && !window.confirm(this._t("Confirm this was a guest without a voice profile? If you are unsure, ignore this request."))) return;
           this._submitFeedback(id, feedback, select?.value === "__unknown__" ? null : select?.value);
         };
       }

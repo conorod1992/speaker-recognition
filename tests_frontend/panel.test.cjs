@@ -129,9 +129,7 @@ test("wrong-person feedback requires an explicit per-decision speaker", async t 
   p._refreshHistory = async () => {};
   w.confirm = () => false;
   card().querySelector('[data-feedback="wrong_speaker"]').click();
-  assert.equal(sent.length, 0);
-  w.confirm = () => true;
-  card().querySelector('[data-feedback="wrong_speaker"]').click();
+  assert.equal(sent.length, 1);
   assert.equal(sent[0].type, "speaker_recognition/review_feedback");
   assert.equal(sent[0].decision_id, "first");
   assert.equal(sent[0].actual_user_id, null);
@@ -196,7 +194,7 @@ test("live review updates coalesce, preserve edits on a full page and revoke exp
   assert.equal(calls, before);
 });
 
-test("guest confirmation is explicit even for a rejected match", t => {
+test("Yes labels an unenrolled guest in one click without a dialog", t => {
   const { p, w } = setup(t);
   p._history = { decisions: [{ decision_id: "guest", accepted: false, candidate_user_id: "alice" }] };
   p._panelSection = "calibration";
@@ -206,9 +204,6 @@ test("guest confirmation is explicit even for a rejected match", t => {
   const yes = p.shadowRoot.querySelector('[data-feedback="correct"]');
   assert.match(p.shadowRoot.querySelector(".review h3").textContent, /unenrolled guest/);
   w.confirm = () => false;
-  yes.click();
-  assert.equal(saved, undefined);
-  w.confirm = () => true;
   yes.click();
   assert.deepEqual(saved, ["guest", "correct", undefined]);
 });

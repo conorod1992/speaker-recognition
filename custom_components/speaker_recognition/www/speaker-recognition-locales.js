@@ -614,7 +614,6 @@ const de = {
   "Voice profile changed · No account applied": "Stimmprofil geändert · Kein Konto verwendet",
   "Was this {name}?": "War das {name}?",
   "Was this an unenrolled guest?": "War das ein Gast ohne Stimmprofil?",
-  "Confirm this was a guest without a voice profile? If you are unsure, ignore this request.": "War das wirklich ein Gast ohne Stimmprofil? Wenn du unsicher bist, ignoriere die Anfrage.",
   "1 new request": "1 neue Anfrage",
   "{n} new requests": "{n} neue Anfragen",
   "Connect the service": "Dienst verbinden",
