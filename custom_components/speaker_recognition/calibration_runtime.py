@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from uuid import uuid4
 
 from .assist_metrics import summarize_assist, summarize_speakers
-from .calibration import analyze_backend_thresholds, analyze_thresholds
+from .calibration import analyze_backend_thresholds, analyze_thresholds, compare_saved_policies
 from .const import (
     CONF_CONVERSATION_ENTITY, CONF_ENTRY_TYPE, CONF_MIN_CONFIDENCE, CONF_VOICE_SAMPLES,
     DEFAULT_MIN_CONFIDENCE, DOMAIN, ENTRY_TYPE_CONVERSATION, ENTRY_TYPE_MAIN,
@@ -31,6 +31,7 @@ class CalibrationInputs:
     active_users: frozenset[str] = frozenset()
     identity_policies: tuple[tuple[str, str], ...] = ()
     admins: frozenset[str] = frozenset()
+    campplus_policy: tuple[float, float] | None = None
 
 
 class CalibrationChanged(RuntimeError):
@@ -64,8 +65,12 @@ async def _inputs(hass, history) -> CalibrationInputs:
         policy = runtime.backend_policy
     elif main is not None and main.options.get(CONF_VOICE_SAMPLES):
         profiles = "unavailable"
+    comparison = None
     if main is not None:
         policy = main.options.get(threshold_option(engine), policy)
+        if engine == "resemblyzer" and getattr(runtime, "shadow_engine_id", None) == "campplus":
+            saved = main.options.get(threshold_option("campplus"), {})
+            comparison = (saved.get("min_similarity", 0.45), saved.get("min_margin", 0.05))
     admins = frozenset(
         user.id for user in await hass.auth.async_get_users()
         if user.id in active_users and (user.is_admin or user.is_owner)
@@ -73,7 +78,7 @@ async def _inputs(hass, history) -> CalibrationInputs:
     return CalibrationInputs(
         history.revision if history else -1, main.entry_id if main else None,
         engine, profiles, float(policy["min_similarity"]), float(policy["min_margin"]),
-        tuple(proxies), active_users, tuple(identity_policies), admins,
+        tuple(proxies), active_users, tuple(identity_policies), admins, comparison,
     )
 
 
@@ -130,6 +135,9 @@ def _calculate(inputs: CalibrationInputs, records: list[dict]) -> dict:
         backend = {"entry_id": inputs.main, "analysis": analysis}
     return {
         "conversation_entries": entries, "backend": backend,
+        "comparison": compare_saved_policies(
+            comparable, (inputs.similarity, inputs.margin), inputs.campplus_policy, inputs.active_users,
+        ) if inputs.campplus_policy else None,
         "speakers": speakers,
         "observed": observed, "analysis_id": uuid4().hex,
     }

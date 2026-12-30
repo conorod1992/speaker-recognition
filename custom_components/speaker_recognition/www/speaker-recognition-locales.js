@@ -245,6 +245,10 @@ const de = {
   "Review recording": "Aufnahme zur Prüfung",
 
   // Calibration and observed results
+  "Compare with CAM++": "Mit CAM++ vergleichen",
+  "Model": "Modell",
+  "Both models score the same reviewed requests using their own settings. CAM++ has no effect on Assist.": "Beide Modelle bewerten dieselben geprüften Anfragen mit ihren eigenen Einstellungen. CAM++ hat keinen Einfluss auf Assist.",
+  "Only paired results for the current voices count. Review guests and residents on different days before switching models.": "Es zählen nur Ergebnisse beider Modelle für die aktuellen Stimmen. Prüfen Sie Gäste und Bewohner an verschiedenen Tagen, bevor Sie das Modell wechseln.",
   "Review at least {n} usable results across different recording days.": "Prüfen Sie mindestens {n} verwertbare Ergebnisse von verschiedenen Aufnahmetagen.",
   "Review resident commands from different days so later recordings can verify the setting.": "Prüfen Sie Anfragen von Haushaltsmitgliedern an verschiedenen Tagen. Spätere Aufnahmen dienen zur Kontrolle der Einstellung.",
   "Review at least {n} resident requests on later recording days.": "Prüfen Sie für die späteren Aufnahmetage mindestens {n} Anfragen von Haushaltsmitgliedern.",

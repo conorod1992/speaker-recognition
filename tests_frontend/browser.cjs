@@ -82,6 +82,11 @@ function fixture() {
         delete decisions[Number(msg.decision_id)].feedback;
         return {};
       case "calibration_analysis": return {
+        comparison: {
+          residents: 12, guests: 0,
+          primary: { correct_identity: 10, wrong_speaker: 1, median_latency_seconds: .065, similarity_threshold: .55, margin_threshold: .05 },
+          shadow: { correct_identity: 11, wrong_speaker: 0, median_latency_seconds: .083, similarity_threshold: .45, margin_threshold: .05 },
+        },
         analysis_id: "analysis-1", conversation_entries: [{ ...proxy, title: "Main Assist", analysis: {
           labelled_count: 23, ready: true, current_threshold: proxy.min_confidence,
           recommended_threshold: proxy.min_confidence === .73 ? .84 : null,
@@ -211,6 +216,13 @@ test("all four views fit phone, tablet, desktop and zoomed layouts in Chrome", a
       }
       await page.mouse.move(0, 0);
       await shot(`${id}-${width}-${language}${dark ? "-dark" : ""}`);
+      if (id === "calibration") {
+        const replay = page.locator("#modelReplay");
+        await replay.locator("summary").click();
+        await checkWidth(page);
+        assert.match(await replay.innerText(), /83 ms/);
+        assert.match(await replay.innerText(), language === "de" ? /Keine Beispiele/ : /No examples/);
+      }
     }
     await page.locator("#tab-settings").press("Home");
     assert.ok(await page.locator("#tab-enrollment:focus").count());

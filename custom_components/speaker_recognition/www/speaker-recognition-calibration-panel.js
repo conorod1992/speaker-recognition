@@ -78,7 +78,12 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
         // The STT decision and its Conversation result often arrive together.
         clearTimeout(this._reviewRefreshTimer);
         this._reviewRefreshTimer = setTimeout(() => {
-          if (this._status?.configured) this._refreshHistory(true, true);
+          if (!this._status?.configured) return;
+          this._refreshHistory(true, true);
+          if (this._panelSection === "calibration" && !this._calibrationBusy &&
+              this.shadowRoot.querySelector("#modelReplay[open], #observedAssist[open]")) {
+            this._refreshCalibration(true);
+          }
         }, 150);
       }, { type: "speaker_recognition/subscribe_reviews" });
       const stop = async () => {
@@ -441,6 +446,7 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
           <p>${t("Ignoring a request permanently removes its review audio. Queued training copies stay in Voices.")}</p>
         </section>
         ${this._renderCalibrationCard()}
+        ${this._renderModelReplay()}
         ${this._renderObservedResults()}
       </aside>
     </div>`;
@@ -574,6 +580,32 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
       this._calibrationBusy = false;
       this._render();
     }
+  }
+
+  _renderModelReplay() {
+    const data = this._calibration?.comparison;
+    if (!data) return "";
+    const t = this._label.bind(this);
+    const count = (value, total) => total ? t("{n} of {total}", { n: Number(value), total: Number(total) }) : t("No examples");
+    const time = v => v == null ? "—" : Math.round(1000 * Number(v)) + " ms";
+    const models = [data.primary, data.shadow];
+    const row = (title, format) => `<tr><th scope="row">${t(title)}</th>${models.map(model =>
+      `<td>${format(model)}</td>`).join("")}</tr>`;
+    return `<details class="card" id="modelReplay">
+      <summary>${t("Compare with CAM++")}</summary>
+      <p>${t("Both models score the same reviewed requests using their own settings. CAM++ has no effect on Assist.")}</p>
+      ${data.residents || data.guests ? `<table aria-label="${t("Compare with CAM++")}">
+        <thead><tr><th scope="col">${t("Model")}</th><th scope="col" title="Resemblyzer">${t("Active")}</th><th scope="col">CAM++</th></tr></thead>
+        <tbody>
+          ${row("Correct resident", m => count(m.correct_identity, data.residents))}
+          ${row("Wrong resident", m => count(m.wrong_speaker, data.residents))}
+          ${row("Guests accepted", m => count(m.false_accepts, data.guests))}
+          ${row("Median backend time", m => time(m.median_latency_seconds))}
+          ${row("Minimum similarity", m => Number(m.similarity_threshold))}
+          ${row("Minimum lead", m => Number(m.margin_threshold))}
+        </tbody></table>` : ""}
+      <p class="muted">${t("Only paired results for the current voices count. Review guests and residents on different days before switching models.")}</p>
+    </details>`;
   }
 
   _renderObservedResults() {

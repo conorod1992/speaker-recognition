@@ -207,6 +207,9 @@ export const styles = `
   .metrics b { font-size: 18px; font-variant-numeric: tabular-nums; }
   .facts { margin-top: 12px; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px 16px; }
   .facts dd { text-align: end; font-variant-numeric: tabular-nums; }
+  #modelReplay table { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 13px; overflow-wrap: anywhere; }
+  #modelReplay th, #modelReplay td { text-align: end; padding: 9px 3px; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+  #modelReplay th:first-child { text-align: start; width: 38%; }
   .audioCompare { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); gap: 16px; }
   audio { display: block; width: 100%; margin-top: 8px; }
   .metricTableWrap { overflow-x: auto; margin-top: 12px; }
