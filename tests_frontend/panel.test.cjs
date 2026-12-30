@@ -1881,6 +1881,59 @@ test("late audio polling cannot end a newer test while its first request is in f
   assert.equal(p._liveBusy, true);
 });
 
+test("disabled evaluation recommends a distinct model and never starts a disabled trial", t => {
+  const { p } = setup(t, true);
+  const status = { primary_engine_id: "resemblyzer", enabled: false, engine_id: null, ready: true };
+  p._comparison = { running: false, shadow_status: status };
+  p._activate("evaluation");
+  const q = selector => p.shadowRoot.querySelector(selector);
+  assert.equal(q("#evaluationStartStopBtn").disabled, true);
+  assert.doesNotMatch(q(".comparisonEmpty").textContent, /Start testing/);
+  assert.equal(q("#modelComparisonCard code").textContent, "shadow_engine: campplus");
+  assert.match(q(".comparisonNotice").textContent, /Resemblyzer remains authoritative/);
+  status.primary_engine_id = "campplus";
+  p._render();
+  assert.match(q(".comparisonNotice").textContent, /CAM\+\+ remains authoritative/);
+  assert.equal(q("#modelComparisonCard code").textContent, "shadow_engine: ecapa_tdnn");
+  assert.doesNotMatch(q("#modelComparisonCard").textContent, /Resemblyzer/);
+  p._comparison.running = true;
+  p._render();
+  assert.equal(q("#evaluationStartStopBtn").disabled, false);
+});
+
+test("comparison, projection and pending trial use the reported engine pair in both languages", t => {
+  const { p } = setup(t, true);
+  const status = { enabled: true, ready: true, primary_engine_id: "resemblyzer", engine_id: "campplus" };
+  const auth = { engine_id: "resemblyzer", similarity: .62 };
+  const shadow = { engine_id: "campplus", similarity: .71 };
+  const data = p._comparison = {
+    shadow_status: status, authoritative: auth, shadow, scoring: true,
+    shadow_prefixes: { "1.5": { ...shadow, paired_authoritative: auth, paired_full: shadow } },
+  };
+  p._activate("evaluation");
+  const read = selector => p.shadowRoot.querySelector(selector).textContent;
+  assert.match(read(".comparisonStatusRow"), /uses CAM\+\+/);
+  assert.match(read(".prefixTable thead"), /CAM\+\+ 1.5 s.*CAM\+\+ full.*Resemblyzer \(measured\)/s);
+  data.pending = { trial_id: "one", authoritative: auth, shadow, shadow_prefixes: { "1.0": shadow } };
+  data.scoring = false;
+  p._render();
+  assert.match(read(".prefixPending h4"), /CAM\+\+ early-audio/);
+  assert.doesNotMatch(read("#modelComparisonCard"), /ECAPA/);
+  auth.engine_id = status.primary_engine_id = "campplus";
+  shadow.engine_id = status.engine_id = "ecapa_tdnn";
+  p._hass = { language: "de-DE" };
+  p._render();
+  assert.match(read(".comparisonNotice"), /CAM\+\+ bleibt maßgeblich.*ECAPA-TDNN dient nur dem Vergleich/s);
+  assert.match(read(".prefixExperiment h3"), /ECAPA-TDNN · Test der Aufnahmedauer/);
+  assert.match(read(".prefixPending h4"), /ECAPA-TDNN · Diagnose/);
+  assert.doesNotMatch(read("#modelComparisonCard"), /Resemblyzer/);
+  auth.engine_id = status.primary_engine_id = "<img src=x>";
+  shadow.engine_id = status.engine_id = "<svg onload=alert()>";
+  p._render();
+  assert.equal(p.shadowRoot.querySelector("#modelComparisonCard img, #modelComparisonCard svg"), null);
+  assert.match(read(".comparisonNotice"), /<img src=x>/);
+});
+
 test("optional evaluation can recover an initial failure and stop a degraded session", async t => {
   const { p } = setup(t, true);
   p._hass = { states: {} };

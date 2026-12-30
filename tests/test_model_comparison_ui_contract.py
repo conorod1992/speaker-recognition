@@ -50,8 +50,8 @@ def test_evaluation_ui_keeps_shadow_engine_non_authoritative() -> None:
     """The experiment is clearly described as unable to alter HA identity."""
     source = PANEL.read_text(encoding="utf-8")
 
-    assert "Resemblyzer remains authoritative." in source
-    assert "ECAPA runs beside it only for measurement" in source
+    assert "{primary} remains authoritative." in source
+    assert "{shadow} runs beside it only for measurement" in source
     assert "never changes the identity Home Assistant uses" in source
     assert "Preparing profiles" in source
     assert "Ground truth needed" in source
