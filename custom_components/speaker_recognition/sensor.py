@@ -87,7 +87,7 @@ class LastSpeakerSensor(SensorEntity):
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
         # Ignore a Conversation response from before the sensor was enabled.
-        self._last_sequence = self.hass.data[DOMAIN].get("utterance_sequence", 0)
+        self._reset_source()
         self.async_on_remove(
             async_dispatcher_connect(self.hass, SIGNAL_SATELLITE_TURN, self._turn)
         )
@@ -108,7 +108,7 @@ class LastSpeakerSensor(SensorEntity):
         if self._untrack:
             self._untrack()
             self._track_source()
-            self._clear()
+            self._reset_source()
             self.async_write_ha_state()
 
     @callback
@@ -120,12 +120,18 @@ class LastSpeakerSensor(SensorEntity):
     @callback
     def _source_changed(self, event: Event[EventStateChangedData]) -> None:
         before = event.data["old_state"]
-        if not self.available:
-            self._clear()
-        elif before and before.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+        if self.available and before and before.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN):
             # Listening, processing and responding all mean available.
             return
+        self._reset_source()
         self.async_write_ha_state()
+
+    def _reset_source(self) -> None:
+        """Ignore slow in-flight turns from before this connection or rename."""
+        self._last_sequence = max(
+            self._last_sequence, self.hass.data[DOMAIN].get("utterance_sequence", 0)
+        )
+        self._clear()
 
     @callback
     def _clear(self) -> None:
