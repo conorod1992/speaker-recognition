@@ -173,7 +173,8 @@ test("live review updates coalesce, preserve edits on a full page and revoke exp
   assert.equal(select.value, "bob");
   assert.equal(q("audio"), player);
   assert.equal(q("[data-decision-id=b]"), null);
-  reply = { ...reply, retained_turns: [] };
+  // A different retained decision can share a turn number after a restart.
+  reply = { ...reply, retained_ids: ["c"], retained_turns: [4] };
   event({});
   await tick();
   assert.equal(q("audio"), null);

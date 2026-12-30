@@ -81,7 +81,9 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
           if (this._status?.configured) this._refreshHistory(true, true);
         }, 150);
       }, { type: "speaker_recognition/subscribe_reviews" });
-      const stop = () => Promise.resolve(unsubscribe()).catch(() => {});
+      const stop = async () => {
+        try { await unsubscribe(); } catch { /* The old connection may already be closed. */ }
+      };
       if (this._reviewSubscription === token) this._stopReviews = stop;
       else stop();
     } catch {
@@ -106,10 +108,12 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     // Keep the reader's place, including the last row of a full page.
     // Removed records and expired audio always disappear immediately.
     const ids = new Set(page.pending_ids);
-    const retained = new Set(page.retained_turns || []);
+    const retained = new Set(page.retained_ids || page.retained_turns || []);
     const updated = new Map(page.decisions.map(row => [row.decision_id, row]));
     const decisions = old.decisions.filter(row => ids.has(row.decision_id)).map(row =>
-      updated.get(row.decision_id) || { ...row, has_audio: row.has_audio && retained.has(row.utterance_sequence) });
+      updated.get(row.decision_id) || {
+        ...row, has_audio: row.has_audio && retained.has(page.retained_ids ? row.decision_id : row.utterance_sequence),
+      });
     return { ...page, decisions, next_cursor: old.next_cursor };
   }
 
@@ -622,7 +626,8 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     const $ = id => this.shadowRoot.getElementById(id);
     const on = (id, handler) => { if ($(id)) $(id).onclick = handler; };
     on("refreshHistoryBtn", () => this._refreshHistory());
-    on("showNewRequests", () => this._reviewPage([], false));
+    on("showNewRequests", () => this._showReviewed || this._cursors.length
+      ? this._reviewPage([], false) : this._refreshHistory(true));
     on("refreshCalibrationBtn", () => this._refreshCalibration());
     on("applyBackendCalibrationBtn", () => this._applyBackendCalibration());
     on("applyCalibrationBtn", () => this._applyCalibration());

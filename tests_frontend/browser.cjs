@@ -71,6 +71,7 @@ function fixture() {
         return { decisions: msg.scope === "pending" ? pending : decisions.filter(d => d.feedback),
           pending_ids: pending.map(d => d.decision_id), reviewed_ids: decisions.filter(d => d.feedback).map(d => d.decision_id),
           retained_turns: decisions.filter(d => d.has_audio).map(d => d.utterance_sequence),
+          retained_ids: decisions.filter(d => d.has_audio).map(d => d.decision_id),
           pending_count: pending.length, reviewed_count: 26 - pending.length, retention: settings.review_audio };
       }
       case "decision_audio": return { pcm_base64: Buffer.alloc(16000 * 2 * 4).toString("base64"), sample_rate: 16000 };
@@ -339,6 +340,9 @@ test("live requests wait for feedback and permission changes require a separate 
   const { page, calls, decisions } = await openPanel(t, 360);
   const el = selector => page.locator(selector);
   await el("#tab-calibration").click();
+  await el('[data-review-play="0"]').click();
+  const player = el('[data-review-audio="0"]');
+  await player.evaluate(audio => { audio.pause(); window.beforeUpdate = audio; });
   const row = el('[data-decision-id="1"]');
   await row.locator("[data-correct-person]").click();
   await row.locator("[data-feedback-speaker]").selectOption("ben");
@@ -347,7 +351,9 @@ test("live requests wait for feedback and permission changes require a separate 
   await el("#showNewRequests").waitFor();
   assert.equal(await row.locator("[data-feedback-speaker]").inputValue(), "ben");
   await el("#showNewRequests").click();
+  await el('[data-decision-id="new"]').waitFor();
   assert.equal(await el(".reviewDecision").first().getAttribute("data-decision-id"), "new");
+  assert.ok(await player.evaluate(audio => audio === window.beforeUpdate));
   assert.equal(await row.locator("[data-feedback-speaker]").inputValue(), "ben");
   await el("#tab-settings").click();
   const policy = el('[data-field="identity_policy"]');
