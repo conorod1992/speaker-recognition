@@ -110,6 +110,9 @@ export const styles = `
     color: var(--on-accent);
   }
   .logo svg { width: 27px; height: 27px; }
+  .brand { flex-wrap: nowrap; min-width: 0; }
+  ha-menu-button:not(:defined), ha-menu-button:defined + #fallbackMenu { display: none; }
+  #fallbackMenu, ha-menu-button { flex: none; }
   .avatar {
     border-radius: 50%;
     background: color-mix(in srgb, var(--focus) 11%, var(--card));
@@ -161,13 +164,20 @@ export const styles = `
   details.card { margin-top: 0; padding-block: 10px; }
   details.card[open] { padding-bottom: 22px; }
   details.card > summary { color: var(--ink); font-size: 16px; }
+  details.setup { padding-block: 0; margin-bottom: 12px; }
+  details.setup > summary { color: var(--accent); font-size: 14px; }
+  details.setup > summary small { margin-inline-start: 6px; font-variant-numeric: tabular-nums; }
+  .setup ol { display: flex; flex-wrap: wrap; list-style: none; gap: 8px 18px; padding: 0; font-size: 14px; }
+  .setup li svg { margin-inline-end: 4px; width: 16px; }
   .note, .message { background: var(--quiet); padding: 12px 16px; border-radius: 12px; margin: 12px 0; }
   .message.good { background: var(--tint); }
   .message.warning { background: var(--danger-bg); }
   .capture { position: sticky; top: 8px; z-index: 10; padding: 10px 14px; background: var(--card); border: 2px solid currentColor; color: var(--warn); border-radius: 12px; margin-bottom: 12px; }
   .capture:empty, .message:empty { display: none; }
   .capture strong { color: inherit; }
-  .capture meter { display: block; width: 100%; max-width: 180px; }
+  .capture meter { width: 100%; max-width: 190px; height: 22px; flex: 1 1 55px; }
+  .capture [role="timer"] { font-variant-numeric: tabular-nums; color: var(--ink); }
+  .capture .warning { color: var(--warn); font-weight: 650; }
   .capture .stop { background: var(--warn); color: var(--on-accent); }
   #reviewScope { display: inline-flex; background: var(--quiet); padding: 4px; gap: 4px; border-radius: 12px; }
   #reviewScope button { background: transparent; color: var(--sub); font-size: 14px; padding: 8px 12px; border: 0; }
@@ -216,7 +226,7 @@ export const styles = `
     h2 { font-size: 18px; }
     .action { margin-top: 14px; }
     .primary { padding: 11px 16px; }
-    .logo { height: 34px; width: 34px; border-radius: 10px; }
+    .logo { display: none; }
     .logo svg { width: 23px; }
     header, .row { gap: 7px; }
     .capture { font-size: 13px; }

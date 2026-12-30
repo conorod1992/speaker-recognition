@@ -121,9 +121,8 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
       message = t("Check the recognition service and connection settings.");
       action = section !== "settings" ? `<button data-section="settings">${t("Open settings")}</button>` : "";
     } else if (!voices.length) {
-      if (section === "enrollment") return "";
       message = t("Enroll a voice or check the paused profile in Voices.");
-      action = `<button data-section="enrollment">${t("Open Voices")}</button>`;
+      if (section !== "enrollment") action = `<button data-section="enrollment">${t("Open Voices")}</button>`;
     } else if (!stt || !conversation) {
       message = t(!stt ? "Add a speech-to-text proxy so Assist can check voices." : "Add a Conversation proxy so Assist can use matched identities.");
       action = `<a href="/config/integrations/integration/speaker_recognition">${t("Devices & services")}</a>`;
@@ -135,16 +134,23 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
         : t("Select both Speaker Recognition proxies in the satellite’s pipeline. Test with the expected person selected.");
       action = `<div class="row"><a href="/config/voice-assistants">${t("Voice assistants")}</a>
         ${section === "settings" ? `<button id="openSetupLiveTest" data-section="recognition">${t("Open satellite test")}</button>` : ""}</div>`;
-    } else if (section === "settings") {
-      return `<section class="card" id="setupReadiness">
-        <h3>${t("Services ready")}</h3>
-        <p>${checked ? t("Last verified test · {name} · {when}", { name: this._userName(test.user_id), when: this._reviewWhen(test.created_at) })
-          : t("A satellite is optional. You can enroll and check voices on this device.")}</p>
-      </section>`;
-    } else return "";
-    return `<section class="card" id="setupReadiness">
-      <h3>${t("Next setup step")}</h3><p>${message}</p>${action}
-    </section>`;
+    }
+    const steps = [
+      [connected, "Connect the service"], [voices.length, "Enroll a voice"],
+      [stt, "Add speech-to-text"], [conversation, "Add Conversation"],
+      ...(satellite ? [[checked, "Test a satellite"]] : []),
+    ];
+    const next = steps.find(([done]) => !done);
+    const ready = checked ? t("Last verified test · {name} · {when}", {
+      name: this._userName(test.user_id), when: this._reviewWhen(test.created_at),
+    }) : t("A satellite is optional. You can enroll and check voices on this device.");
+    return `<details class="card setup" id="setupReadiness" data-key="setup-${next ? "pending" : "done"}"
+        ${next && section === "settings" ? "open" : ""}>
+      <summary>${next ? t("Next · {step}", { step: this._t(next[1]) }) : t("Services ready")}
+        <small>${steps.filter(([done]) => done).length}/${steps.length}</small></summary>
+      <ol>${steps.map(([done, step]) => `<li class="${done ? "good" : ""}">${done ? icon("tick") : ""}${t(step)}</li>`).join("")}</ol>
+      <p>${message || ready}</p>${action}
+    </details>`;
   }
 
   _refreshSettings(silent = false) {
@@ -405,6 +411,7 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     return `<div id="settingsCard">
       <h2 class="visuallyHidden">${t("Settings")}</h2>
       ${message}
+      ${this._setupHint("settings")}
       <div class="grid" data-key="services">
         <div class="stack">
           ${(settings.stt_entries || []).map(entry => this._renderService(entry, "stt")).join("")}
@@ -414,7 +421,6 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
             <a href="/config/voice-assistants">${t("Voice assistants")}</a></div>
         </div>
         <aside class="stack">
-          ${this._setupHint("settings")}
           ${this._privacyCard(settings.review_audio)}
           <details class="card" id="localCleanup">
             <summary>${t("Delete local data")}</summary>

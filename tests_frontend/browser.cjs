@@ -190,7 +190,7 @@ test("all four views fit phone, tablet, desktop and zoomed layouts in Chrome", a
       if (id === "calibration") await page.locator("#identityCalibration").waitFor();
       await checkWidth(page);
       if (width === 390 && ["enrollment", "calibration"].includes(id)) {
-        const button = page.locator(id === "enrollment" ? "#recordBtn" : ".reviewDecision [data-feedback]").first();
+        const button = page.locator(id === "enrollment" ? "#satelliteBtn" : ".reviewDecision [data-feedback]").first();
         const { y, height } = await button.boundingBox();
         assert.ok(y >= 0 && y + height <= 800, "First action must fit on screen");
       }
@@ -208,6 +208,7 @@ test("all four views fit phone, tablet, desktop and zoomed layouts in Chrome", a
 test("record across tabs, finish a profile and verify the selected voice in Test", async t => {
   const { page, calls, shot } = await openPanel(t);
   const el = selector => page.locator(selector);
+  await el('[data-source="mic"]').click();
   await el("#recordBtn").click();
   await el("#stopBtn").waitFor();
   await el("#tab-calibration").click();
@@ -216,7 +217,7 @@ test("record across tabs, finish a profile and verify the selected voice in Test
     const root = document.querySelector(host).shadowRoot;
     const level = root.querySelector("#level");
     if (level?.value > 0) window.sawSignal = true;
-    return window.sawSignal && root.querySelector("#elapsed").textContent !== "0:00";
+    return window.sawSignal && /2\d s left/.test(root.querySelector("#elapsed").textContent);
   }, host);
   await shot("recording");
   await el("#stopBtn").click();
@@ -326,6 +327,7 @@ test("denied permission, missing devices and service outages offer recovery acti
   await page.evaluate(() => {
     navigator.mediaDevices.getUserMedia = async () => { throw new DOMException("Denied", "NotAllowedError"); };
   });
+  await el('[data-source="mic"]').click();
   await el("#recordBtn").click();
   await page.getByText("Could not access the microphone", { exact: false }).waitFor();
   assert.equal(await el("#stopBtn").count(), 0);

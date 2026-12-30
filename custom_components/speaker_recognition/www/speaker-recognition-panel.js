@@ -54,7 +54,10 @@ class SpeakerRecognitionPanel extends HTMLElement {
 
   set hass(value) {
     const language = this._hass?.language;
+    const changed = this._hass?.connection !== value?.connection;
     this._hass = value;
+    this._syncMenu();
+    if (changed && this.isConnected) this._subscribeReviews?.();
     this.toggleAttribute("dark", Boolean(value?.themes?.darkMode));
     if (!this.isConnected || !value) return;
     if (!this._status && !this._initialRequest) this._load();
@@ -63,7 +66,22 @@ class SpeakerRecognitionPanel extends HTMLElement {
 
   connectedCallback() {
     this._render();
+    this._subscribeReviews?.();
     if (this._hass) this._load();
+  }
+
+  set narrow(value) {
+    this._narrow = value;
+    this._syncMenu();
+  }
+
+  _syncMenu() {
+    // Recent HA versions consume context. Older versions accept properties.
+    const menu = this.shadowRoot.querySelector("ha-menu-button");
+    if (menu && this._hass) {
+      menu.hass = this._hass;
+      menu.narrow = this._narrow;
+    }
   }
 
   _load() {
@@ -195,8 +213,17 @@ class SpeakerRecognitionPanel extends HTMLElement {
         this._clearLocalRecording();
       }
       const enrollmentSatellites = this._status.enrollment_satellites || this._status.satellites || [];
-      if (!enrollmentSatellites.some(item => item.entity_id === this._satelliteId)) {
-        this._satelliteId = enrollmentSatellites.find(item => item.available)?.entity_id || enrollmentSatellites[0]?.entity_id || "";
+      const available = enrollmentSatellites.find(item => item.available);
+      if (!this._busy && !enrollmentSatellites.some(item => item.entity_id === this._satelliteId && (item.available || this._chosenSatellite))) {
+        this._satelliteId = available?.entity_id || enrollmentSatellites[0]?.entity_id || "";
+        this._chosenSatellite = false;
+      }
+      if (!this._enrollmentSource) {
+        let preference;
+        try { preference = localStorage.getItem("speaker_recognition.enrollment_source"); } catch {}
+        this._enrollmentSource = ["mic", "file", "sat"].includes(preference) && (preference !== "sat" || available)
+          ? preference : available ? "sat" : "mic";
+        if (!this._testOnly && !this._lastWav && !this._recording) this._source = this._enrollmentSource;
       }
       const availableSatellites = (this._status.satellites || []).filter(satellite => satellite.available);
       if (!availableSatellites.some(satellite => satellite.entity_id === this._liveSatelliteId)) {
@@ -257,6 +284,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
     this._notify("");
     this._clearLocalRecording();
     this._testOnly = this._editing = false;
+    this._source = this._enrollmentSource || this._source;
     this._recordWhenReady = false;
     this._userId = user;
     this._replacementIndex = this._status.replacement_drafts?.[user] ?? null;
@@ -405,7 +433,9 @@ class SpeakerRecognitionPanel extends HTMLElement {
     meter.value = this._lastLevel;
     const wave = this.shadowRoot.querySelector("#recorder .wave path");
     if (wave) wave.setAttribute("d", waveform(this._recording.levels));
-    elapsed.textContent = "0:" + String(Math.floor((Date.now() - this._recording.started) / 1000)).padStart(2, "0");
+    const seconds = Math.max(0, 30 - Math.floor((Date.now() - this._recording.started) / 1000));
+    elapsed.textContent = this._t("{n} s left", { n: seconds });
+    elapsed.classList.toggle("warning", seconds <= 5);
   }
 
   _stopRecorderTracks(rec = this._recording) {
@@ -631,6 +661,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
     clearTimeout(this._pollTimer);
     const started = Date.now();
     const capture = this._satelliteCapture;
+    this._satelliteDeadline = started + 90000;
     const poll = async () => {
       if (!this.isConnected || capture !== this._satelliteCapture) return;
       await this._refresh(true);
@@ -857,7 +888,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
     this._clearLocalRecording();
     this._testOnly = enabled;
     this._editing = false;
-    if (enabled) this._source = this._canUseMicrophone() ? "mic" : "file";
+    this._source = enabled ? (this._canUseMicrophone() ? "mic" : "file") : this._enrollmentSource || "mic";
     this._notify("");
     this._render();
     this.shadowRoot.querySelector(enabled ? "#recorder [aria-pressed=true]" : "#openRecordingTest")?.focus();
@@ -1025,8 +1056,9 @@ class SpeakerRecognitionPanel extends HTMLElement {
     return `<div class="row between">
       <div class="grow">
         <strong role="status"><i class="dot"></i>${t(label)} · ${this._escape(this._userName(this._userId))} · ${which}</strong>
-        ${this._recording ? `<span id="elapsed">0:00</span> / 0:30
-          <meter id="level" aria-label="${t("Microphone level")}" min="0" max="1"></meter>` : ""}
+        ${satellite ? `<span role="timer">${t("{n} s left", { n: Math.max(0, Math.ceil((this._satelliteDeadline - Date.now()) / 1000)) })}</span>` : ""}
+        ${this._recording ? `<div class="row"><meter id="level" aria-label="${t("Microphone level")}" min="0" max="1"></meter>
+          <span id="elapsed" role="timer"></span></div>` : ""}
       </div>
       ${this._recording ? `<button class="stop" id="stopBtn">${icon("stop")}${t("Stop")}</button>` : ""}
       <button id="${satellite ? "cancelCaptureBtn" : "cancelRecordingBtn"}">${t("Cancel")}</button>
@@ -1055,7 +1087,11 @@ class SpeakerRecognitionPanel extends HTMLElement {
     const content = ready ? this._body() : "";
     updateView(this._main, `
       <header id="masthead">
-        <div class="row"><span class="logo">${icon("wave")}</span><h1>${t("Speaker Recognition")}</h1></div>
+        <div class="row brand">
+          <ha-menu-button></ha-menu-button>
+          <button id="fallbackMenu" class="flat" aria-label="${t("Open menu")}">${icon("menu")}</button>
+          <span class="logo">${icon("wave")}</span><h1>${t("Speaker Recognition")}</h1>
+        </div>
         <div class="row">
           ${ready ? `<small class="service ${offline ? "warning" : "good"}"><i class="dot"></i>${t(offline ? "Service offline" : "Service connected")}</small>
             <button id="refreshBtn" class="flat" title="${t("Refresh")}" aria-label="${t("Refresh")}">${icon("refresh")}</button>` : ""}
@@ -1075,6 +1111,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
         ${sections.map(([key]) => `<div id="panel-${key}" role="tabpanel" aria-labelledby="tab-${key}"
           ${active === key ? 'tabindex="0"' : "hidden"}>${active === key ? content : ""}</div>`).join("")}`}
     `);
+    this._syncMenu();
     this._updateMeter();
     this._bindPanelTabs();
     this._bindEvents();
@@ -1109,6 +1146,7 @@ class SpeakerRecognitionPanel extends HTMLElement {
         button.onclick = () => fn(button.getAttribute(attr));
       }
     };
+    on("fallbackMenu", () => this.dispatchEvent(new CustomEvent("hass-toggle-menu", { bubbles: true, composed: true })));
     on("retryStatusBtn", () => this._load());
     on("refreshBtn", () => {
       this._refresh();
@@ -1127,13 +1165,22 @@ class SpeakerRecognitionPanel extends HTMLElement {
       this._render();
     });
     each("data-source", source => {
-      if (this._locked() || this._source === source || !this._confirmRetake()) return;
+      if (this._locked() || (this._source !== source && !this._confirmRetake())) return;
+      if (!this._testOnly) {
+        this._enrollmentSource = source;
+        try { localStorage.setItem("speaker_recognition.enrollment_source", source); } catch {}
+      }
+      if (this._source === source) return;
       this._source = source;
       this._clearLocalRecording();
       this._notify("");
       this._render();
     });
-    if ($("satelliteSelect")) $("satelliteSelect").onchange = e => { this._satelliteId = e.target.value; };
+    if ($("satelliteSelect")) $("satelliteSelect").onchange = e => {
+      this._satelliteId = e.target.value;
+      this._chosenSatellite = true;
+      this._render();
+    };
     if ($("liveSatelliteSelect")) $("liveSatelliteSelect").onchange = e => { this._liveSatelliteId = e.target.value; };
     if ($("liveExpectedUser")) $("liveExpectedUser").onchange = e => { this._liveExpectedUserId = e.target.value; };
     if ($("importEnrollmentWav")) $("importEnrollmentWav").onchange = e => {

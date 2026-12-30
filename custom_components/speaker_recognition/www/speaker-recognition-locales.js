@@ -503,6 +503,15 @@ const de = {
   "Test a recording": "Aufnahme testen",
   "Change file": "Datei wechseln",
   "Close test": "Test schließen",
+  "Open menu": "Menü öffnen",
+  "Connect the service": "Dienst verbinden",
+  "Enroll a voice": "Eine Stimme einlernen",
+  "Add speech-to-text": "Spracherkennung hinzufügen",
+  "Add Conversation": "Konversationsproxy hinzufügen",
+  "Next · {step}": "Als Nächstes · {step}",
+  "{n} s left": "Noch {n} s",
+  "Recommended · Use the satellite you normally speak to. Repeat the phrase after the prompt.": "Empfohlen · Verwende den gewohnten Satelliten. Wiederhole den Satz nach der Aufforderung.",
+  "Choose an available satellite or another recording source.": "Wähle einen verfügbaren Satelliten oder eine andere Aufnahmequelle.",
 };
 
 export function translate(language, pattern, values = {}) {

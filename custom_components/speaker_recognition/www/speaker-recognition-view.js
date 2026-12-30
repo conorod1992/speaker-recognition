@@ -15,6 +15,7 @@ function patch(current, next) {
     if (!next.hasAttribute(attr.name)) current.removeAttribute(attr.name);
   }
   for (const { name, value } of next.attributes) {
+    if (name === "open" && current.localName === "details") continue;
     if (current.getAttribute(name) !== value) current.setAttribute(name, value);
   }
   reconcile(current, next);
@@ -65,6 +66,7 @@ export function updateView(parent, markup) {
 }
 
 const paths = {
+  menu: 'M3 6h18M3 12h18M3 18h18',
   wave: 'M3 10v4m4-8v12m5-16v20m5-16v12m4-8v4',
   mic: 'M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11v1a7 7 0 0 0 14 0v-1M12 19v3M9 22h6',
   people: 'M10 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8M2 21v-1a8 6 0 0 1 16 0v1M17 5a4 4 0 0 1 0 7m2 3q3 1 3 5',

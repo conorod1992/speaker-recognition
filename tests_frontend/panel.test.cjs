@@ -133,6 +133,40 @@ test("wrong-person feedback requires an explicit per-decision speaker", async t 
   assert.equal(sent[0].actual_user_id, null);
 });
 
+test("the HA menu works before setup, with native and fallback controls", t => {
+  const { p, w } = setup(t);
+  let event;
+  w.document.addEventListener("hass-toggle-menu", e => { event = e; });
+  p.narrow = true;
+  p.hass = { language: "en" };
+  const menu = p.shadowRoot.querySelector("ha-menu-button");
+  assert.equal(menu.hass.language, "en");
+  assert.equal(menu.narrow, true);
+  p.shadowRoot.getElementById("fallbackMenu").click();
+  assert.ok(event.composed && event.bubbles);
+  const setupCard = p.shadowRoot.getElementById("setupReadiness");
+  assert.ok(setupCard.compareDocumentPosition(p.shadowRoot.getElementById("voiceTask")) & 4);
+});
+
+test("satellite enrollment prefers an available source and remembers explicit browser choices", async t => {
+  const { p } = setup(t);
+  p._status.enrollment_satellites = [{ entity_id: "offline" }, { entity_id: "office", available: true }];
+  p._hass = {};
+  p._onStatus = () => {};
+  p._call = async () => p._status;
+  await p._refresh(true);
+  assert.equal(p._source, "sat");
+  assert.equal(p.shadowRoot.getElementById("satelliteSelect").value, "office");
+  p.shadowRoot.querySelector('[data-source="file"]').click();
+  p._enrollmentSource = null;
+  await p._refresh(true);
+  assert.equal(p._source, "file");
+  p._recordingTest(true);
+  p.shadowRoot.querySelector('[data-source="mic"]').click();
+  p._recordingTest(false);
+  assert.equal(p._source, "file");
+});
+
 test("setup requires evidence from the conversation proxy", t => {
   const { p } = setup(t);
   p._panelSection = "settings";
