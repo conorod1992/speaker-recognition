@@ -756,6 +756,7 @@ class DecisionHistory:
         return {
             "decisions": result, "pending_count": len(pending_ids), "reviewed_count": len(reviewed_ids),
             "pending_ids": pending_ids, "reviewed_ids": reviewed_ids,
+            "retained_ids": sorted(audio_ids),
             "next_cursor": next_cursor, "cursor_valid": found, "retained_turns": retained_turns,
             "retention": self.retention_settings(), "max_items": _REVIEW_PAGE_SIZE,
             "feedback_count": sum(1 for item in result if item.get("feedback")),

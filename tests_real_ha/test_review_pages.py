@@ -45,6 +45,7 @@ async def test_filter_precedes_limit_and_new_arrivals_never_shift_a_cursor(hass,
     assert first["pending_count"] == 12 and first["reviewed_count"] == 10
     assert first["pending_ids"] == pending[::-1]
     assert len(first["reviewed_ids"]) == 10
+    assert set(first["retained_ids"]) == set(first["reviewed_ids"])
     assert [row["decision_id"] for row in first["decisions"]] == pending[2:][::-1]
     assert all(not row["has_audio"] for row in first["decisions"])
     assert "pcm_base64" not in repr(first)
