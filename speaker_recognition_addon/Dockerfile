@@ -25,7 +25,7 @@ FROM ghcr.io/home-assistant/base-debian:bookworm
 
 ARG BUILD_ARCH="unknown"
 ARG CAMPPLUS_ONLY=false
-ARG BUILD_VERSION="3.4.1"
+ARG BUILD_VERSION="3.5.0"
 
 LABEL \
     io.hass.type="app" \
