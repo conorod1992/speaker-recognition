@@ -11,11 +11,12 @@ function setup(t, evaluation = false) {
   w.URL.revokeObjectURL = () => {};
   const files = ["panel", "calibration-panel", "enhancement-panel", "settings-panel"];
   if (evaluation) files.push("evaluation-panel");
-  for (const file of files) {
-    const source = readFileSync(join(__dirname, "../custom_components/speaker_recognition/www", `speaker-recognition-${file}.js`), "utf8");
-    w.eval(`{${source.replace(/^import .*;\r?\n/gm, "").replace(/^import\(.*\);\r?\n?/gm, "")}\n}`);
-  }
-  const p = w.document.createElement("speaker-recognition-settings-panel");
+  const read = file => readFileSync(join(__dirname, "../custom_components/speaker_recognition/www",
+    `speaker-recognition-${file}.js`), "utf8").replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, "");
+  const helpers = ["view", "styles", "locales", "results", "voices"].map(read);
+  // jsdom runs classic scripts. Production imports are exercised in real Chrome.
+  w.eval([...helpers, ...files.map(file => `{\n${read(file)}\n}`)].join("\n"));
+  const p = w.document.createElement(evaluation ? "speaker-recognition-evaluation-panel" : "speaker-recognition-settings-panel");
   w.document.body.append(p);
   p._status = {
     configured: true, users: [{ id: "alice", name: "Alice" }, { id: "bob", name: "Bob" }],
@@ -24,6 +25,8 @@ function setup(t, evaluation = false) {
   };
   p._userId = "alice";
   p._settings = {
+    local_data: { decisions: 3, clips: 2, drafts: 4, queued: 0, comparisons: 0 },
+    local_data_confirmation: "preview",
     main: { entry_id: "main", backend_url: "http://backend:8099", acceptance_thresholds: { min_similarity: .55, min_margin: .05 } },
     stt_entries: [], conversation_entries: [{ entry_id: "conversation", conversation_entity: "conversation.source", conversation_options: ["conversation.source"], min_confidence: .73 }],
   };
@@ -110,6 +113,8 @@ test("wrong-person feedback requires an explicit per-decision speaker", async t 
   p._panelSection = "calibration";
   p._render();
   const card = () => p.shadowRoot.querySelector('[data-feedback-card="first"]');
+  assert.equal(card().querySelector("select"), null);
+  card().querySelector("[data-correct-person]").click();
   const select = card().querySelector("select");
   assert.equal(select.value, "");
   assert.equal(select.querySelector('option[value="alice"]'), null);
@@ -118,7 +123,7 @@ test("wrong-person feedback requires an explicit per-decision speaker", async t 
   select.dispatchEvent(new w.Event("change", { bubbles: true }));
   p._render();
   assert.equal(card().querySelector("select").value, "__unknown__");
-  assert.equal(p.shadowRoot.querySelector('[data-feedback-card="second"] select').value, "");
+  assert.equal(p.shadowRoot.querySelector('[data-feedback-card="second"] select'), null);
   const sent = [];
   p._call = async message => { sent.push(message); return {}; };
   p._refreshHistory = async () => {};
@@ -141,16 +146,26 @@ test("setup requires evidence from the conversation proxy", t => {
   };
   p._render();
   const setupStatus = () => p.shadowRoot.getElementById("setupReadiness").textContent;
-  assert.match(setupStatus(), /○ Satellite test recognised/);
+  assert.match(setupStatus(), /expected person selected/);
   p.shadowRoot.getElementById("openSetupLiveTest").click();
   assert.equal(p._panelSection, "recognition");
   p._status.live_test_result.conversation_checked = true;
   p._status.live_test_result.identity_applied = true;
   p._render();
-  assert.match(setupStatus(), /✓ Satellite test recognised/);
+  p._activate("settings");
+  assert.doesNotMatch(setupStatus(), /Last verified test/);
+  p._status.live_test_result.source_confirmed = true;
+  p._render();
+  assert.match(setupStatus(), /Last verified test · Alice/);
+  p._status.live_test_result.profile_signature = "verified";
+  p._status.profile_signature = "changed";
+  p._render();
+  assert.match(setupStatus(), /profiles have changed/);
+  assert.doesNotMatch(setupStatus(), /Last verified test/);
+  p._status.profile_signature = "verified";
   p._status.live_test_result.expected_user_id = "bob";
   p._render();
-  assert.match(setupStatus(), /○ Satellite test recognised/);
+  assert.match(setupStatus(), /expected person selected/);
 });
 
 test("a WAV can be imported for one profile recording", async t => {
@@ -187,6 +202,7 @@ test("resident-only calibration shows diagnostics without an apply action", t =>
     } },
   };
   p._render();
+  p._activate("calibration");
   const card = p.shadowRoot.getElementById("backendCalibration");
   assert.match(card.textContent, /False accepts are unmeasured/);
   assert.match(card.textContent, /recovered 4 of 12 reviewed misses/);
@@ -213,20 +229,22 @@ test("quality refresh preserves settings draft, caret, focus, and disclosure", t
 
 test("successful save clears only the saved entry's draft", async t => {
   const { p, w } = setup(t);
+  p._activate("settings");
   const input = p.shadowRoot.getElementById("backendUrl");
   input.value = "http://changed:8099";
   input.dispatchEvent(new w.Event("input", { bubbles: true }));
-  p._settingsDrafts.set("conversation:data-confidence", ".81");
+  p._settingsDrafts.set("conversation:min_confidence", ".81");
   p._call = async () => ({});
   p._refreshSettings = async () => { p._settings.main.backend_url = "http://changed:8099"; };
   await p._saveSettings({ backend_url: input.value }, "main");
-  assert.equal(p._settingsDrafts.has("main:backendUrl"), false);
-  assert.equal(p._settingsDrafts.has("conversation:data-confidence"), true);
+  assert.equal(p._settingsDrafts.has("main:backend_url"), false);
+  assert.equal(p._settingsDrafts.has("conversation:min_confidence"), true);
 });
 
 test("review audio node and playback position survive refresh", t => {
   const { p } = setup(t);
   p._history = { decisions: [{ decision_id: "d", has_audio: true, user_id: "alice", candidate_user_id: "alice", identity_eligible: true }] };
+  p._activate("calibration");
   p._reviewAudioUrls.set("d", "blob:test-audio");
   p._render();
   const audio = p.shadowRoot.querySelector("audio");
@@ -428,11 +446,17 @@ test("satellite failure unlocks the same phrase and cancellation names the origi
 
 test("local cleanup requires confirmation, revokes playback and reports incomplete deletion", async t => {
   const { p, w } = setup(t);
+  p._activate("settings");
   p._settings.review_audio = { enabled: true, max_clips: 10, max_days: 0, retained: 2 };
   p._render();
   const calls = [];
   p._call = async msg => { calls.push(msg); };
-  p._refresh = p._refreshSettings = p._refreshHistory = async () => {};
+  p._refresh = async () => { p._needsProfileRefresh = false; };
+  p._refreshSettings = async () => {
+    p._settings.local_data = { decisions: 0, clips: 0, drafts: 0, queued: 0, comparisons: 0 };
+    p._settings.local_data_confirmation = "refreshed";
+  };
+  p._refreshHistory = async () => {};
   w.confirm = () => false;
   await p.shadowRoot.getElementById("deleteLocalData").onclick();
   assert.equal(calls.length, 0);
@@ -469,6 +493,7 @@ test("local cleanup requires confirmation, revokes playback and reports incomple
 
 test("privacy controls validate counts, persist opt-out and revoke existing and late playback", async t => {
   const { p, w } = setup(t);
+  p._activate("settings");
   p._settings.review_audio = { enabled: true, max_clips: 10, max_days: 0, retained: 2 };
   p._reviewAudioUrls.set("saved", "blob:old");
   p._history = { decisions: [{ decision_id: "late", has_audio: true }] };
@@ -566,17 +591,18 @@ test("performance displays coverage, confidence intervals and safe device names"
     latency: [{source: "<i>kitchen</i>", count: 12, p50_ms: 10, p95_ms: 88}],
   } };
   p._render();
+  p._activate("calibration");
   const report = p.shadowRoot.querySelector("#observedAssist");
   assert.ok(report);
   assert.match(report.textContent, /3 of 12/);
   assert.match(report.textContent, /88 ms/);
   assert.match(report.textContent, /56\.1%|56\.2%/);
   assert.equal(report.querySelector("i"), null);
-  for (const table of report.querySelectorAll("table")) {
-    const headers = Array.from(table.querySelectorAll("thead th")).slice(1);
-    for (const row of table.querySelectorAll("tbody tr")) {
-      assert.deepEqual(Array.from(row.cells).slice(1).map(cell => cell.dataset.label), headers.map(th => th.textContent));
-    }
+  assert.equal(report.querySelectorAll("dl.facts").length, 2);
+  for (const list of report.querySelectorAll("dl.facts")) {
+    assert.equal(list.querySelectorAll("dt").length, 3);
+    assert.equal(list.querySelectorAll("dd").length, 3);
+    assert.match(list.textContent, /Guests accepted/);
   }
 });
 
@@ -588,9 +614,9 @@ test("one-recording drafts and unpaired profiles get accurate guidance", t => {
   p._status.staged.alice = [0];
   p._replacementIndex = 3;
   p._render();
-  const status = p.shadowRoot.getElementById("selectedEnrollmentStatus");
-  assert.match(status.textContent, /profile paused/);
-  assert.match(status.textContent, /Recording 4.*Replacement saved/);
+  const status = p.shadowRoot.getElementById("voiceTask");
+  assert.match(status.textContent, /Profile paused/);
+  assert.match(status.textContent, /Replacing recording 4[\s\S]*Replacement saved/);
   assert.doesNotMatch(status.textContent, /more recordings|profile active/);
 });
 
@@ -600,23 +626,24 @@ test("the visible profile summary respects backend conflicts, busy state and ava
   p._status.staged = {};
   const summary = () => {
     p._render();
-    const badges = p.shadowRoot.querySelectorAll("#selectedEnrollmentStatus .profileChip");
+    const badges = p.shadowRoot.querySelectorAll("#voiceTask .heading .tag");
     assert.equal(badges.length, 1);
     return badges[0];
   };
-  assert.match(summary().textContent, /profile active/);
+  assert.match(summary().textContent, /Active profile/);
   p._status.profile_conflicts = { alice: "confirm" };
-  assert.match(summary().textContent, /profile paused/);
-  assert.equal(summary().classList.contains("ready"), false);
-  assert.equal(p.shadowRoot.getElementById("commitBtn").textContent, "Update voice profile");
+  assert.match(summary().textContent, /Profile paused/);
+  assert.doesNotMatch(summary().textContent, /Active profile/);
+  assert.equal(p.shadowRoot.getElementById("commitBtn"), null);
+  assert.ok(p.shadowRoot.getElementById("newDraftBtn"));
   p._status.profile_conflicts = {};
   p._status.training_status = { state: "retrying", user_id: "alice" };
   assert.match(summary().textContent, /Checking/);
-  assert.equal(summary().classList.contains("ready"), false);
+  assert.doesNotMatch(summary().textContent, /Active profile/);
   p._status.training_status.user_id = "bob";
-  assert.match(summary().textContent, /profile active/);
+  assert.match(summary().textContent, /Active profile/);
   p._status.backend_loaded = false;
-  assert.match(summary().textContent, /profile paused/);
+  assert.match(summary().textContent, /Profile paused/);
 });
 
 test("one resident's restore problem stays visible after another profile succeeds", t => {
@@ -626,6 +653,10 @@ test("one resident's restore problem stays visible after another profile succeed
   p._status.shadow_cleanup_deferred = true;
   p._render();
   assert.match(p.shadowRoot.getElementById("trainingStatus").textContent, /Choose fewer/);
+  // A rejected update can leave the prior profile active.
+  assert.equal(p._voiceState("alice"), "active");
+  p._status.restore_failures = ["alice"];
+  assert.equal(p._voiceState("alice"), "paused");
   assert.match(p.shadowRoot.textContent, /Re-enable the experimental engine/);
   p._userId = "bob";
   p._render();
@@ -686,21 +717,23 @@ test("a retake asks for the original phrase and full retraining remains optional
   select.value = "1";
   select.dispatchEvent(new w.Event("change"));
   assert.equal(p._sampleIndex, 0);
-  assert.match(p.shadowRoot.querySelector(".phrase").textContent, /Replacement phrase.*C/);
+  assert.match(p.shadowRoot.querySelector(".prompt").textContent, /Replacement phrase[\s\S]*C/);
   assert.doesNotMatch(p.shadowRoot.textContent, /Recording 1 replaced/);
   p.shadowRoot.getElementById("cancelReplaceBtn").click();
-  assert.match(p.shadowRoot.querySelector(".sampleProgress").textContent, /Optional/);
-  assert.doesNotMatch(p.shadowRoot.querySelector(".trainingAction").textContent, /more recordings needed/);
+  assert.ok(p.shadowRoot.getElementById("newDraftBtn"));
+  assert.equal(p.shadowRoot.getElementById("recorder"), null);
+  assert.doesNotMatch(p.shadowRoot.getElementById("voiceTask").textContent, /more needed/);
   p._status.enrolled_users = ["bob"];
   p._render();
-  assert.match(p.shadowRoot.querySelector(".sampleProgress").textContent, /0 of 5 recordings ready/);
+  assert.match(p.shadowRoot.querySelector("#selectedEnrollmentStatus").textContent, /0 of 5 ready/);
 });
 
 const comparisonClip = { original_wav_base64: "d2F2MQ==", enhanced_wav_base64: "d2F2Mg==", sample_rate: 16000 };
 
 test("clearing review recordings removes both live comparison players and blocks late replies", async t => {
   const { p, w } = setup(t);
-  p._status.live_test_result = { utterance_sequence: 4, stt_entity_id: "stt.a" };
+  p._status.live_test_result = { source_confirmed: true, utterance_sequence: 4, stt_entity_id: "stt.a" };
+  p._activate("recognition");
   p._settings.review_audio = { enabled: true, max_clips: 10, max_days: 0, retained: 1 };
   p._call = async () => comparisonClip;
   await p._loadEnhancementPreview(4);
@@ -709,6 +742,7 @@ test("clearing review recordings removes both live comparison players and blocks
   w.confirm = () => true;
   p._refreshHistory = async () => {};
   p._call = async () => ({ ...p._settings.review_audio, retained: 0, removed: 1 });
+  p._activate("settings");
   await p._saveReviewPrivacy(true);
   assert.equal(p._enhancementPreview, null);
   assert.equal(p.shadowRoot.querySelectorAll(".audioCompare audio[src]").length, 0);
@@ -779,6 +813,7 @@ test("enrollment playback stops on user change, failed playback and disconnect",
     removeAttribute(key) { delete this[key]; }
   };
   p._lastWav = Uint8Array.of(1, 2);
+  w.confirm = () => true;
   await p._playRecording();
   const select = p.shadowRoot.getElementById("userSelect");
   select.value = "bob";
@@ -812,9 +847,10 @@ test("disappearing users cannot transfer an active microphone take to another pr
 
 test("identical live clips keep both players on refresh and stop both on dismissal", async t => {
   const { p } = setup(t);
-  p._status.live_test_result = { utterance_sequence: 4, stt_entity_id: "stt.a" };
+  p._status.live_test_result = { source_confirmed: true, utterance_sequence: 4, stt_entity_id: "stt.a" };
   p._call = async () => ({ ...comparisonClip, enhanced_wav_base64: comparisonClip.original_wav_base64 });
   await p._loadEnhancementPreview(4);
+  p._activate("recognition");
   const players = () => [...p.shadowRoot.querySelectorAll(".audioCompare audio[src]")];
   const [original, enhanced] = players();
   p._render();
@@ -835,7 +871,7 @@ test("offline media is visible, excluded from ready counts and recoverable", t =
   const button = p.shadowRoot.querySelector('[data-sample="1"]');
   assert.match(button.title, /unavailable/i);
   assert.doesNotMatch(button.textContent, /\u2713/);
-  assert.match(p.shadowRoot.querySelector(".sampleProgress").textContent, /4 of 5/);
+  assert.match(p.shadowRoot.querySelector("#selectedEnrollmentStatus").textContent, /4 of 5/);
   assert.doesNotMatch(p.shadowRoot.querySelector("#selectedEnrollmentStatus").textContent, /ready to update/i);
   assert.equal(p._nextIncompleteSample(-1), 1);
   assert.ok(p.shadowRoot.querySelector("#commitBtn").disabled);
@@ -844,11 +880,11 @@ test("offline media is visible, excluded from ready counts and recoverable", t =
   p._render();
   assert.ok(!p.shadowRoot.querySelector("#commitBtn").disabled);
   p._status.staged = {};
-  p._status.promoted_samples = [{ user: "alice" }];
+  p._status.promoted_samples = [{ user: "alice", decision_id: "missing", reason: "missing" }];
   p._status.unavailable_promotions = ["alice"];
   p._render();
   assert.ok(p.shadowRoot.querySelector("#trainPromotedBtn").disabled);
-  assert.ok(!p.shadowRoot.querySelector("#discardPromotedBtn").disabled);
+  assert.ok(!p.shadowRoot.querySelector("[data-discard-clip]").disabled);
   assert.match(p.shadowRoot.textContent, /restore media access/i);
 });
 
@@ -865,21 +901,22 @@ test("training guidance never reports an unusable or missing take as ready", t =
   assert.match(status(), /record again|retake/i);
   assert.equal(p._nextIncompleteSample(0), 1);
   assert.match(p.shadowRoot.querySelector('[data-sample="1"]').title, /retake/i);
-  assert.match(p.shadowRoot.querySelector(".sampleProgress").textContent, /5 recordings ready/);
+  assert.match(status(), /5 of 5 ready/);
+  assert.doesNotMatch(status(), /Ready to train/);
   p._status.staged = { alice: [0] };
   p._status.unavailable_drafts = { alice: [0] };
   p._replacementIndex = 3;
   p._render();
-  assert.doesNotMatch(status(), /train to apply/i);
+  assert.doesNotMatch(status(), /Apply it to keep/i);
   assert.match(status(), /unavailable/i);
   p._status.unavailable_drafts = {};
   p._status.enrollment_quality.alice.samples = { 0: { assessment: "insufficient_speech" } };
   p._render();
-  assert.doesNotMatch(status(), /train to apply/i);
+  assert.doesNotMatch(status(), /Apply it to keep/i);
   assert.match(status(), /retake/i);
   p._status.enrollment_quality.alice.samples = {};
   p._render();
-  assert.match(status(), /train to apply/i);
+  assert.match(status(), /Apply it to keep/i);
 });
 
 for (const bulk of [false, true]) {
@@ -888,7 +925,7 @@ for (const bulk of [false, true]) {
     const released = [];
     w.URL.revokeObjectURL = url => released.push(url);
     w.confirm = () => true;
-    p._status.live_test_result = { utterance_sequence: 4, stt_entity_id: "stt.a" };
+    p._status.live_test_result = { source_confirmed: true, utterance_sequence: 4, stt_entity_id: "stt.a" };
     p._history = { decisions: [
       { decision_id: "one", has_audio: true, utterance_sequence: 4 },
       { decision_id: "two", has_audio: true, utterance_sequence: 5 },
@@ -897,6 +934,7 @@ for (const bulk of [false, true]) {
     for (const id of ["one", "two", "keep"]) p._reviewAudioUrls.set(id, "blob:" + id);
     p._call = async () => comparisonClip;
     await p._loadEnhancementPreview(4);
+    p._activate("calibration");
     const old = p.shadowRoot.querySelector('[data-review-audio="one"]');
     assert.ok(old.hasAttribute("src"));
     p._call = async () => ({ dismissed: bulk ? 2 : true });
@@ -917,7 +955,7 @@ test("STT-only reviews confirm a speaker separately from Assist identity", async
   p._history = { decisions: [row] };
   p._panelSection = "calibration";
   p._render();
-  assert.match(p.shadowRoot.textContent, /Recognised as Alice .*identity not applied/);
+  assert.match(p.shadowRoot.textContent, /Matched Alice[\s\S]*No Conversation result/);
   const sent = [];
   p._call = async msg => { sent.push(msg); return {}; };
   p._refreshHistory = async () => {};
@@ -933,7 +971,7 @@ test("STT-only reviews confirm a speaker separately from Assist identity", async
   row.identity_applied = true;
   row.identity_eligible = true;
   p._render();
-  assert.match(p.shadowRoot.textContent, /Recognised as Alice .*identity applied/);
+  assert.match(p.shadowRoot.textContent, /Matched Alice[\s\S]*Assist used Alice/);
 });
 
 test("wait guidance is per proxy and warns about censored timeouts", t => {
@@ -948,4 +986,824 @@ test("wait guidance is per proxy and warns about censored timeouts", t => {
   p._status.backend_unavailable = true;
   p._render();
   assert.match(p.shadowRoot.textContent, /Recognition service unavailable/);
+});
+
+function changeField(w, field, value, type = "change") {
+  field.value = value;
+  field.dispatchEvent(new w.Event(type, { bubbles: true }));
+}
+
+const tick = () => new Promise(resolve => setImmediate(resolve));
+
+test("recording strip stays operable across tasks and keeps the originating person and phrase", async t => {
+  const { p, w } = setup(t), m = media(w, p);
+  const root = p.shadowRoot;
+  p._sampleIndex = 3;
+  const start = p._startRecording();
+  m.grant();
+  await start;
+  const node = root.getElementById("capture");
+  assert.match(node.textContent, /Recording · Alice · Phrase 4/);
+  assert.equal(root.getElementById("userSelect").disabled, true);
+  assert.ok([...root.querySelectorAll("[data-sample]")].every(button => button.disabled));
+  const wave = () => root.querySelector(".wave path").getAttribute("d");
+  const silence = wave();
+  p._recording.processor.onaudioprocess({ inputBuffer: { getChannelData: () => new w.Float32Array(16000).fill(.25) } });
+  const signal = wave();
+  assert.notEqual(signal, silence);
+  assert.ok(root.getElementById("level").value > .6);
+  root.getElementById("tab-settings").click();
+  assert.equal(root.getElementById("capture"), node);
+  assert.equal(root.getElementById("stopBtn").closest("[hidden]"), null);
+  assert.equal(m.tracks[0].stopped, false);
+  root.getElementById("stopBtn").click();
+  assert.equal(m.tracks[0].stopped, true);
+  assert.equal(p._panelSection, "enrollment");
+  assert.ok(p._lastWav);
+  assert.equal(wave(), signal);
+  assert.equal(p._sampleIndex, 3);
+  assert.equal(p._userId, "alice");
+  assert.ok(root.getElementById("useBtn"));
+  w.confirm = () => false;
+  changeField(w, root.getElementById("userSelect"), "bob");
+  assert.equal(p._userId, "alice");
+  assert.equal(root.getElementById("userSelect").value, "alice");
+  assert.ok(p._lastWav);
+  w.confirm = () => true;
+  changeField(w, root.getElementById("userSelect"), "bob");
+  assert.equal(p._userId, "bob");
+  assert.equal(p._lastWav, null);
+});
+
+test("cancel and section change reject pending grants and release all tracks", async t => {
+  const { p, w } = setup(t), m = media(w, p);
+  for (const [i, id] of ["cancelRecordingBtn", "tab-calibration"].entries()) {
+    const start = p._startRecording();
+    p.shadowRoot.getElementById(id).click();
+    m.grant(i);
+    await start;
+    assert.equal(p._recording, null);
+    assert.ok(m.tracks[i].stopped);
+    assert.equal(m.contexts.length, 0);
+  }
+  p._activate("enrollment");
+  const third = p._startRecording();
+  m.grant(2);
+  await third;
+  p._activate("settings");
+  p.shadowRoot.getElementById("cancelRecordingBtn").click();
+  assert.ok(m.tracks[2].stopped);
+  assert.equal(p._lastWav, null);
+});
+
+test("silence is actionable and does not become an enrollment take", async t => {
+  const { p, w } = setup(t), m = media(w, p);
+  const start = p._startRecording();
+  m.grant();
+  await start;
+  p._recording.processor.onaudioprocess({ inputBuffer: { getChannelData: () => new w.Float32Array(16000) } });
+  await p._stopRecording();
+  assert.equal(p._lastWav, null);
+  assert.match(p.shadowRoot.querySelector("#voiceNotice[role=alert]").textContent, /No sound/);
+});
+
+test("profile health never substitutes another name or an obsolete revision", async t => {
+  const { p } = setup(t);
+  p._status.profile_signature = "v1";
+  p._status.backend_profiles = ["bob"];
+  p._profileHealth = { available: true, profile_signature: "v1", profiles: [{ user_id: "bob", internal_consistency: .874 }] };
+  p._render();
+  const health = () => p.shadowRoot.getElementById("profileHealth");
+  assert.match(health().textContent, /No current check for Alice/);
+  assert.doesNotMatch(health().textContent, /0\.87/);
+  p._status.backend_profiles.push("alice");
+  p._render();
+  assert.doesNotMatch(health().textContent, /0\.87/);
+  p._hass = { states: {} };
+  let reply;
+  p._call = () => new Promise(done => { reply = done; });
+  const pending = p._refreshProfileHealth();
+  p._status.profile_signature = "v2";
+  reply({ profile_signature: "v1", available: true, profiles: [{ user_id: "alice", internal_consistency: .99 }] });
+  await pending;
+  assert.doesNotMatch(health().textContent, /0\.99/);
+  assert.match(health().textContent, /profile changed/i);
+  p._status.staged.alice = [];
+  p._status.profile_clips = { alice: [{ index: 4, prompt_index: 2 }] };
+  p._call = async () => ({ available: true, profile_signature: "v2", profiles: [
+    { user_id: "alice", internal_consistency: .72, comparison_unavailable: true,
+      sample_warnings: [{ recording_index: null, sample_index: 9 }, { recording_index: 4, sample_index: 3 }] },
+  ] });
+  await p._refreshProfileHealth();
+  assert.match(health().textContent, /0\.72/);
+  assert.match(health().textContent, /Update the recognition service/);
+  assert.equal(health().querySelectorAll("[data-replace]").length, 1);
+  health().querySelector("[data-replace]").click();
+  assert.equal(p._replacementIndex, 4);
+  assert.match(p.shadowRoot.querySelector("blockquote").textContent, /C/);
+});
+
+test("only the chosen review disclosure stays open, with focus and playback stable when a row arrives", t => {
+  const { p } = setup(t);
+  p._panelSection = "calibration";
+  p._history = { retention: { enabled: false }, decisions: [
+    { decision_id: "a" }, { decision_id: "b" },
+  ] };
+  p._render();
+  const root = p.shadowRoot;
+  const details = () => [...root.querySelectorAll(".decisionDiagnostics")];
+  const selected = details()[1];
+  selected.open = true;
+  const button = selected.querySelector("summary");
+  button.focus();
+  p._history.decisions.unshift({ decision_id: "new" });
+  p._render();
+  assert.deepEqual(details().map(d => d.open), [false, false, true]);
+  assert.equal(details()[2], selected);
+  assert.equal(root.activeElement, button);
+  assert.match(root.getElementById("retentionNotice").textContent, /Audio retention is off/);
+  assert.equal(root.querySelector("[data-review-play]"), null);
+  p._history.decisions.shift();
+  p._render();
+  assert.deepEqual(details().map(d => d.open), [false, true]);
+});
+
+test("review header pages pending and reviewed separately and dismisses only the visible page", async t => {
+  const { p, w } = setup(t);
+  p._panelSection = "calibration";
+  p._hass = { states: {} };
+  const sent = [];
+  let dismissed = false, confirmation = "";
+  w.confirm = message => { confirmation = message; return true; };
+  p._call = async msg => {
+    sent.push(msg);
+    if (msg.type.endsWith("/review_dismiss_all")) {
+      dismissed = true;
+      return { dismissed: 2 };
+    }
+    if (msg.type.endsWith("/calibration_analysis")) return {};
+    assert.equal(msg.type, "speaker_recognition/review_decisions");
+    const rows = msg.scope === "reviewed" ? [{ decision_id: "reviewed", feedback: "correct" }]
+      : msg.after ? dismissed ? [] : [{ decision_id: "ten", has_audio: true }, { decision_id: "eleven" }]
+        : [{ decision_id: "nine" }];
+    return { decisions: rows, pending_count: dismissed ? 10 : 12, reviewed_count: 21,
+      next_cursor: msg.after || msg.scope === "reviewed" ? null : "nine", cursor_valid: true };
+  };
+  await p._refreshHistory();
+  const root = p.shadowRoot;
+  assert.equal(sent[0].scope, "pending");
+  assert.match(root.getElementById("tab-calibration").textContent, /12/);
+  root.getElementById("nextPage").click();
+  await tick();
+  assert.equal(sent[1].after, "nine");
+  assert.equal(root.querySelectorAll("[data-decision-id]").length, 2);
+  await root.getElementById("ignorePage").onclick();
+  await tick();
+  assert.match(confirmation, /2 results.*1 review clip/);
+  assert.deepEqual(Array.from(sent[2].decision_ids), ["ten", "eleven"]);
+  assert.ok(root.querySelector('[data-decision-id="nine"]'));
+  root.querySelector('[data-scope="reviewed"]').click();
+  await tick();
+  assert.equal(sent.at(-1).scope, "reviewed");
+  assert.equal(sent.at(-1).after, undefined);
+  assert.ok(root.querySelector('[data-decision-id="reviewed"]'));
+  assert.equal(root.getElementById("ignorePage"), null);
+});
+
+test("undo sends the most recent feedback receipt and cannot undo deletion", async t => {
+  const { p } = setup(t);
+  p._panelSection = "calibration";
+  p._history = { decisions: [{ decision_id: "d", identity_eligible: true, user_id: "bob" }] };
+  const sent = [];
+  p._call = async msg => { sent.push(msg); return { saved: true, edit_id: "receipt" }; };
+  p._refreshHistory = async () => {};
+  await p._submitFeedback("d", "correct");
+  await p.shadowRoot.getElementById("undoFeedback").onclick();
+  assert.deepEqual({ ...sent[1] }, { type: "speaker_recognition/review_undo_feedback", decision_id: "d", edit_id: "receipt" });
+  assert.equal(p.shadowRoot.getElementById("undoFeedback"), null);
+  await p._dismissReview("d");
+  assert.equal(p.shadowRoot.getElementById("undoFeedback"), null);
+});
+
+test("technical failures never solicit a guest label or use the wrong timeout advice", t => {
+  const { p } = setup(t);
+  p._panelSection = "calibration";
+  p._history = { decisions: [
+    { decision_id: "cpu", recognition_reason: "queue_busy", recognition_status: "unavailable" },
+    { decision_id: "http", recognition_reason: "request_timeout" },
+    { decision_id: "stt", recognition_reason: "post_stt_deadline" },
+    { decision_id: "blank", recognition_status: "insufficient_speech" },
+  ] };
+  p._render();
+  assert.equal(p.shadowRoot.querySelectorAll("[data-feedback]").length, 0);
+  assert.equal(p.shadowRoot.querySelectorAll("[data-review-ignore]").length, 4);
+  const row = id => p.shadowRoot.querySelector('[data-decision-id="' + id + '"]').textContent;
+  assert.match(row("cpu"), /Recognition busy/);
+  assert.match(row("blank"), /Too little speech/);
+  assert.match(row("stt"), /increasing the speaker wait/);
+  assert.doesNotMatch(row("http"), /speaker wait/);
+});
+
+function twoProxies(p) {
+  const entry = p._settings.conversation_entries[0];
+  entry.conversation_options = ["conversation.source", "conversation.other"];
+  p._settings.conversation_entries.push({ ...entry, entry_id: "second", min_confidence: .58 });
+  p._calibration = {
+    analysis_id: "evidence",
+    backend: { entry_id: "main", analysis: {
+      current_policy: { min_similarity: .55, min_margin: .05 },
+      recommended_policy: { min_similarity: .6, min_margin: .06 }, ready: true,
+      current_metrics: { false_unknowns: 3 },
+      validation_current_metrics: { false_unknowns: 1 }, recommended_metrics: { false_unknowns: 0 },
+      proxy_impact: [{ entry_id: "conversation", trials: 1, current: { correct_identity: 0, wrong_speaker: 0, false_accepts: 0 },
+        proposed: { correct_identity: 1, wrong_speaker: 0, false_accepts: 0 } }],
+    } },
+    conversation_entries: p._settings.conversation_entries.map(row => ({ entry_id: row.entry_id,
+      analysis: { ready: true, current_threshold: row.min_confidence, recommended_threshold: .84, current_metrics: { missed_speakers: 2 } } })),
+  };
+}
+
+test("applying a recommendation survives a failed refresh, a stale reply and a later provider-only save", async t => {
+  const { p, w } = setup(t);
+  twoProxies(p);
+  const old = JSON.parse(JSON.stringify(p._settings));
+  const root = p.shadowRoot;
+  p._panelSection = "settings";
+  p._render();
+  changeField(w, root.querySelector('[data-confidence="second"]'), "0.81", "input");
+  p._panelSection = "calibration";
+  p._render();
+  assert.match(root.getElementById("backendCalibration").textContent, /correct identities 0 → 1/);
+  const updates = [];
+  p._hass = { states: {} };
+  let reply;
+  p._call = async () => new Promise(resolve => { reply = resolve; });
+  const slow = p._refreshSettings();
+  p._call = async msg => {
+    if (msg.type.endsWith("/apply_recommended_threshold")) return { new_threshold: .84 };
+    if (msg.type.endsWith("/update_settings")) {
+      updates.push(msg);
+      return { values: { conversation_entity: "conversation.other", min_confidence: .84 } };
+    }
+    throw new Error("offline");
+  };
+  await root.getElementById("applyCalibrationBtn").onclick();
+  reply(old);
+  await slow;
+  assert.equal(p._calibration, null);
+  assert.equal(p._settings.conversation_entries[0].min_confidence, .84);
+  p._activate("settings");
+  const slider = root.querySelector('[data-confidence="conversation"]');
+  assert.equal(slider.value, "0.84");
+  assert.equal(root.querySelector('[data-confidence="second"]').value, "0.81");
+  assert.equal(root.querySelector('[data-confidence-label="second"]').textContent, "0.81");
+  changeField(w, root.querySelector('[data-conversation-entity="conversation"]'), "conversation.other");
+  await root.querySelector('[data-save-conversation="conversation"]').onclick();
+  assert.deepEqual(JSON.parse(JSON.stringify(updates[0])), {
+    type: "speaker_recognition/update_settings", entry_id: "conversation",
+    conversation_entity: "conversation.other", expected: { conversation_entity: "conversation.source" },
+  });
+  assert.equal(p._settings.conversation_entries[0].min_confidence, .84);
+  assert.equal(p._settingsDrafts.get("second:min_confidence"), "0.81");
+});
+
+test("backend recommendations clear only confirmed competing edits and refresh the affected estimates", async t => {
+  const { p, w } = setup(t);
+  twoProxies(p);
+  const root = p.shadowRoot;
+  p._activate("settings");
+  changeField(w, root.getElementById("backendUrl"), "http://other:8099", "input");
+  changeField(w, root.getElementById("backendSimilarity"), ".79", "input");
+  p._activate("calibration");
+  const calls = [];
+  p._call = async msg => {
+    calls.push(msg);
+    return { new_policy: { min_similarity: .6, min_margin: .06 } };
+  };
+  let reads = 0;
+  p._refreshSettings = p._refreshCalibration = async () => { reads++; };
+  w.confirm = () => false;
+  await p._applyBackendCalibration();
+  assert.equal(calls.length, 0);
+  assert.ok(p._hasDraft("main", "acceptance_thresholds"));
+  w.confirm = () => true;
+  await p._applyBackendCalibration();
+  assert.equal(calls[0].analysis_id, "evidence");
+  assert.equal(calls[0].type, "speaker_recognition/apply_recommended_backend_thresholds");
+  assert.equal(reads, 2);
+  assert.equal(p._calibration, null);
+  assert.equal(p._hasDraft("main", "acceptance_thresholds"), false);
+  assert.ok(p._hasDraft("main", "backend_url"));
+  p._activate("settings");
+  assert.equal(root.getElementById("backendMargin").value, "0.06");
+  assert.equal(root.getElementById("backendSimilarity").value, "0.6");
+  assert.equal(root.getElementById("backendUrl").value, "http://other:8099");
+});
+
+test("manual threshold changes keep the edit baseline and invalidate cached guidance", async t => {
+  const { p, w } = setup(t);
+  twoProxies(p);
+  const root = p.shadowRoot;
+  p._activate("settings");
+  const slider = root.querySelector('[data-confidence="conversation"]');
+  changeField(w, slider, "0.78", "input");
+  p._settings.conversation_entries[0].min_confidence = .9;
+  p._render();
+  const updates = [];
+  p._call = async msg => {
+    updates.push(msg);
+    return { saved: true, values: { min_confidence: .78 } };
+  };
+  w.confirm = () => false;
+  const save = () => root.querySelector('[data-save-conversation="conversation"]').onclick();
+  await save();
+  assert.equal(updates.length, 0);
+  assert.equal(slider.value, "0.78");
+  w.confirm = () => true;
+  await save();
+  assert.equal(updates[0].expected.min_confidence, .9);
+  assert.equal(updates[0].min_confidence, .78);
+  assert.equal(updates[0].conversation_entity, undefined);
+  assert.equal(p._calibration, null);
+});
+
+test("the test page separates source, recognition and identity and hides single-voice margin", t => {
+  const { p } = setup(t);
+  p._panelSection = "recognition";
+  const result = p._status.live_test_result = {
+    session_id: "one", source_confirmed: false, satellite_id: null, accepted: true,
+    user_id: "alice", candidate_user_id: "alice", margin: null, all_scores: { alice: .54 }, similarity: .54,
+    backend_thresholds: { min_similarity: .55, min_margin: .05 }, added_latency_seconds: .012, recognition_seconds: .104,
+    conversation_checked: false, expected_user_id: "alice",
+  };
+  p._render();
+  const content = () => p.shadowRoot.getElementById("liveResult").textContent;
+  assert.match(content(), /Source not confirmed/);
+  p._status.live_test_active = { session_id: "one" };
+  p._render();
+  assert.match(content(), /Waiting for source confirmation/);
+  assert.doesNotMatch(content(), /Alice/);
+  Object.assign(result, { source_confirmed: true, satellite_id: "assist_satellite.kitchen", accepted: false,
+    conversation_checked: true, signed_in_context: true });
+  p._render();
+  assert.match(content(), /kept the signed-in user/);
+  assert.match(content(), /12 ms added to Assist/);
+  assert.match(content(), /104 ms recognition, mostly during transcription/);
+  assert.match(content(), /Below minimum 0.550/);
+  assert.doesNotMatch(content(), /Lead over runner/);
+  Object.assign(result, { margin: .01, all_scores: { alice: .54, bob: .53 } });
+  p._render();
+  assert.match(content(), /Lead over runner-up/);
+  assert.match(content(), /Below minimum 0.050/);
+});
+
+test("the fifth distinct take unlocks training and an expired queued copy can be removed alone", async t => {
+  const { p, w } = setup(t);
+  const s = p._status;
+  s.staged.alice = [0, 1, 2, 3, 5];
+  s.duplicate_drafts = { alice: [2] };
+  p._render();
+  const root = p.shadowRoot;
+  assert.equal(root.getElementById("commitBtn").disabled, true);
+  assert.match(root.textContent, /Duplicate audio on phrase 3/);
+  s.duplicate_drafts = {};
+  s.promoted_samples = [{ user: "alice", decision_id: "a", reason: "expired" }, { user: "alice", decision_id: "b", reason: null }];
+  s.promotion_previews = { alice: { count: 2, confirmation: "both" } };
+  p._render();
+  assert.equal(root.getElementById("commitBtn").disabled, true);
+  assert.match(root.textContent, /Review label expired/);
+  const sent = [];
+  p._call = async msg => { sent.push(msg); return { discarded: true, count: 1 }; };
+  p._refresh = async () => {
+    s.promoted_samples = s.promoted_samples.filter(row => row.decision_id === "b");
+    s.promotion_previews.alice = { count: 1, confirmation: "only-b" };
+  };
+  w.confirm = () => true;
+  await root.querySelector('[data-discard-clip="a"]').onclick();
+  assert.deepEqual({ ...sent[0] }, {
+    type: "speaker_recognition/discard_promoted_samples", user_id: "alice", confirm: true, decision_id: "a",
+  });
+  assert.equal(root.getElementById("commitBtn").disabled, false);
+  await root.getElementById("commitBtn").onclick();
+  assert.equal(sent[1].promotion_confirmation, "only-b");
+});
+
+test("local cleanup sends the displayed impact and its snapshot token", async t => {
+  const { p, w } = setup(t);
+  const counts = { decisions: 26, clips: 2, drafts: 4, queued: 1, comparisons: 0 };
+  Object.assign(p._settings, { local_data: counts, local_data_confirmation: "exact-preview" });
+  p._activate("settings");
+  let question, sent;
+  w.confirm = message => { question = message; return true; };
+  p._call = async msg => { sent = msg; return { deleted: true }; };
+  await p._deleteLocalData();
+  assert.match(question, /26 decisions, 2 review clips, 4 drafts/);
+  assert.equal(sent.confirmation, "exact-preview");
+  assert.deepEqual(sent.expected_counts, counts);
+});
+
+test("the optional panel binds labels to the displayed trial and does not interfere with Test", async t => {
+  const { p, w } = setup(t, true);
+  const root = p.shadowRoot;
+  const engine = { candidate_user_id: "alice", similarity: .84 };
+  p._comparison = {
+    running: true, shadow_status: { ready: true, configured_users: ["alice", "bob"] },
+    pending: { trial_id: "take-1", authoritative: engine, shadow: engine },
+  };
+  p._activate("evaluation");
+  const save = root.getElementById("evaluationSaveGroundTruthBtn");
+  assert.ok(save.disabled);
+  changeField(w, root.getElementById("evaluationGroundTruthSelect"), "bob");
+  assert.ok(!save.disabled);
+  const sent = [];
+  p._hass = { states: {} };
+  p._call = async msg => {
+    sent.push(msg);
+    return { ...p._comparison, pending: { ...p._comparison.pending, trial_id: "take-2" } };
+  };
+  save.click();
+  await tick();
+  assert.equal(sent[0].trial_id, "take-1");
+  assert.equal(sent[0].actual_user_id, "bob");
+  assert.equal(root.getElementById("evaluationGroundTruthSelect").value, "");
+  root.getElementById("evaluationDiscardBtn").click();
+  await tick();
+  assert.equal(sent[1].trial_id, "take-2");
+  p._status.live_test_result = { session_id: "test", source_confirmed: true, utterance_sequence: 4 };
+  p._activate("recognition");
+  assert.ok(root.getElementById("compareAudio"));
+});
+
+test("guest counts exclude wrong residents and terminal tests do not promise more results", t => {
+  const { p } = setup(t);
+  twoProxies(p);
+  const analysis = p._calibration.conversation_entries[0].analysis;
+  analysis.current_metrics = { false_accepts: 3, guest_false_accepts: 1, wrong_speaker: 2, missed_speakers: 3 };
+  p._activate("calibration");
+  assert.match(p.shadowRoot.getElementById("identityCalibration").textContent, /2 wrong person · 1 guests accepted/);
+  const result = p._status.live_test_result = { source_confirmed: true, conversation_checked: false, session_id: "test" };
+  p._activate("recognition");
+  const content = () => p.shadowRoot.getElementById("liveResult").textContent;
+  assert.match(content(), /No Conversation result/);
+  p._status.live_test_active = { session_id: "test" };
+  p._render();
+  assert.match(content(), /Waiting for the Conversation proxy/);
+  result.recognition_reason = "provider_failure";
+  p._render();
+  assert.doesNotMatch(content(), /Waiting for the Conversation proxy/);
+  assert.match(content(), /Transcription failed/);
+});
+
+test("cleanup success keeps recording off when follow-up reads fail", async t => {
+  const { p, w } = setup(t);
+  const old = { enabled: true, max_days: 0, max_clips: 10, retained: 1 };
+  p._settings.review_audio = old;
+  p._activate("settings");
+  p._hass = { states: {} };
+  w.confirm = () => true;
+  const writes = [];
+  let deletions = 0;
+  p._status.live_test_result = { session_id: "old" };
+  p._status.inactive_drafts = [{ id: "inactive", count: 2 }];
+  p._status.promotion_previews = { alice: { confirmation: "old" } };
+  p._comparison = { pending: { trial_id: "old" } };
+  p._call = async msg => {
+    if (msg.type.endsWith("/delete_local_data")) { deletions++; return { deleted: true }; }
+    if (msg.type.endsWith("/configure_review_audio")) {
+      writes.push(msg);
+      return { ...old, enabled: false, retained: 0, removed: 0 };
+    }
+    throw new Error("offline");
+  };
+  await p._deleteLocalData();
+  assert.equal(p.shadowRoot.getElementById("keepReviewAudio").checked, false);
+  assert.equal(p.shadowRoot.getElementById("deleteLocalData").disabled, true);
+  assert.equal(p._stagedIndexes().length, 0);
+  assert.equal(p._status.inactive_drafts.length, 0);
+  assert.equal(p._status.promotion_previews.alice, undefined);
+  assert.equal(p._status.live_test_result, null);
+  assert.equal(p._comparison, null);
+  await p._deleteLocalData();
+  assert.equal(deletions, 1);
+  await p._saveReviewPrivacy(false);
+  assert.equal(writes[0].enabled, false);
+  assert.equal(writes[0].expected.enabled, false);
+});
+
+test("remote opt-out revokes all players and invalidates late audio", async t => {
+  const { p } = setup(t);
+  p._status.live_test_result = { utterance_sequence: 4, source_confirmed: true };
+  p._activate("recognition");
+  p._call = async () => comparisonClip;
+  await p._loadEnhancementPreview(4);
+  const players = [...p.shadowRoot.querySelectorAll(".audioCompare audio")];
+  assert.equal(players.length, 2);
+  p._reviewAudioUrls.set("old", "blob:old");
+  p._hass = { states: {} };
+  p._history = { decisions: [{ decision_id: "old", has_audio: true }] };
+  p._call = async () => ({ ...p._settings, review_audio: { enabled: false, retained: 0 } });
+  await p._refreshSettings();
+  assert.equal(p._reviewAudioUrls.size, 0);
+  assert.equal(p._history.decisions[0].has_audio, false);
+  assert.ok(players.every(player => !player.hasAttribute("src")));
+  assert.equal(p._enhancementPreview, null);
+  assert.equal(p.shadowRoot.getElementById("compareAudio"), null);
+});
+
+test("review dismissal releases local playback even on a storage error", async t => {
+  const { p, w } = setup(t);
+  w.confirm = () => true;
+  p._history = { decisions: [{ decision_id: "old", has_audio: true }] };
+  p._reviewAudioUrls.set("old", "blob:old");
+  p._activate("calibration");
+  const audio = p.shadowRoot.querySelector("[data-review-audio]");
+  p._call = async () => { throw { code: "save_failed", message: "Disk full" }; };
+  await p._dismissReview("old");
+  assert.equal(p._reviewAudioUrls.size, 0);
+  assert.equal(audio.hasAttribute("src"), false);
+  assert.match(p._historyMessage, /Disk full/);
+});
+
+test("language changes translate panel copy without reparsing names or translating recordings", t => {
+  const { p } = setup(t);
+  const root = p.shadowRoot;
+  const name = "Alice & {n} <img id=unsafe>";
+  p._status.users[0].name = name;
+  p._status.phrases[0] = "Say this exact sentence.";
+  p._hass = { language: "de-AT", states: {} };
+  p._render();
+  assert.equal(root.querySelector("h1").textContent, "Sprecherkennung");
+  assert.deepEqual([...root.querySelectorAll('[role="tab"]')].map(tab => tab.textContent.trim()),
+    ["Stimmen", "Prüfen", "Test", "Optionen"]);
+  assert.ok(root.textContent.includes(name));
+  assert.equal(root.querySelector("#unsafe"), null);
+  assert.ok(root.textContent.includes(p._status.phrases[0]));
+  assert.equal(p._t("Phrase {n} saved as a draft.", { n: 3 }), "Satz 3 als Entwurf gespeichert.");
+  assert.equal(p._t("Fallback {name}", { name }), "Fallback " + name);
+  p.hass = { language: "fr", states: {} };
+  assert.equal(root.querySelector("h1").textContent, "Speaker Recognition");
+  assert.equal(root.getElementById("tab-settings").textContent.trim(), "Settings");
+});
+
+test("refresh distinguishes a local replacement, a remote replacement and a new full draft", async t => {
+  const { p } = setup(t);
+  const old = { ...p._status, staged: {}, replacement_drafts: {}, draft_confirmations: { alice: "empty" } };
+  let incoming = old;
+  p._status = old;
+  p._hass = { states: {} };
+  p._profileHealth = { profiles: [] };
+  p._call = async () => incoming;
+  p._replaceRecording(2);
+  const take = new Uint8Array([5, 6]);
+  p._lastWav = take;
+  await p._refresh(true);
+  assert.equal(p._replacementIndex, 2);
+  assert.equal(p._lastWav, take);
+  incoming = { ...old, staged: { alice: [0] }, replacement_drafts: { alice: 4 } };
+  await p._refresh(true);
+  assert.equal(p._replacementIndex, 4);
+  assert.equal(p._lastWav, null);
+  incoming = old;
+  await p._refresh(true);
+  assert.equal(p._replacementIndex, null);
+  p._replaceRecording(1);
+  incoming = { ...old, staged: { alice: [0, 1] } };
+  await p._refresh(true);
+  assert.equal(p._replacementIndex, null);
+  assert.equal(p._sampleIndex, 2);
+});
+
+test("capture, training and discard are bound to the displayed person's exact draft", async t => {
+  const { p, w } = setup(t);
+  const sent = [];
+  p._status.draft_confirmations = { alice: "alice-1", inactive: "inactive-1" };
+  p._status.inactive_drafts = [{ id: "inactive", count: 2, name: "Former resident" }];
+  let refreshes = 0;
+  p._refresh = async () => { refreshes++; };
+  p._call = async msg => {
+    sent.push(msg);
+    if (msg.type.endsWith("/stage_sample")) return {};
+    throw { code: "profile_changed", message: "Recordings changed." };
+  };
+  await p._importWav({ size: 2, arrayBuffer: async () => new ArrayBuffer(2) });
+  assert.equal(p.shadowRoot.querySelector(".wave"), null);
+  p._status.draft_confirmations.alice = "alice-2";
+  w.confirm = () => false;
+  await p._useRecording();
+  assert.equal(sent.length, 0);
+  assert.equal(p._lastWav.length, 2);
+  w.confirm = () => true;
+  await p._useRecording();
+  p._satelliteId = "assist_satellite.study";
+  await p._startSatellite();
+  await p._commitEnrollment();
+  await p._discardStagedEnrollment("inactive");
+  assert.deepEqual(sent.map(msg => msg.draft_confirmation), ["alice-2", "alice-2", "alice-2", "inactive-1"]);
+  assert.equal(refreshes, 4);
+  assert.equal(p._messageTone, "warning");
+});
+
+test("privacy uses the original edit baseline and asks before replacing stricter limits", async t => {
+  const { p, w } = setup(t);
+  const old = { enabled: false, max_days: 0, max_clips: 10, retained: 0 };
+  p._settings.review_audio = old;
+  p._activate("settings");
+  const root = p.shadowRoot;
+  changeField(w, root.getElementById("reviewDays"), "120", "input");
+  root.getElementById("keepReviewAudio").click();
+  p._syncRetention({ ...old, max_days: 1, max_clips: 3 });
+  p._render();
+  assert.equal(root.getElementById("keepReviewAudio").checked, true);
+  assert.equal(root.getElementById("reviewLimit").value, "3");
+  const sent = [];
+  p._call = async msg => { sent.push(msg); return { ...old, ...msg, removed: 0 }; };
+  let question;
+  w.confirm = message => { question = message; return false; };
+  await p._saveReviewPrivacy(false);
+  assert.equal(sent.length, 0);
+  assert.match(question, /changed since/);
+  w.confirm = () => true;
+  await p._saveReviewPrivacy(false);
+  assert.equal(sent[0].enabled, true);
+  assert.equal(sent[0].max_days, 120);
+  assert.equal(sent[0].max_clips, 3);
+  assert.equal(sent[0].expected.max_days, 1);
+  assert.equal(sent[0].expected.enabled, false);
+  p._syncRetention(old);
+  p._render();
+  assert.equal(root.getElementById("keepReviewAudio").checked, false);
+});
+
+test("each live session owns its disclosures and explains signed-in context and tied scores", t => {
+  const { p } = setup(t);
+  p._status.backend_profiles = ["alice", "bob"];
+  p._settings.stt_entries = [{ entry_id: "stt" }];
+  p._status.satellites = [{ entity_id: "assist_satellite.study", available: true }];
+  p._status.live_test_result = {
+    session_id: "first", conversation_checked: true, source_confirmed: true,
+    signed_in_context: true, accepted: false, similarity: .9, margin: 0,
+    all_scores: { alice: .9, bob: .9 }, confidence: .9, threshold: .55,
+    backend_thresholds: { min_similarity: .55, min_margin: 0 },
+  };
+  p._activate("recognition");
+  const root = p.shadowRoot;
+  const details = () => root.querySelector("#liveResult .decisionDiagnostics");
+  assert.match(root.getElementById("setupReadiness").textContent, /Both proxies responded/);
+  assert.match(details().textContent, /Tied scores/);
+  assert.doesNotMatch(details().textContent, /Assist identity/);
+  details().open = true;
+  p._render();
+  assert.ok(details().open);
+  p._status.live_test_result.session_id = "second";
+  p._render();
+  assert.equal(details().open, false);
+});
+
+test("late audio polling cannot end a newer test while its first request is in flight", async t => {
+  const { p, w } = setup(t);
+  const old = { session_id: "old", conversation_checked: true, source_confirmed: true };
+  p._liveSatelliteId = "assist_satellite.study";
+  p._status.live_test_result = old;
+  p._liveTestSessionId = "old";
+  p._activate("recognition");
+  let poll, start, release;
+  w.setTimeout = cb => { poll = cb; return 123; };
+  p._refresh = () => new Promise(resolve => { release = resolve; });
+  p._pollForLiveTest("old");
+  const late = poll();
+  p._call = () => new Promise(resolve => { start = resolve; });
+  const pending = p._startLiveTest();
+  p._status.live_test_result = old;
+  release();
+  await late;
+  assert.equal(p._liveBusy, true);
+  assert.equal(p.shadowRoot.getElementById("liveResult"), null);
+  start({ session_id: "new" });
+  await pending;
+  assert.equal(p._liveTestSessionId, "new");
+  assert.equal(p._liveBusy, true);
+});
+
+test("optional evaluation can recover an initial failure and stop a degraded session", async t => {
+  const { p } = setup(t, true);
+  p._hass = { states: {} };
+  p._call = async () => { throw new Error("Status offline"); };
+  p._activate("evaluation");
+  await tick();
+  const root = p.shadowRoot;
+  assert.match(root.getElementById("modelComparisonCard").textContent, /Status offline/);
+  p._call = async () => ({ running: true, shadow_status: { ready: false } });
+  await root.getElementById("refreshComparisonBtn").onclick();
+  const stop = root.getElementById("evaluationStartStopBtn");
+  assert.equal(stop.textContent, "Stop testing");
+  assert.equal(stop.disabled, false);
+});
+
+test("testing an unsaved take calls recognition without changing the draft", async t => {
+  const { p } = setup(t);
+  const bytes = p._lastWav = new Uint8Array([0, 1, 2]);
+  const calls = [];
+  p._call = async request => {
+    calls.push(request);
+    return { available: true, accepted: true, candidate_user_id: "bob" };
+  };
+  p._render();
+  const button = p.shadowRoot.getElementById("testBtn");
+  assert.match(button.textContent, /Test against active voices/);
+  button.click();
+  await tick();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].type, "speaker_recognition/test_sample");
+  assert.equal(calls[0].wav_base64, "AAEC");
+  assert.match(p.shadowRoot.getElementById("voiceNotice").textContent, /Recognised as Bob/);
+  assert.deepEqual(p._status.staged.alice, [0, 1, 2, 4]);
+  assert.equal(p._lastWav, bytes);
+});
+
+test("whisper detection follows the verified source even if the speaker is unknown", t => {
+  const { p } = setup(t);
+  const result = p._status.live_test_result = {
+    session_id: "whisper", source_confirmed: false, accepted: false, whisper_pending: true,
+  };
+  p._activate("recognition");
+  const section = () => p.shadowRoot.querySelector('#liveResult [data-key="whisper"]');
+  assert.equal(section(), null);
+  result.source_confirmed = true;
+  p._render();
+  assert.match(section().textContent, /Analysis pending/);
+  section().open = true;
+  Object.assign(result, {
+    whisper_pending: false, whisper_available: true, whispering: true, whisper_score: .81,
+    whisper_diagnostics: { voicing_score: .12, spectral_centroid_hz: 1875 },
+  });
+  p._render();
+  assert.ok(section().open);
+  assert.match(section().querySelector("summary").textContent, /Whisper detection · Yes/);
+  assert.match(section().textContent, /1875 Hz/);
+  result.whispering = false;
+  p._render();
+  assert.match(section().querySelector("summary").textContent, /Whisper detection · No/);
+  result.whisper_available = false;
+  p._render();
+  assert.match(section().querySelector("summary").textContent, /Unavailable/);
+  assert.doesNotMatch(section().textContent, /1875 Hz/);
+});
+
+test("a private profile test never stages or promotes a recording and rejects stale results", async t => {
+  const { p } = setup(t);
+  p._status.staged = {};
+  p._status.profile_signature = "v1";
+  p._render();
+  const el = id => p.shadowRoot.getElementById(id);
+  el("openRecordingTest").click();
+  assert.ok(el("chooseFile"));
+  assert.equal(el("satelliteBtn"), null);
+  const bytes = new Uint8Array([0, 1, 2]);
+  await p._importWav({ size: bytes.length, arrayBuffer: async () => bytes.buffer });
+  assert.equal(el("useBtn"), null);
+  assert.equal(el("commitBtn"), null);
+  assert.equal(el("newDraftBtn"), null);
+  const calls = [];
+  let result = { available: false, recognition_reason: "queue_busy" };
+  p._call = async request => { calls.push(request.type); return result; };
+  await p._useRecording();
+  await p._commitEnrollment();
+  await p._startSatellite();
+  assert.deepEqual(calls, []);
+  el("testBtn").click();
+  await tick();
+  assert.match(el("voiceNotice").textContent, /Recognition busy/);
+  result = { available: true, accepted: true, user_id: "bob", similarity: .84, profile_signature: "v1" };
+  await p._testProfile();
+  assert.match(el("voiceNotice").textContent, /Matched Bob instead of Alice/);
+  assert.ok(el("voiceTask").querySelector(".decisionDiagnostics"));
+  const stale = p._testProfile();
+  p._status.profile_signature = "v2";
+  await stale;
+  assert.match(el("voiceNotice").textContent, /active voices changed/);
+  assert.equal(el("voiceTask").querySelector(".decisionDiagnostics"), null);
+  el("endRecordingTest").click();
+  assert.equal(p._lastWav, null);
+  assert.deepEqual(calls, Array(3).fill("speaker_recognition/test_sample"));
+  assert.deepEqual(p._status.staged, {});
+  assert.ok(el("openRecordingTest"));
+});
+
+test("Settings and the live result preserve heading navigation and polite updates", t => {
+  const { p } = setup(t);
+  p._activate("settings");
+  const headings = [...p.shadowRoot.querySelectorAll("h1, h2, h3")];
+  assert.deepEqual(headings.slice(0, 3).map(el => el.tagName), ["H1", "H2", "H3"]);
+  assert.equal(headings[1].textContent, "Settings");
+  p._status.live_test_result = { session_id: "one", source_confirmed: true, accepted: false };
+  p._activate("recognition");
+  const title = p.shadowRoot.querySelector("#liveResult h2");
+  assert.equal(title.getAttribute("role"), null);
+  assert.equal(title.getAttribute("aria-live"), "polite");
+  assert.equal(title.getAttribute("aria-atomic"), "true");
+  p._status.live_test_result.accepted = true;
+  p._status.live_test_result.user_id = "alice";
+  p._render();
+  assert.equal(p.shadowRoot.querySelector("#liveResult h2"), title);
+  assert.match(title.textContent, /Matched Alice/);
 });

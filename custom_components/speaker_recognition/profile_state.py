@@ -179,6 +179,7 @@ class ProfileState:
             "supersedes": prior.get("id"),
             "expected_revision": revision,
             "required_sample": change.get("required_sample"),
+            **({"required_samples": change["required_samples"]} if change.get("required_samples") else {}),
         }
         self.pending[user] = item
         return item
@@ -235,6 +236,7 @@ class ProfileState:
             "operation_id": item["id"],
             "expected_revision": item["expected_revision"],
             "required_sample": item["required_sample"],
+            **({"required_samples": item["required_samples"]} if item.get("required_samples") else {}),
         }
 
 

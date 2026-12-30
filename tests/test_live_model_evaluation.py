@@ -23,6 +23,7 @@ def _analysis_module():
 def _engine(engine_id: str, score: float, *, backend: float = 0.1) -> dict:
     return {
         "engine_id": engine_id,
+        "profile_signature": "revision1",
         "candidate_user_id": "alice",
         "similarity": score,
         "margin": None,
@@ -39,11 +40,13 @@ def test_live_analysis_uses_explicit_unknown_ground_truth() -> None:
     module = _analysis_module()
     records = [
         {
+            "trial_id": "first",
             "actual_user_id": "alice",
             "authoritative": _engine("resemblyzer", 0.80),
             "shadow": _engine("ecapa_tdnn", 0.80),
         },
         {
+            "trial_id": "second",
             "actual_user_id": None,
             "authoritative": _engine("resemblyzer", 0.80),
             "shadow": _engine("ecapa_tdnn", 0.20),
@@ -67,6 +70,7 @@ def test_live_analysis_has_no_minimum_trial_gate() -> None:
     result = module.analyze_live_evaluation(
         [
             {
+                "trial_id": "only",
                 "actual_user_id": "alice",
                 "authoritative": _engine("resemblyzer", 0.70),
                 "shadow": _engine("ecapa_tdnn", 0.60),
@@ -77,6 +81,25 @@ def test_live_analysis_has_no_minimum_trial_gate() -> None:
     assert result["trial_count"] == 1
     assert result["authoritative"] is not None
     assert result["shadow"] is not None
+
+
+def test_paired_grid_matches_exhaustive_search_with_ties_guests_and_negative_scores():
+    module = _analysis_module()
+    trials = [
+        module._Trial(actual, {"a": a, "b": b}, 0, 0, 0, False)
+        for actual, a, b in (
+            ("a", .70, .44), ("b", .41, .83), (None, .70, .68),
+            ("a", .2, .5), (None, .53, .53), ("a", -.2, -.4),
+        )
+    ]
+    exhaustive = min(
+        (module._evaluate("engine", trials, s / 100, m / 100)
+         for s in range(101) for m in range(51)),
+        key=lambda result: (result["score"], -result["correct"],
+                            -result["similarity_threshold"], -result["margin_threshold"]),
+    )
+    optimized = module._best("engine", trials)
+    assert {key: optimized[key] for key in exhaustive} == exhaustive
 
 
 def test_live_evaluation_timestamps_active_call_then_scores_shadow_after_assist() -> None:

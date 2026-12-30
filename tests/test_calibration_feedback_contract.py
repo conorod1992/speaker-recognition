@@ -1,5 +1,6 @@
 """Contract coverage for calibration telemetry, review and feedback."""
 
+import ast
 from pathlib import Path
 
 ROOT = Path(__file__).parents[1] / "custom_components" / "speaker_recognition"
@@ -8,9 +9,10 @@ ROOT = Path(__file__).parents[1] / "custom_components" / "speaker_recognition"
 def test_history_is_bounded_persistent_and_privacy_preserving() -> None:
     """Decision metadata stays small and never embeds spoken content."""
     source = (ROOT / "telemetry.py").read_text(encoding="utf-8")
-    record_schema = source.split("class DecisionRecord:", 1)[1].split(
-        "class DecisionHistory:", 1
-    )[0]
+    record = next(node for node in ast.parse(source).body
+                  if isinstance(node, ast.ClassDef) and node.name == "DecisionRecord")
+    record_schema = {node.target.id for node in record.body
+                     if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)}
 
     assert "_MAX_DECISIONS = 200" in source
     assert "async_delay_save" in source
@@ -20,10 +22,8 @@ def test_history_is_bounded_persistent_and_privacy_preserving() -> None:
     assert "satellite_id" in record_schema
     assert "utterance_sequence" in record_schema
     assert "stt_entity_id" in record_schema
-    assert "transcript:" not in record_schema
-    assert "text:" not in record_schema
-    assert "audio_data:" not in record_schema
-    assert "pcm_audio:" not in record_schema
+    assert "signed_in_context" in record_schema
+    assert record_schema.isdisjoint({"transcript", "text", "audio_data", "pcm_audio"})
 
 
 def test_stt_turns_are_recorded_without_requiring_conversation_proxy() -> None:
@@ -46,7 +46,10 @@ def test_enrollment_turns_are_excluded_from_stt_calibration_history() -> None:
 
     stt = (ROOT / "stt.py").read_text(encoding="utf-8")
     assert "session.awaiting_conversation" in enrollment_source
-    assert stt.index("set_correlated_recognition(correlated, turn)\n            return result") < stt.index("self.hass.bus.async_fire(")
+    prompt = stt.rsplit("if enrollment_turn_claimed:", 1)[1].split("if live_test_claimed:", 1)[0]
+    assert "set_correlated_recognition(correlated, turn)" in prompt
+    assert "return result" in prompt
+    assert "self.hass.bus.async_fire(" not in prompt
     assert '"calibration_excluded_utterances"' in init_source
     assert "excluded.discard(sequence)" in init_source
     assert "history.record_event" in init_source
@@ -74,30 +77,15 @@ def test_legacy_feedback_api_remains_registered_for_compatibility() -> None:
     assert 'f"{DOMAIN}/decision_feedback"' in source
 
 
-def test_frontend_uses_compact_playable_review_workflow() -> None:
-    """Calibration defaults to a ten-item listen-and-label review surface."""
-    source = (ROOT / "www" / "speaker-recognition-panel.js").read_text(
-        encoding="utf-8"
-    )
-    calibration = (
-        ROOT / "www" / "speaker-recognition-calibration-panel.js"
-    ).read_text(encoding="utf-8")
-
-    # The inherited legacy surface remains available while the calibration subclass
-    # replaces its data source and interaction model with the bounded review API.
-    assert "Recognition calibration" in source
-    assert "speaker_recognition/decision_feedback" in source
-    assert 'type: "speaker_recognition/review_decisions"' in calibration
-    assert 'type: "speaker_recognition/decision_audio"' in calibration
-    assert 'type: "speaker_recognition/review_feedback"' in calibration
-    assert "Review the latest recognition results" in calibration
-    assert "▶ Play recording" in calibration
-    assert "<summary>Technical details</summary>" in calibration
-    assert "_renderFeedbackActions" in calibration
-    assert "Correctly unknown" in source
-    assert "Someone not enrolled" in source
-    assert 'data-review-ignore=' in source
-    assert "Recognition result ignored." in calibration
+def test_frontend_uses_paged_review_api_instead_of_legacy_history() -> None:
+    base = (ROOT / "www" / "speaker-recognition-panel.js").read_text(encoding="utf-8")
+    review = (ROOT / "www" / "speaker-recognition-calibration-panel.js").read_text(encoding="utf-8")
+    assert "speaker_recognition/decision_feedback" not in base
+    assert "speaker_recognition/decision_history" not in base
+    for route in ("review_decisions", "decision_audio", "review_feedback", "review_undo_feedback"):
+        assert f'speaker_recognition/{route}"' in review
+    assert "next_cursor" in review
+    assert "pending_count" in review
 
 
 def test_changed_ha_modules_compile() -> None:

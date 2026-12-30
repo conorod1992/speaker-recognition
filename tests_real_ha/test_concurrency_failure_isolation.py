@@ -178,7 +178,7 @@ class MarkerRecognition:
         self.fail_marker = fail_marker
 
     async def async_recognize(
-        self, audio_data: bytes, sample_rate: int = 16000
+        self, audio_data: bytes, sample_rate: int = 16000, *, diagnostics=None, utterance_sequence=None
     ) -> RecognitionResult | None:
         del sample_rate
         await asyncio.sleep(0)
@@ -393,8 +393,11 @@ async def test_satellite_enrollment_on_early_return(
 
     assert result.result == state
     correlated = take_correlated_recognition()
-    assert correlated is not None
-    assert correlated.user_id is None
+    if state == stt.SpeechResultState.SUCCESS:
+        assert correlated is not None
+        assert correlated.user_id is None
+    else:
+        assert correlated is None
     assert (session in enrollment.completed_satellite_capture_ids(hass)) is captured
     staged = enrollment.staged_samples(hass, alice.id)
     if not captured:

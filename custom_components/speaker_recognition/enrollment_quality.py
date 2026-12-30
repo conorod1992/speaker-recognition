@@ -7,7 +7,7 @@ import base64
 
 from .audio import decode_persisted_training_wav, read_bounded_wav
 from .const import DOMAIN
-from .enrollment import _managed_media_path
+from .enrollment import ENROLLMENT_PHRASES, _managed_media_path
 from .recognition import duplicate_positions
 
 
@@ -18,8 +18,11 @@ def _snapshot(hass, user_id):
     phrases = tuple(
         (index, item["media_content_id"]) for index, item in sorted(staged.items())
     )
+    if staged.get(0, {}).get("replacement"):
+        # A single replacement never includes the pending appends.
+        return phrases
     promoted = tuple(
-        (6 + index, item["media_content_id"])
+        (len(ENROLLMENT_PHRASES) + index, item["media_content_id"])
         for index, item in enumerate(pending_promotions(hass, user_id))
     )
     return phrases + promoted
@@ -45,7 +48,9 @@ def schedule_quality_analysis(hass, user_id):
     quality[user_id] = {"state": "analyzing"}
     tasks = data.setdefault("enrollment_quality_tasks", {})
     if user_id not in tasks or tasks[user_id].done():
-        tasks[user_id] = hass.async_create_task(_analyze(hass, runtime, user_id))
+        # Publish the owner before even an immediately completing backend
+        # can trigger a second capture for the same draft.
+        tasks[user_id] = hass.async_create_task(_analyze(hass, runtime, user_id), eager_start=False)
 
 
 def _quality_audio(hass, media_id):

@@ -2,9 +2,11 @@
 
 from array import array
 import asyncio
+import hashlib
 import importlib.util
 import math
 from pathlib import Path
+import struct
 import sys
 
 
@@ -114,3 +116,32 @@ def test_pcm_filter_runs_off_loop_preserving_order_and_tail(monkeypatch):
 
     assert asyncio.run(collect()) == output
     assert threads and get_ident() not in threads
+
+
+def test_pcm_filter_preserves_legacy_bytes_across_chunking_and_channels():
+    # Golden PCM16 output from the original filter, including clipping, gain
+    # changes, an incomplete trailing frame and independent channel histories.
+    pcm = struct.pack("<8h", -32768, 32767, 11033, -9876, -32768, -101, 4317, 0) * 1900 + b"X"
+    for channels, digest in (
+        (1, "b0ac31b28b48aa897683566ac621000551b5ad297fcc4f3638cc52029c61d6e3"),
+        (2, "8c4decd29904266545bb8a592a2e0e7e92182bf4fdbdae9a78b5f399c199ce03"),
+    ):
+        for size in (317, 1280, len(pcm)):
+            dsp = StreamingBasicDSP(16000, channels)
+            output = b"".join(dsp.process(pcm[i:i+size]) for i in range(0, len(pcm), size))
+            output += dsp.flush()
+            assert hashlib.sha256(output).hexdigest() == digest
+            assert dsp.flush() == b""
+
+
+def test_pcm_cannot_switch_to_wav_passthrough_midstream():
+    chunks = [b"a" * 640, b"RIFF1234WAVE" + b"z" * 645]
+
+    async def source():
+        for data in chunks:
+            yield data
+
+    async def collect():
+        return b"".join([part async for part in async_enhance_stt_stream(source(), 16000, 1)])
+
+    assert asyncio.run(collect()) == _process_in_chunks(b"".join(chunks))

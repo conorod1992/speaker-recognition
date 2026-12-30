@@ -1,7 +1,15 @@
 {
   "name": "speaker-recognition-frontend-tests",
   "private": true,
-  "scripts": { "test": "node --test tests_frontend/*.test.cjs" },
-  "devDependencies": { "jsdom": "30.1.3" },
-  "engines": { "node": ">=24.15.0" }
+  "scripts": {
+    "test": "node --test tests_frontend/*.test.cjs",
+    "test:browser": "node --test tests_frontend/browser.cjs"
+  },
+  "devDependencies": {
+    "jsdom": "30.1.3",
+    "playwright-core": "1.63.0"
+  },
+  "engines": {
+    "node": ">=24.15.0"
+  }
 }

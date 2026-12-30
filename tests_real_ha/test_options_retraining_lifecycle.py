@@ -219,6 +219,7 @@ async def _complete_five_sample_enrollment(
         ),
     ):
         for index in range(5):
+            _write_wav(wav_path, frames=16000 + index)
             user_input: dict[str, Any] = {
                 CONF_SAMPLE: _media_item(f"{prefix}-{index}.wav")
             }

@@ -1,6 +1,6 @@
 """Data models for speaker recognition."""
 
-from typing import Optional
+from typing import Annotated, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -8,6 +8,7 @@ from speaker_recognition.const import (
     DEFAULT_ACCESS_LOG,
     DEFAULT_ALLOW_INSECURE_REMOTE,
     DEFAULT_API_TOKEN,
+    DEFAULT_CPU_THREADS,
     DEFAULT_EMBEDDINGS_DIR,
     DEFAULT_ENGINE_ID,
     DEFAULT_HOST,
@@ -16,6 +17,7 @@ from speaker_recognition.const import (
     DEFAULT_PORT,
     DEFAULT_SHADOW_ENGINE,
     MAX_AUDIO_BASE64_CHARS,
+    MAX_CPU_THREADS,
     MAX_SAMPLE_RATE,
     MAX_TRAINING_AUDIO_BYTES,
     MAX_TRAINING_SAMPLES,
@@ -41,6 +43,7 @@ class Config(BaseModel):
     port: int = DEFAULT_PORT
     log_level: str = DEFAULT_LOG_LEVEL
     access_log: bool = DEFAULT_ACCESS_LOG
+    cpu_threads: int = Field(default=DEFAULT_CPU_THREADS, strict=True, ge=0, le=MAX_CPU_THREADS)
     embeddings_directory: str = DEFAULT_EMBEDDINGS_DIR
     model_cache_directory: str = DEFAULT_MODEL_CACHE_DIR
     shadow_engine: str = DEFAULT_SHADOW_ENGINE
@@ -87,6 +90,9 @@ class ProfileTransaction(BaseModel):
     operation_id: str = Field(pattern=r"^[a-f0-9]{32}$")
     expected_revision: Optional[str] = Field(..., min_length=1, max_length=128)
     required_sample: Optional[int] = Field(None, strict=True, ge=1, le=MAX_TRAINING_SAMPLES)
+    required_samples: list[Annotated[int, Field(strict=True, ge=1, le=MAX_TRAINING_SAMPLES)]] = Field(
+        default_factory=list, max_length=MAX_TRAINING_SAMPLES,
+    )
 
 
 class TrainingRequest(BaseModel):
@@ -102,6 +108,13 @@ class TrainingRequest(BaseModel):
         description="List of voice samples",
     )
 
+    @property
+    def wire_exclusions(self) -> dict[str, set[str]]:
+        """Preserve old strict transaction payloads and their persisted receipts."""
+        if self.transaction and not self.transaction.required_samples:
+            return {"transaction": {"required_samples"}}
+        return {}
+
     @model_validator(mode="after")
     def validate_total_audio_budget(self) -> "TrainingRequest":
         """Reject requests whose combined decoded audio can exhaust memory."""
@@ -110,6 +123,9 @@ class TrainingRequest(BaseModel):
                 raise ValueError("A versioned transaction requires exactly one speaker")
             if (self.transaction.required_sample or 0) > len(self.voice_samples):
                 raise ValueError("Replacement sample is missing")
+            required = self.transaction.required_samples
+            if len(set(required)) != len(required) or any(i > len(self.voice_samples) for i in required):
+                raise ValueError("Required recordings must have unique, valid positions")
         estimated_bytes = sum(
             (len(sample.audio.audio_data) * 3 + 3) // 4
             for sample in self.voice_samples
@@ -145,6 +161,7 @@ class TrainingResult(BaseModel):
     profile_consistency: dict[str, float] = Field(default_factory=dict)
     outlier_samples: dict[str, list[int]] = Field(default_factory=dict)
     failed_samples: dict[str, list[int]] = Field(default_factory=dict)
+    duplicate_samples: dict[str, list[int]] = Field(default_factory=dict)
     profile_revisions: dict[str, str] = Field(default_factory=dict)
 
 
@@ -153,6 +170,7 @@ class EnrollmentSampleQuality(BaseModel):
 
     sample_index: int
     assessment: str
+    duplicate_of: Optional[int] = None
     outlier: bool = False
     profile_similarity: Optional[float] = None
 
@@ -181,6 +199,7 @@ class ProfileHealth(BaseModel):
     sample_count: int
     internal_consistency: Optional[float] = None
     sample_data_incomplete: bool = False
+    original_sample_numbers: bool = False
     nearest_user_id: Optional[str] = None
     nearest_similarity: Optional[float] = None
     separation: Optional[float] = None
@@ -188,11 +207,19 @@ class ProfileHealth(BaseModel):
     sample_warnings: list[ProfileSampleSeparation] = Field(default_factory=list)
 
 
+class ProfileHealthRequest(BaseModel):
+    """Only compare the exact set of profiles and revisions eligible for this caller."""
+
+    model_config = ConfigDict(extra="forbid")
+    profile_revisions: dict[str, str] = Field(..., max_length=256)
+
+
 class ProfileHealthResult(BaseModel):
     """Fresh diagnostics derived from stored embeddings, with no inference."""
 
     engine_id: str = DEFAULT_ENGINE_ID
     profiles: list[ProfileHealth]
+    profile_revisions: dict[str, str] = Field(default_factory=dict)
 
 
 class ProfileSyncRequest(BaseModel):
@@ -244,6 +271,9 @@ class RecognitionScores(BaseModel):
     similarity: float
     margin: Optional[float] = None
     all_scores: dict[str, float]
+    preprocessing_seconds: Optional[float] = None
+    embedding_seconds: Optional[float] = None
+    scoring_seconds: Optional[float] = None
 
 
 class ShadowRecognitionScores(RecognitionScores):
@@ -261,6 +291,7 @@ class RecognitionResult(RecognitionScores):
     confidence: float
     accepted: bool
     processing_seconds: float = 0.0
+    queue_seconds: Optional[float] = None
 
 
 class DenoiseRequest(BaseModel):
@@ -285,13 +316,18 @@ class HealthResponse(BaseModel):
     acceptance_thresholds: AcceptanceThresholds = AcceptanceThresholds(min_similarity=0.55, min_margin=0.05)
     supports_acceptance_thresholds: bool = True
     profile_protocol: int = 0
+    scoped_diagnostics: bool = False
+    supports_required_samples: bool = False
     profiles_busy: bool = False
+    recognition_requests: int = 0
+    recognition_busy_count: int = 0
     profile_revisions: dict[str, str] = Field(default_factory=dict)
     shadow_profile_revisions: dict[str, str] = Field(default_factory=dict)
     invalid_profile_count: int = 0
     trained: bool = False
     enrolled_users: list[str] = Field(default_factory=list)
     encoder_ready: bool = False
+    cpu_threads: int = DEFAULT_CPU_THREADS
     warmup_seconds: Optional[float] = None
     warmup_error: Optional[str] = None
     engine_id: str = DEFAULT_ENGINE_ID

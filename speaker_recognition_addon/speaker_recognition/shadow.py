@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Optional
 
 from speaker_recognition.const import DEFAULT_SHADOW_ENGINE
-from speaker_recognition.engines import create_engine
+from speaker_recognition.engines import EngineLoadError, create_engine
 from speaker_recognition.models import Config
 from speaker_recognition.recognizer import SpeakerRecognizer
 
@@ -43,8 +43,10 @@ class ShadowRecognitionService:
     def last_error(self) -> Optional[str]:
         return self._last_error
 
-    def clear_error(self) -> None:
-        self._last_error = None
+    def clear_error(self, *, storage_only: bool = False) -> None:
+        """A successful profile deletion says nothing about model availability."""
+        if not storage_only or self._last_error != EngineLoadError.__name__:
+            self._last_error = None
 
     def record_error(self, error: Exception) -> None:
         self._last_error = type(error).__name__
@@ -69,7 +71,19 @@ class ShadowRecognitionService:
             embeddings_directory=str(shadow_directory),
             model_cache_directory=config.model_cache_directory,
         )
-        self._recognizer = SpeakerRecognizer(config=shadow_config, engine=engine)
+        try:
+            self._recognizer = SpeakerRecognizer(config=shadow_config, engine=engine)
+        except (OSError, ValueError, RecursionError) as error:
+            # Never discard a recovery journal just to make the comparison
+            # available. An administrator can repair storage and restart.
+            self._recognizer = None
+            self.record_error(error)
+            _LOGGER.error(
+                "Experimental profile recovery failed (%s). Shadow scoring is "
+                "disabled until the storage issue is resolved and the service restarts.",
+                self._last_error,
+            )
+            return
         self._last_error = None
         _LOGGER.info(
             "Configured experimental shadow engine %s with %d persisted profiles",

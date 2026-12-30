@@ -4,8 +4,68 @@ from __future__ import annotations
 
 import asyncio
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from weakref import ReferenceType, ref
+
+
+RECOGNITION_REASONS = frozenset({
+    "backend_unavailable", "insufficient_speech", "invalid_response", "no_profiles",
+    "post_stt_deadline", "provider_failure", "queue_busy", "request_timeout",
+    "stale_revision", "unsupported_audio",
+})
+
+
+@dataclass
+class RecognitionDiagnostics:
+    """Optional metadata for one call. Never include request text or error bodies."""
+
+    recognition_reason: str | None = None
+    backend_thresholds: dict[str, float] | None = None
+    queue_seconds: float | None = None
+    preprocessing_seconds: float | None = None
+    embedding_seconds: float | None = None
+    scoring_seconds: float | None = None
+
+    @classmethod
+    def from_values(cls, values: dict) -> RecognitionDiagnostics:
+        """Only copy bounded numeric metadata from a service response or bus event."""
+        def seconds(name: str) -> float | None:
+            value = values.get(name)
+            return float(value) if type(value) in (float, int) and 0 <= value < 86400 else None
+
+        thresholds = None
+        limits = values.get("backend_thresholds")
+        if isinstance(limits, dict):
+            minimum, margin = limits.get("min_similarity"), limits.get("min_margin")
+            if (type(minimum) in (float, int) and 0 <= minimum <= 1
+                    and type(margin) in (float, int) and 0 <= margin <= 2):
+                thresholds = {"min_similarity": float(minimum), "min_margin": float(margin)}
+        reason = values.get("recognition_reason")
+        return cls(
+            recognition_reason=reason if isinstance(reason, str) and reason in RECOGNITION_REASONS else None,
+            backend_thresholds=thresholds,
+            queue_seconds=seconds("queue_seconds"),
+            preprocessing_seconds=seconds("preprocessing_seconds"),
+            embedding_seconds=seconds("embedding_seconds"),
+            scoring_seconds=seconds("scoring_seconds"),
+        )
+
+
+@dataclass(frozen=True)
+class EnrollmentTurn:
+    """Keep the capture outcome with its utterance even after the session expires."""
+
+    session_id: str
+    satellite_id: str
+    captured: bool | None  # None until the Conversation source is confirmed.
+    retry_message: str | None = None
+
+    @property
+    def reply(self) -> str:
+        if self.captured:
+            return "Voice sample recorded."
+        return self.retry_message or "Voice sample not saved. Please try recording it again."
 
 
 @dataclass(frozen=True)
@@ -34,8 +94,10 @@ class CorrelatedRecognition:
     timed_out: bool = False
     insufficient_speech: bool = False
     whisper_pending: bool = False
-    enrollment_session_id: str | None = None
+    enrollment: EnrollmentTurn | None = None
     profile_signature: str | None = None
+    diagnostics: RecognitionDiagnostics = field(default_factory=RecognitionDiagnostics)
+    created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
     @property
     def recognition_status(self) -> str:
@@ -58,7 +120,23 @@ class AssistTurn:
     decision: CorrelatedRecognition | None = None
 
 
-_current_recognition: ContextVar[CorrelatedRecognition | AssistTurn | None] = ContextVar(
+@dataclass
+class _DirectTurn:
+    """Unprepared callers can only hand a decision back to their own task."""
+
+    owner: ReferenceType[asyncio.Task] | None
+    decision: CorrelatedRecognition | None
+
+
+def _task() -> asyncio.Task | None:
+    try:
+        return asyncio.current_task()
+    except RuntimeError:
+        # Also support a synchronous caller outside an event loop.
+        return None
+
+
+_current_recognition: ContextVar[_DirectTurn | AssistTurn | None] = ContextVar(
     "speaker_recognition_current_turn", default=None
 )
 
@@ -98,7 +176,8 @@ def set_correlated_recognition(
 ) -> None:
     """Return one decision to the originating pipeline, including from child STT."""
     if turn is None:
-        _current_recognition.set(result)
+        owner = _task()
+        _current_recognition.set(_DirectTurn(ref(owner) if owner else None, result))
         return
     turn.decision = result
     if turn.owner() is asyncio.current_task():
@@ -109,9 +188,13 @@ def take_correlated_recognition() -> CorrelatedRecognition | None:
     """Only the calling pipeline can consume its decision, exactly once."""
     result = _current_recognition.get()
     clear_correlated_recognition()
-    if isinstance(result, AssistTurn):
-        if result.owner() is not asyncio.current_task():
+    if result is None:
+        return None
+    caller = _task()
+    if result.owner is None:
+        if caller is not None:
             return None
-        decision, result.decision = result.decision, None
-        return decision
-    return result
+    elif caller is None or result.owner() is not caller:
+        return None
+    decision, result.decision = result.decision, None
+    return decision

@@ -13,6 +13,7 @@ from speaker_recognition.const import (  # noqa: E402
     DEFAULT_ACCESS_LOG,
     DEFAULT_ALLOW_INSECURE_REMOTE,
     DEFAULT_API_TOKEN,
+    DEFAULT_CPU_THREADS,
     DEFAULT_EMBEDDINGS_DIR,
     DEFAULT_HOST,
     DEFAULT_LOG_LEVEL,
@@ -22,12 +23,14 @@ from speaker_recognition.const import (  # noqa: E402
     ENV_ACCESS_LOG,
     ENV_ALLOW_INSECURE_REMOTE,
     ENV_API_TOKEN,
+    ENV_CPU_THREADS,
     ENV_EMBEDDINGS_DIR,
     ENV_HOST,
     ENV_LOG_LEVEL,
     ENV_MODEL_CACHE_DIR,
     ENV_PORT,
     ENV_SHADOW_ENGINE,
+    MAX_CPU_THREADS,
 )
 from speaker_recognition.logging_config import configure_logging  # noqa: E402
 from speaker_recognition.models import config  # noqa: E402
@@ -66,6 +69,14 @@ def serve(
         "--access-log/--no-access-log",
         help="Enable or disable access logging",
         envvar=ENV_ACCESS_LOG,
+    ),
+    cpu_threads: int = typer.Option(
+        DEFAULT_CPU_THREADS,
+        "--cpu-threads",
+        min=0,
+        max=MAX_CPU_THREADS,
+        help="Torch CPU threads per operation. Zero preserves the runtime default.",
+        envvar=ENV_CPU_THREADS,
     ),
     embeddings_dir: str = typer.Option(
         DEFAULT_EMBEDDINGS_DIR,
@@ -106,6 +117,7 @@ def serve(
     config.port = port
     config.log_level = log_level.upper()
     config.access_log = access_log
+    config.cpu_threads = cpu_threads
     config.embeddings_directory = embeddings_dir
     config.model_cache_directory = model_cache_dir
     config.shadow_engine = shadow_engine
@@ -113,6 +125,14 @@ def serve(
     config.allow_insecure_remote = allow_insecure_remote
 
     configure_logging(config.log_level)
+
+    # Torch configures this process-wide. Set it before constructing either
+    # model, and leave the runtime/environment in charge unless opted in.
+    if config.cpu_threads:
+        import torch
+
+        torch.set_num_threads(config.cpu_threads)
+        _LOGGER.info("Torch CPU threads per operation: %d", config.cpu_threads)
 
     # Importing the service initializes the engine and recovers its journal.
     # Resolve CLI/environment options first so ./embeddings is never opened

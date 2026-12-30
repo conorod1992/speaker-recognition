@@ -54,6 +54,10 @@ class InsufficientSpeechError(ValueError):
     """The audio has no usable speech for a speaker embedding."""
 
 
+class EngineLoadError(RuntimeError):
+    """Model initialization failed independently of the supplied recordings."""
+
+
 class ResemblyzerEngine:
     """Resemblyzer speaker embedding engine."""
 
@@ -158,11 +162,13 @@ class EcapaTdnnEngine:
 
     def embed_prepared(self, waveform: NDArray[np.float32]) -> NDArray[np.float32]:
         """Return one flattened ECAPA speaker embedding."""
-        classifier = self._load_classifier()
         try:
+            classifier = self._load_classifier()
             import torch
-        except ImportError as error:
-            raise RuntimeError("ECAPA shadow evaluation requires PyTorch") from error
+        except Exception as error:
+            # Optional packages, model downloads and cache I/O can all fail.
+            # Retrying for every clip in one batch cannot fix the recording.
+            raise EngineLoadError("ECAPA model initialization failed") from error
         tensor = torch.from_numpy(np.asarray(waveform, dtype=np.float32)).unsqueeze(0)
         with torch.inference_mode():
             embedding = classifier.encode_batch(tensor, normalize=False)

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections.abc import Callable
+from dataclasses import asdict
 from typing import Any
 
 import voluptuous as vol
@@ -28,9 +30,11 @@ from .const import (
     effective_backend_token,
     effective_backend_url,
 )
+from .correlation import RecognitionDiagnostics
 from .diagnostics import live_test_status, start_live_test
 from .enrollment import (
     async_discard_staged_samples,
+    DraftChangedError,
     ENROLLMENT_PHRASES,
     MIN_ENROLLMENT_SAMPLES,
     async_stage_pcm_sample,
@@ -38,6 +42,7 @@ from .enrollment import (
     completed_satellite_capture_ids,
     failed_satellite_capture_ids,
     enrollment_draft_lock,
+    pending_duplicates,
     profile_recordings,
     staged_samples,
     start_satellite_session,
@@ -47,7 +52,7 @@ from .telemetry import get_decision_history
 from .profile_state import fingerprint, managed_reference, mark_change, profile_update_busy
 from .promotions import (
     async_discard_promotions, async_promote_decision, pending_promotions,
-    promotion_lock, validate_promoted_labels,
+    describe_promotions, promotion_lock, promotion_preview, validate_promoted_labels,
 )
 from .recognition import InsufficientSpeechError, SpeakerRecognition
 
@@ -137,6 +142,36 @@ def _replacement_target(
     return {"index": index, "media_content_id": media_id}, prompt_index
 
 
+def _draft_guard(hass, msg: dict[str, Any]) -> Callable[[], bool] | None:
+    """Check a panel snapshot under the draft lock, even after a satellite prompt."""
+    expected = msg.get("draft_confirmation")
+    if expected is None:  # Older panel
+        return None
+    user = msg["user_id"]
+    return lambda: expected == _draft_confirmation(hass, _main_entry(hass), user)
+
+
+def _draft_confirmation(hass, entry, user_id: str, profiles: dict | None = None) -> str:
+    """Bind an action to the original profile and the exact reviewed draft.
+
+    An empty draft authorizes an append or rebuild. Slot zero containing a
+    replacement instead targets one recording and leaves queued clips alone.
+    """
+    runtime = getattr(entry, "runtime_data", None)
+    if profiles is None:
+        rows = entry.options.get(CONF_VOICE_SAMPLES, []) if entry else []
+        profile = next((row for row in rows if isinstance(row, dict) and row.get(CONF_USER) == user_id), None)
+    else:
+        profile = profiles.get(user_id)
+    return fingerprint({
+        "entry": entry.entry_id if entry else None,
+        "user": user_id,
+        "profile": profile,
+        "revision": runtime.revision_token(user_id) if isinstance(runtime, SpeakerRecognition) else None,
+        "draft": staged_samples(hass, user_id),
+    })
+
+
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/status"})
 @websocket_api.require_admin
 @websocket_api.async_response
@@ -169,8 +204,11 @@ async def websocket_status(
     backend_profiles = sorted((set(configured) & remote & active) - conflicts
                               - set(getattr(runtime, "restore_failures", set())))
     receipts = {}
+    profile_signature = None
     if isinstance(runtime, SpeakerRecognition) and entry.state is ConfigEntryState.LOADED:
         receipts = runtime.operation_receipts(active)
+        backend_profiles = sorted(set(backend_profiles) & await runtime._eligible_users())
+        profile_signature = runtime.profile_signature(set(backend_profiles))
     conflicts |= (active & remote) - set(configured)
     names = {user.id: user.name for user in auth_users if not user.system_generated}
     inactive = [{"id": user, "name": names.get(user) or "Deleted account"}
@@ -194,9 +232,21 @@ async def websocket_status(
     unavailable_drafts = {}
     replacement_drafts = {}
     profile_clips = {}
+    profile_rows = {}
     domain_data = hass.data.setdefault(DOMAIN, {})
     unavailable = domain_data.get("unavailable_recordings", set())
     promoted = pending_promotions(hass)
+    duplicates = {}
+    duplicate_ids = set()
+    previews = {}
+    for user_id in set(domain_data.get("enrollment_staged", {})) | {row["user"] for row in promoted}:
+        pending = [row for row in promoted if row["user"] == user_id]
+        slots, repeated = pending_duplicates(hass, user_id, pending)
+        if slots:
+            duplicates[user_id] = slots
+        duplicate_ids.update(repeated)
+        if pending:
+            previews[user_id] = promotion_preview(pending)
     for user_id, values in domain_data.get("enrollment_staged", {}).items():
         if isinstance(values, dict):
             staged[user_id] = sorted(int(index) for index in values)
@@ -209,6 +259,7 @@ async def websocket_status(
     for profile in entry.options.get(CONF_VOICE_SAMPLES, []) if entry else []:
         if not isinstance(profile, dict) or not isinstance(profile.get(CONF_USER), str):
             continue
+        profile_rows[profile[CONF_USER]] = profile
         clips = []
         for index, item in enumerate(profile_recordings(profile)):
             if not isinstance(item, dict) or not isinstance(item.get("media_content_id"), str):
@@ -230,6 +281,7 @@ async def websocket_status(
             "backend_unavailable": bool(getattr(runtime, "backend_unavailable", False)),
             "backend_loaded": runtime is not None and entry.state is ConfigEntryState.LOADED,
             "backend_profiles": backend_profiles,
+            "profile_signature": profile_signature,
             "versioned_profiles": bool(getattr(runtime, "versioned", False)),
             "training_status": domain_data.get("training_status", {}),
             "training_receipts": receipts,
@@ -273,10 +325,16 @@ async def websocket_status(
             "satellites": satellites,
             "enrollment_satellites": enrollment_satellites,
             "staged": staged,
+            "draft_confirmations": {
+                user: _draft_confirmation(hass, entry, user, profile_rows)
+                for user in active | staged.keys()
+            },
             "replacement_drafts": replacement_drafts,
             "profile_clips": profile_clips,
             "enrollment_quality": domain_data.get("enrollment_quality", {}),
-            "promoted_samples": promoted,
+            "promoted_samples": describe_promotions(hass, promoted, duplicate_ids),
+            "promotion_previews": previews,
+            "duplicate_drafts": duplicates,
             "unavailable_drafts": unavailable_drafts,
             "unavailable_promotions": sorted({
                 row["user"] for row in promoted if row["media_content_id"] in unavailable
@@ -308,17 +366,39 @@ async def websocket_status(
 async def websocket_profile_health(hass, connection, msg):
     entry = _main_entry(hass)
     runtime = getattr(entry, "runtime_data", None) if entry else None
-    if runtime is None:
+    if not isinstance(runtime, SpeakerRecognition) or entry.state is not ConfigEntryState.LOADED:
         connection.send_result(msg["id"], {"available": False, "profiles": []})
         return
     try:
-        payload = await runtime._async_get("/profiles/diagnostics")
+        # Compare the same roster that can actually participate in recognition.
+        # Removing a disallowed nearest neighbour after ranking loses the runner-up.
+        eligible = (await runtime._eligible_users() & runtime.enrolled_users) - runtime.restore_failures
+        signature = runtime.profile_signature(eligible)
+        if not eligible:
+            payload = {"profiles": []}
+        elif runtime.scoped_diagnostics:
+            revisions = {user: runtime._revisions[user] for user in eligible}
+            payload = await runtime._async_post(
+                "/profiles/diagnostics", {"profile_revisions": revisions}, timeout_seconds=10
+            )
+            if payload.get("profile_revisions") != revisions:
+                raise ValueError("Stale profile diagnostics")
+        else:
+            payload = await runtime._async_get("/profiles/diagnostics")
         rows = payload.get("profiles")
         if not isinstance(rows, list):
             raise ValueError("Invalid profile diagnostics")
         users = {user.id: user.name or user.id for user in await hass.auth.async_get_users()
                  if user.is_active and not user.system_generated}
-        eligible = (await runtime._eligible_users()) & runtime.enrolled_users & set(users)
+        current = (await runtime._eligible_users() & runtime.enrolled_users) - runtime.restore_failures
+        if (getattr(entry, "runtime_data", None) is not runtime
+                or entry.state is not ConfigEntryState.LOADED
+                or current != eligible or not eligible <= users.keys()
+                or runtime.profile_signature(current) != signature
+                or entry.options.get(CONF_VOICE_SAMPLES, []) != runtime.voice_samples
+                or profile_update_busy(hass.data[DOMAIN])):
+            raise ValueError("Profiles changed during diagnostics")
+        profiles = {row[CONF_USER]: row for row in runtime.voice_samples}
         result = []
         for row in rows:
             if not isinstance(row, dict) or row.get("user_id") not in eligible:
@@ -328,15 +408,33 @@ async def websocket_profile_health(hass, connection, msg):
             competitor = item.get("nearest_user_id")
             item["nearest_user_name"] = users.get(competitor) if competitor in eligible else None
             if competitor is not None and competitor not in eligible:
-                item.update(nearest_user_id=None, nearest_similarity=None, separation=None, low_separation=False)
-            warnings = item.get("sample_warnings", [])
-            item["sample_warnings"] = [dict(warning, competing_user_name=users[warning["competing_user_id"]])
-                for warning in warnings if isinstance(warning, dict) and warning.get("competing_user_id") in eligible]
+                item.update(nearest_user_id=None, nearest_similarity=None, separation=None,
+                            low_separation=False, comparison_unavailable=True)
+            user_id = item["user_id"]
+            recordings = profile_recordings(profiles[user_id])
+            receipt = runtime.profiles.confirmed.get(user_id, {})
+            item["sample_warnings"] = []
+            for warning in row.get("sample_warnings", []):
+                if not isinstance(warning, dict) or warning.get("competing_user_id") not in eligible:
+                    continue
+                number = warning.get("sample_index")
+                # Old archives can only number retained samples after omissions.
+                # Never turn such an ordinal into a destructive replacement target.
+                mapped = (runtime.scoped_diagnostics and item.get("original_sample_numbers") is True
+                          and receipt.get("id") == runtime._revisions[user_id]
+                          and receipt.get("row") == profiles[user_id]
+                          and type(number) is int and 1 <= number <= len(recordings))
+                item["sample_warnings"].append(dict(
+                    warning, competing_user_name=users[warning["competing_user_id"]],
+                    recording_index=number - 1 if mapped else None,
+                ))
             result.append(item)
     except Exception:
         connection.send_result(msg["id"], {"available": False, "profiles": []})
         return
-    connection.send_result(msg["id"], {"available": True, "profiles": result})
+    connection.send_result(msg["id"], {
+        "available": True, "profiles": result, "profile_signature": signature,
+    })
 
 
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/decision_history"})
@@ -509,6 +607,7 @@ async def websocket_decision_feedback(
         vol.Required("sample_index"): _ENROLLMENT_SAMPLE_INDEX,
         vol.Required("wav_base64"): _WAV_BASE64,
         vol.Optional("replacement_index"): _REPLACEMENT_INDEX,
+        vol.Optional("draft_confirmation"): str,
     }
 )
 @websocket_api.require_admin
@@ -536,7 +635,11 @@ async def websocket_stage_sample(
             pcm_data,
             sample_rate,
             replacement=replacement,
+            is_current=_draft_guard(hass, msg),
         )
+    except DraftChangedError as err:
+        connection.send_error(msg["id"], "profile_changed", str(err))
+        return
     except (ValueError, TypeError, OSError) as err:
         connection.send_error(msg["id"], "invalid_sample", str(err))
         return
@@ -550,6 +653,7 @@ async def websocket_stage_sample(
         vol.Required("satellite_id"): str,
         vol.Required("sample_index"): _ENROLLMENT_SAMPLE_INDEX,
         vol.Optional("replacement_index"): _REPLACEMENT_INDEX,
+        vol.Optional("draft_confirmation"): str,
     }
 )
 @websocket_api.require_admin
@@ -585,6 +689,10 @@ async def websocket_start_satellite_sample(
         connection.send_error(msg["id"], "satellite_busy", "Wait for the satellite to be idle and try again.")
         return
     sample_index = msg["sample_index"]
+    guard = _draft_guard(hass, msg)
+    if guard is not None and not guard():
+        connection.send_error(msg["id"], "profile_changed", "Recordings changed. Refresh before recording.")
+        return
     try:
         replacement, prompt_index = _replacement_target(_main_entry(hass), msg)
         staged = staged_samples(hass, msg["user_id"])
@@ -594,7 +702,7 @@ async def websocket_start_satellite_sample(
         connection.send_error(msg["id"], "invalid_sample", str(err))
         return
     session_id = start_satellite_session(
-        hass, msg["user_id"], satellite_id, sample_index, replacement
+        hass, msg["user_id"], satellite_id, sample_index, replacement, is_current=guard
     )
     phrase = ENROLLMENT_PHRASES[prompt_index]
     try:
@@ -682,6 +790,8 @@ def websocket_start_live_test(
     {
         vol.Required("type"): f"{DOMAIN}/commit_enrollment",
         vol.Optional("replace_backend"): str,
+        vol.Optional("promotion_confirmation"): str,
+        vol.Optional("draft_confirmation"): str,
         vol.Required("user_id"): str,
     }
 )
@@ -700,14 +810,53 @@ async def websocket_commit_enrollment(
         )
         return
 
-    user = await hass.auth.async_get_user(msg["user_id"])
+    # Do not let a click during preview sneak a known unusable take into training.
+    # Re-read the entire queue and its labels after the await. The backend still
+    # validates the exact audio ultimately submitted, including on legacy drafts.
+    user_id = msg["user_id"]
+    draft = _draft_confirmation(hass, entry, user_id)
+    if msg.get("draft_confirmation", draft) != draft:
+        connection.send_error(msg["id"], "profile_changed", "Recordings changed. Refresh before training.")
+        return
+    previous_runtime = getattr(entry, "runtime_data", None)
+    previous_queue = pending_promotions(hass, user_id)
+    if (previous_queue and not staged_samples(hass, user_id).get(0, {}).get("replacement")
+            and previous_runtime is not None and entry.state is ConfigEntryState.LOADED
+            and not previous_runtime.supports_required_samples
+            and user_id not in hass.data[DOMAIN].get("enrollment_quality", {})
+            and validate_promoted_labels(hass, previous_queue, user_id)):
+        # A reload or discarded draft drops advisory results. Recover an
+        # actionable warning once for older backends. Training still has to
+        # enforce every required position on the final recording set.
+        from .enrollment_quality import schedule_quality_analysis
+
+        schedule_quality_analysis(hass, user_id)
+    task = hass.data[DOMAIN].get("enrollment_quality_tasks", {}).get(user_id)
+    if task and not task.done():
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=20)
+        except asyncio.TimeoutError:
+            connection.send_error(msg["id"], "not_ready", "The recording check is still running. Retry shortly.")
+            return
+        except asyncio.CancelledError:
+            if not task.cancelled():
+                raise
+            connection.send_error(msg["id"], "not_ready", "Profile analysis changed. Refresh and retry.")
+            return
+    user = await hass.auth.async_get_user(user_id)
     if not user or user.system_generated or not user.is_active:
         connection.send_error(msg["id"], "unknown_user", "Choose an active Home Assistant user")
         return
     if promotion_lock(hass).locked():
         connection.send_error(msg["id"], "promotion_in_progress", "A promotion is being saved")
         return
-    promoted = pending_promotions(hass, msg["user_id"])
+    promoted = pending_promotions(hass, user_id)
+    confirmation = promotion_preview(promoted)["confirmation"] if promoted else ""
+    if (entry is not _main_entry(hass) or previous_runtime is not getattr(entry, "runtime_data", None)
+            or draft != _draft_confirmation(hass, entry, user_id)
+            or previous_queue != promoted or msg.get("promotion_confirmation", confirmation) != confirmation):
+        connection.send_error(msg["id"], "profile_changed", "Recordings changed. Refresh before training.")
+        return
     existing = list(entry.options.get(CONF_VOICE_SAMPLES, []))
     previous = next((row for row in existing if row.get(CONF_USER) == msg["user_id"]), None)
     staged = staged_samples(hass, msg["user_id"])
@@ -730,7 +879,6 @@ async def websocket_commit_enrollment(
         )
         return
 
-    user_id = msg["user_id"]
     domain_data = hass.data.setdefault(DOMAIN, {})
     if enrollment_draft_lock(hass).locked() or profile_update_busy(domain_data):
         connection.send_error(
@@ -749,9 +897,28 @@ async def websocket_commit_enrollment(
         connection.send_error(msg["id"], "profile_changed", "Check the backend profile before replacing it.")
         return
     if not single_replacement and not validate_promoted_labels(hass, promoted, user_id):
-        connection.send_error(msg["id"], "promotion_conflict", "A pending label changed or expired. Discard the pending clips and review again.")
+        connection.send_error(msg["id"], "promotion_conflict", "A pending label changed or expired. Discard just that copy and retry.")
         return
-    quality = domain_data.get("enrollment_quality", {}).get(user_id, {}).get("samples", {})
+    if not single_replacement and promoted and not runtime.can_require_recordings(len(promoted)):
+        connection.send_error(
+            msg["id"], "update_required",
+            "Update the backend to validate all queued recordings. Your queue is saved.",
+        )
+        return
+    preview = domain_data.get("enrollment_quality", {}).get(user_id, {})
+    if preview.get("state") == "analyzing":
+        connection.send_error(msg["id"], "not_ready", "Wait for the latest recording check, then retry.")
+        return
+    quality = preview.get("samples", {})
+    duplicates, duplicate_ids = pending_duplicates(hass, user_id, promoted)
+    if duplicates or any(quality.get(index, {}).get("duplicate") for index, _ in ordered):
+        connection.send_error(msg["id"], "duplicate_sample", "Record a fresh take for each repeated phrase.")
+        return
+    if not single_replacement and any(
+        row["reason"] for row in describe_promotions(hass, promoted, duplicate_ids)
+    ):
+        connection.send_error(msg["id"], "promotion_conflict", "Check the flagged queued recording before training.")
+        return
     if any(quality.get(index, {}).get("assessment") == "insufficient_speech" for index, _ in ordered):
         connection.send_error(msg["id"], "insufficient_speech", "Re-record samples with no usable speech before training")
         return
@@ -785,6 +952,10 @@ async def websocket_commit_enrollment(
         if row.get(CONF_USER) == user_id:
             base_samples = row.get(CONF_SAMPLES, [])
             base_samples = base_samples if isinstance(base_samples, list) else [base_samples]
+            if promoted:
+                options["profile_change"]["required_samples"] = list(
+                    range(len(base_samples) + 1, len(base_samples) + len(promoted) + 1)
+                )
             row[CONF_SAMPLES] = list(base_samples) + [
                 {key: value for key, value in item.items() if key != "user"} for item in promoted
             ]
@@ -913,22 +1084,33 @@ async def websocket_promote_decision(hass, connection, msg):
     connection.send_result(msg["id"], {"staged": True, "user_id": item["user"]})
 
 
-@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/discard_promoted_samples", vol.Required("user_id"): str})
+@websocket_api.websocket_command({
+    vol.Required("type"): f"{DOMAIN}/discard_promoted_samples",
+    vol.Required("user_id"): str,
+    vol.Optional("decision_id"): str,
+    vol.Optional("confirmation"): str,
+    vol.Optional("confirm"): bool,
+})
 @websocket_api.require_admin
 @websocket_api.async_response
 async def websocket_discard_promoted_samples(hass, connection, msg):
+    if msg.get("confirm") is not True:
+        connection.send_error(msg["id"], "confirmation_required", "Confirm which training copies to discard.")
+        return
     try:
-        await async_discard_promotions(hass, msg["user_id"])
+        result = await async_discard_promotions(
+            hass, msg["user_id"], decision_id=msg.get("decision_id"), confirmation=msg.get("confirmation"),
+        )
     except (ValueError, OSError) as error:
         connection.send_error(msg["id"], "discard_failed", str(error))
         return
-    connection.send_result(msg["id"], {"discarded": True})
+    connection.send_result(msg["id"], result)
 
 
 @websocket_api.websocket_command(
     {
         vol.Required("type"): f"{DOMAIN}/test_sample",
-        vol.Required("wav_base64"): str,
+        vol.Required("wav_base64"): _WAV_BASE64,
     }
 )
 @websocket_api.require_admin
@@ -947,8 +1129,13 @@ async def websocket_test_sample(
         return
     try:
         wav_data = base64.b64decode(msg["wav_base64"], validate=True)
+        if len(wav_data) > MAX_LOCAL_WAV_BYTES:
+            raise ValueError("WAV file exceeds the 16 MiB upload limit")
         pcm_data, sample_rate = await hass.async_add_executor_job(decode_wav, wav_data)
-        result = await entry.runtime_data.async_test_recognize(pcm_data, sample_rate)
+        diagnostics = RecognitionDiagnostics()
+        result = await entry.runtime_data.async_test_recognize(
+            pcm_data, sample_rate, diagnostics=diagnostics
+        )
     except InsufficientSpeechError as err:
         connection.send_error(msg["id"], "insufficient_speech", str(err))
         return
@@ -956,12 +1143,17 @@ async def websocket_test_sample(
         connection.send_error(msg["id"], "invalid_sample", str(err))
         return
     if result is None:
-        connection.send_result(msg["id"], {"available": False})
+        connection.send_result(
+            msg["id"], {"available": False, "recognition_reason": diagnostics.recognition_reason}
+        )
         return
     connection.send_result(
         msg["id"],
         {
             "available": True,
+            **asdict(diagnostics),
+            "profile_signature": result.profile_signature,
+            "backend_processing_seconds": result.processing_seconds,
             "user_id": result.user_id,
             "candidate_user_id": result.candidate_user_id,
             "similarity": result.similarity,
@@ -975,6 +1167,7 @@ async def websocket_test_sample(
 @websocket_api.websocket_command({
     vol.Required("type"): f"{DOMAIN}/discard_staged_samples",
     vol.Required("user_id"): str,
+    vol.Optional("draft_confirmation"): str,
 })
 @websocket_api.require_admin
 @websocket_api.async_response
@@ -984,8 +1177,14 @@ async def websocket_discard_staged_samples(hass, connection, msg):
     if any(not waiter.done() for waiter in waiters.values()):
         connection.send_error(msg["id"], "commit_in_progress", "Enrollment is being saved")
         return
+
     try:
-        count = await async_discard_staged_samples(hass, msg["user_id"])
+        count = await async_discard_staged_samples(
+            hass, msg["user_id"], is_current=_draft_guard(hass, msg)
+        )
+    except DraftChangedError as err:
+        connection.send_error(msg["id"], "profile_changed", str(err))
+        return
     except (ValueError, OSError) as err:
         connection.send_error(msg["id"], "discard_failed", str(err))
         return

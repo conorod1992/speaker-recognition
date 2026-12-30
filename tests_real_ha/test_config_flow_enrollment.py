@@ -55,12 +55,12 @@ async def test_backend_must_be_ready_before_enrollment(hass, backend_health):
     assert result["step_id"] == "enrollment_menu"
 
 
-def _write_wav(path: Path, *, frames: int = 16000) -> None:
+def _write_wav(path: Path, *, frames: int = 16000, rate: int = 16000) -> None:
     """Write a small valid mono 16-bit PCM WAV fixture."""
     with wave.open(str(path), "wb") as wav_file:
         wav_file.setnchannels(1)
         wav_file.setsampwidth(2)
-        wav_file.setframerate(16000)
+        wav_file.setframerate(rate)
         wav_file.writeframes(b"\x00\x00" * frames)
 
 
@@ -240,6 +240,46 @@ async def test_enrollment_rejects_invalid_local_wav(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rate", [7999, 8000, 96000, 96001])
+async def test_enrollment_sample_rate_boundaries(hass, tmp_path, rate):
+    user = await hass.auth.async_create_user("Alice")
+    result = await _select_user(hass, await _start_enrollment_flow(hass), user.id)
+    path = tmp_path / "take.wav"
+    _write_wav(path, rate=rate, frames=rate)
+    with patch(
+        "custom_components.speaker_recognition.config_flow.media_source.async_resolve_media",
+        return_value=media_source.PlayMedia(url="/media/take.wav", mime_type="audio/wav", path=path),
+    ):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {CONF_SAMPLE: _media_item(path.name)}
+        )
+    if 8000 <= rate <= 96000:
+        assert result["description_placeholders"]["accepted"] == "1"
+    else:
+        assert result["errors"] == {CONF_SAMPLE: "enrollment_sample_rate"}
+        assert result["description_placeholders"]["accepted"] == "0"
+
+
+@pytest.mark.asyncio
+async def test_enrollment_copy_with_different_filename_does_not_count(hass, tmp_path):
+    user = await hass.auth.async_create_user("Alice")
+    result = await _select_user(hass, await _start_enrollment_flow(hass), user.id)
+    for name in ("first.wav", "second.wav"):
+        path = tmp_path / name
+        _write_wav(path)
+        with patch(
+            "custom_components.speaker_recognition.config_flow.media_source.async_resolve_media",
+            return_value=media_source.PlayMedia(url=f"/media/{name}", mime_type="audio/wav", path=path),
+        ):
+            result = await hass.config_entries.flow.async_configure(
+                result["flow_id"], {CONF_SAMPLE: _media_item(name)}
+            )
+    assert result["errors"] == {CONF_SAMPLE: "duplicate_enrollment_sample"}
+    assert result["description_placeholders"]["accepted"] == "1"
+    assert result["description_placeholders"]["sample_number"] == "2"
+
+
+@pytest.mark.asyncio
 async def test_five_valid_samples_can_finish_enrollment_early(
     hass: HomeAssistant, tmp_path: Path
 ) -> None:
@@ -256,6 +296,7 @@ async def test_five_valid_samples_can_finish_enrollment_early(
         ),
     ):
         for index in range(5):
+            _write_wav(path, frames=16000 + index)
             user_input = {CONF_SAMPLE: _media_item(f"alice-{index}.wav")}
             if index == 4:
                 user_input[CONF_FINISH_ENROLLMENT] = True
@@ -285,6 +326,7 @@ async def test_six_valid_samples_advance_to_review_automatically(
         ),
     ):
         for index in range(6):
+            _write_wav(path, frames=16000 + index)
             result = await hass.config_entries.flow.async_configure(
                 result["flow_id"], {CONF_SAMPLE: _media_item(f"alice-{index}.wav")}
             )
@@ -304,7 +346,7 @@ async def test_retry_replaces_only_selected_sample_and_persists_pending_enrollme
     original_path = tmp_path / "original.wav"
     replacement_path = tmp_path / "replacement.wav"
     _write_wav(original_path)
-    _write_wav(replacement_path)
+    _write_wav(replacement_path, frames=18000)
 
     with patch(
         "custom_components.speaker_recognition.config_flow.media_source.async_resolve_media",
@@ -313,6 +355,7 @@ async def test_retry_replaces_only_selected_sample_and_persists_pending_enrollme
         ),
     ):
         for index in range(5):
+            _write_wav(original_path, frames=16000 + index)
             user_input = {CONF_SAMPLE: _media_item(f"original-{index}.wav")}
             if index == 4:
                 user_input[CONF_FINISH_ENROLLMENT] = True

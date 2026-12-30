@@ -6,7 +6,11 @@ from collections import Counter, defaultdict
 from math import ceil, isfinite, sqrt
 from statistics import median
 
-from .calibration import _actual_user_for_engine_trial, _has_ground_truth, contradictory_feedback
+from .calibration import (
+    _actual_user_for_engine_trial, _has_ground_truth, comparable_engine_scores,
+    contradictory_feedback,
+)
+from .correlation import RECOGNITION_REASONS
 
 
 def rate(events: int, total: int) -> dict:
@@ -37,6 +41,55 @@ def _outcomes(counts: Counter) -> dict:
         "guest_accepts": rate(counts["guest_accepts"], counts["guests"]),
         "wrong_residents": rate(counts["wrong_residents"], counts["residents"]),
         "resident_misses": rate(counts["resident_misses"], counts["residents"]),
+    }
+
+
+def _labelled(row: dict) -> bool:
+    return bool(
+        row.get("recognition_status", "evaluated") == "evaluated"
+        and row.get("candidate_user_id")
+        and row.get("feedback") in ("correct", "wrong_speaker", "missed_speaker")
+        and _has_ground_truth(row) and not contradictory_feedback(row)
+    )
+
+
+def _count(row: dict, actual: str | None, recognition: Counter, applied: Counter) -> None:
+    for group, field in ((recognition, "accepted"), (applied, "identity_applied")):
+        # A signed-in context or no Conversation callback has no application outcome.
+        if type(row.get(field)) is not bool:
+            continue
+        decision = row.get("user_id") if row[field] else None
+        if actual is None:
+            group["guests"] += 1
+            group["guest_accepts"] += int(bool(decision))
+        else:
+            group["residents"] += 1
+            if not decision:
+                group["resident_misses"] += 1
+            elif actual != decision:
+                group["wrong_residents"] += 1
+            else:
+                group["correct"] += 1
+
+
+def summarize_speakers(records: list[dict], active_users: set[str]) -> dict:
+    """Admin-only breakdown by known actual speaker on a comparable profile set."""
+    groups: dict[str, tuple[Counter, Counter]] = {}
+    for row in records:
+        if not _labelled(row):
+            continue
+        actual = _actual_user_for_engine_trial(row)
+        if actual is None or actual not in active_users:
+            continue
+        _count(row, actual, *groups.setdefault(actual, (Counter(), Counter())))
+
+    def resident_rates(counts: Counter) -> dict:
+        return {key: rate(counts[key], counts["residents"])
+                for key in ("correct", "wrong_residents", "resident_misses")}
+
+    return {
+        user: {"recognition": resident_rates(recognized), "application": resident_rates(applied)}
+        for user, (recognized, applied) in groups.items()
     }
 
 
@@ -72,6 +125,7 @@ def _wait_hints(records):
 def summarize_assist(records: list[dict]) -> dict:
     """Measure retained real turns, including unavailable results in coverage."""
     statuses: Counter = Counter()
+    reasons: Counter = Counter()
     recognition: Counter = Counter()
     applied: Counter = Counter()
     latencies: dict[str, list[float]] = defaultdict(list)
@@ -79,38 +133,27 @@ def summarize_assist(records: list[dict]) -> dict:
     for row in records:
         status = row.get("recognition_status", "evaluated")
         statuses[status if isinstance(status, str) else "unavailable"] += 1
+        reason = row.get("recognition_reason")
+        if isinstance(reason, str) and reason in RECOGNITION_REASONS:
+            reasons[reason] += 1
+        elif status == "timeout":
+            reasons["post_stt_deadline"] += 1
+        elif status == "insufficient_speech":
+            reasons["insufficient_speech"] += 1
         delay = row.get("added_latency_seconds")
         if type(delay) in (float, int) and 0 <= delay < 86400 and isfinite(delay):
             source = row.get("satellite_id") or row.get("stt_entity_id")
             latencies[source if isinstance(source, str) else "Other Assist"].append(delay)
         if status != "evaluated" or not row.get("candidate_user_id"):
             continue
-        scores, shadow = row.get("all_scores"), row.get("shadow_all_scores")
-        if (isinstance(scores, dict) and scores and isinstance(shadow, dict)
-                and scores.keys() == shadow.keys() and row.get("shadow_engine_id")):
+        if comparable_engine_scores(row):
             paired += 1
-        if (row.get("feedback") not in ("correct", "wrong_speaker", "missed_speaker")
-                or not _has_ground_truth(row) or contradictory_feedback(row)):
-            continue
-        actual = _actual_user_for_engine_trial(row)
-        for group, field in ((recognition, "accepted"), (applied, "identity_applied")):
-            # Unknown or already authenticated contexts are outside the
-            # denominator for anonymous identity application.
-            if type(row.get(field)) is not bool:
-                continue
-            decision = row.get("user_id") if row[field] else None
-            if actual is None:
-                group["guests"] += 1
-                group["guest_accepts"] += int(bool(decision))
-            else:
-                group["residents"] += 1
-                if not decision:
-                    group["resident_misses"] += 1
-                elif actual != decision:
-                    group["wrong_residents"] += 1
+        if _labelled(row):
+            _count(row, _actual_user_for_engine_trial(row), recognition, applied)
     count = len(records)
     return {
         "turns": count,
+        "reasons": dict(reasons),
         "wait_hints": _wait_hints(records),
         "timeouts": rate(statuses["timeout"], count),
         "insufficient_speech": rate(statuses["insufficient_speech"], count),

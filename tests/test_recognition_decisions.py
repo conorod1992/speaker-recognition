@@ -149,12 +149,7 @@ def test_enrollment_reports_and_excludes_outlier_sample(
     recognizer._encoder = _SequenceEncoder(
         [[1.0, 0.0], [0.99, 0.10], [0.98, 0.20], [-1.0, 0.0]]
     )
-    sample = _audio_input()
-    result = recognizer.train(
-        TrainingRequest(
-            voice_samples=[VoiceSample(user="alice", audio=sample) for _ in range(4)]
-        )
-    )
+    result = recognizer.train(_preview_request(4))
     assert "alice" in result.profile_consistency
     assert -1.0 <= result.profile_consistency["alice"] <= 1.0
     assert result.outlier_samples["alice"] == [4]
@@ -171,12 +166,7 @@ def test_persisted_sample_embeddings_are_loaded_for_matching(
     recognizer._encoder = _SequenceEncoder(
         [[1.0, 0.0], [0.9, 0.1], [0.8, 0.2]]
     )
-    sample = _audio_input()
-    recognizer.train(
-        TrainingRequest(
-            voice_samples=[VoiceSample(user="alice", audio=sample) for _ in range(3)]
-        )
-    )
+    recognizer.train(_preview_request(3))
     restarted = _recognizer(recognizer_module, tmp_path)
     assert restarted._sample_embeddings["alice"].shape == (3, 2)
     np.testing.assert_allclose(

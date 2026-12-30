@@ -5,7 +5,7 @@ import asyncio
 from dataclasses import dataclass
 from uuid import uuid4
 
-from .assist_metrics import summarize_assist
+from .assist_metrics import summarize_assist, summarize_speakers
 from .calibration import analyze_backend_thresholds, analyze_thresholds
 from .const import (
     CONF_CONVERSATION_ENTITY, CONF_ENTRY_TYPE, CONF_MIN_CONFIDENCE, CONF_VOICE_SAMPLES,
@@ -26,6 +26,7 @@ class CalibrationInputs:
     similarity: float
     margin: float
     proxies: tuple[tuple[str, str, str | None, float], ...]
+    active_users: frozenset[str] = frozenset()
 
 
 class CalibrationChanged(RuntimeError):
@@ -47,11 +48,13 @@ async def _inputs(hass, history) -> CalibrationInputs:
             ))
     runtime = getattr(main, "runtime_data", None)
     engine, profiles = "resemblyzer", None
+    active_users: frozenset[str] = frozenset()
     policy = _DEFAULT_POLICY
     if isinstance(runtime, SpeakerRecognition):
         engine = runtime.engine_id
         eligible = await runtime._eligible_users()
-        profiles = runtime.profile_signature(eligible & runtime.enrolled_users)
+        active_users = frozenset((eligible & runtime.enrolled_users) - runtime.restore_failures)
+        profiles = runtime.profile_signature(set(active_users))
         policy = runtime.backend_policy
     elif main is not None and main.options.get(CONF_VOICE_SAMPLES):
         profiles = "unavailable"
@@ -60,7 +63,7 @@ async def _inputs(hass, history) -> CalibrationInputs:
     return CalibrationInputs(
         history.revision if history else -1, main.entry_id if main else None,
         engine, profiles, float(policy["min_similarity"]), float(policy["min_margin"]),
-        tuple(proxies),
+        tuple(proxies), active_users,
     )
 
 
@@ -70,16 +73,19 @@ def _calculate(inputs: CalibrationInputs, records: list[dict]) -> dict:
     records = [row for row in records if row.get('feedback')]
     comparable = [
         row for row in records
-        if row.get("engine_id", "resemblyzer") == inputs.engine
+        if inputs.profiles and inputs.profiles != "unavailable"
+        and row.get("engine_id", "resemblyzer") == inputs.engine
         and row.get("profile_signature") == inputs.profiles
     ]
     policy = {"min_similarity": inputs.similarity, "min_margin": inputs.margin}
     entries = []
     for entry_id, title, source, threshold in inputs.proxies:
-        # Legacy decisions are usable only in a single unversioned context.
-        scoped = [row for row in comparable if row.get("conversation_entry_id") == entry_id
-                  or (inputs.profiles is None and len(inputs.proxies) == 1
-                      and "identity_applied" not in row and row.get("conversation_entry_id") is None)]
+        # Do not infer identity applicability from STT, existing signed-in
+        # contexts or old decisions without an explicit anonymous outcome.
+        scoped = [
+            row for row in comparable if row.get("conversation_entry_id") == entry_id
+            and type(row.get("identity_applied")) is bool
+        ]
         analysis = analyze_thresholds(scoped, threshold, policy)
         analysis["excluded_count"] = len(records) - analysis["labelled_count"]
         entries.append({
@@ -87,11 +93,15 @@ def _calculate(inputs: CalibrationInputs, records: list[dict]) -> dict:
         })
     backend = None
     if inputs.main:
-        analysis = analyze_backend_thresholds(comparable, policy, engine_id=inputs.engine)
+        analysis = analyze_backend_thresholds(
+            comparable, policy, engine_id=inputs.engine,
+            proxy_thresholds={entry[0]: entry[3] for entry in inputs.proxies},
+        )
         analysis["excluded_count"] = len(records) - analysis["labelled_count"]
         backend = {"entry_id": inputs.main, "analysis": analysis}
     return {
         "conversation_entries": entries, "backend": backend,
+        "speakers": summarize_speakers(comparable, set(inputs.active_users)),
         "observed": observed, "analysis_id": uuid4().hex,
     }
 

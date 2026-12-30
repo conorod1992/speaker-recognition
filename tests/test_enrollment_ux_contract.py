@@ -24,25 +24,22 @@ def test_browser_panel_keeps_upload_fallback_and_secure_context_message() -> Non
 
     assert "navigator.mediaDevices.getUserMedia" in panel
     assert "window.isSecureContext" in panel
-    assert "upload an existing WAV file" in panel
-    assert "Test profile" in panel
+    assert "import a WAV file" in panel
+    voices = (ROOT / "www" / "speaker-recognition-voices.js").read_text(encoding="utf-8")
+    assert 'id="testBtn"' in voices
+    assert 'on("testBtn", () => this._testProfile())' in panel
+    assert 'type: "speaker_recognition/test_sample"' in panel
 
 
 def test_selected_user_enrollment_status_is_explicit() -> None:
-    """The panel distinguishes an active profile from an update in progress."""
-    panel = (
-        ROOT / "www" / "speaker-recognition-calibration-panel.js"
-    ).read_text(encoding="utf-8")
-
-    assert "✓ Voice profile active" in panel
-    settings = (ROOT / "www" / "speaker-recognition-settings-panel.js").read_text(encoding="utf-8")
-    assert "of ${minimum} recordings ready" in settings
-    assert "Voice profile paused" in panel
-    assert "Checking voice profile status" in panel
-    assert "Record at least ${minimum} of the ${total} phrases below" in panel
-    assert "Voice matching may pause during the update" in panel
-    assert "keeps working until the update" not in panel
-    assert "Retraining existing profile" not in panel
+    """The panel distinguishes an active profile from a new draft."""
+    voices = (ROOT / "www" / "speaker-recognition-voices.js").read_text(encoding="utf-8")
+    assert all(state in voices for state in ("Active profile", "Profile paused", "Checking profile", "Draft saved"))
+    assert "of {min} ready" in voices
+    assert "Voice matching may pause during the update" in voices
+    assert "Apply replacement" in voices
+    assert "data-discard-clip" in voices
+    assert "profile_conflicts" in voices
 
 
 def test_satellite_enrollment_is_claimed_during_selected_satellite_stt() -> None:
@@ -125,19 +122,19 @@ def test_panel_advances_to_the_next_incomplete_phrase() -> None:
 
     assert "_nextIncompleteSample(afterIndex = -1)" in panel
     assert "new Set(this._readyIndexes())" in panel
-    assert "this._stagedIndexes().filter(index => !unavailable.includes(index))" in panel
+    assert "!unavailable.includes(index) && !repeated.includes(index)" in panel
     assert "this._sampleIndex = this._nextIncompleteSample(savedIndex)" in panel
     assert "this._sampleIndex = this._nextIncompleteSample(index)" in panel
     assert "Math.min(staged.length" not in panel
 
 
-def test_successful_stt_enrollment_is_consumed_before_original_conversation_agent() -> None:
-    """Captured enrollment audio must not execute normal agent commands."""
+def test_prompt_catalogue_is_shared_and_free_of_the_old_command() -> None:
+    """Keep the native flow and the panel on the same safe prompt catalogue."""
     enrollment_source = (ROOT / "enrollment.py").read_text(encoding="utf-8")
-    conversation_source = (ROOT / "conversation.py").read_text(encoding="utf-8")
-    assert "completed_turns[utterance_sequence] = now" in enrollment_source
-    assert "consume_completed_enrollment_turn(" in conversation_source
-    assert conversation_source.index("consume_completed_enrollment_turn(") < conversation_source.index("return await source_agent.async_process(user_input)")
+    flow_source = (ROOT / "config_flow.py").read_text(encoding="utf-8")
+    assert "Please turn on" not in enrollment_source
+    assert "from .enrollment import ENROLLMENT_PHRASES" in flow_source
+    assert "ENROLLMENT_PHRASES =" not in flow_source
 
 
 def test_unfinished_enrollment_discard_is_wired_end_to_end() -> None:

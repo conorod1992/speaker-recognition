@@ -19,8 +19,9 @@ def test_main_panel_does_not_load_maintainer_evaluation_wrapper() -> None:
     assert "speaker-recognition-evaluation-panel.js" not in frontend
     assert 'import "./speaker-recognition-settings-panel.js"' in panel
     assert 'customElements.get("speaker-recognition-settings-panel")' in panel
-    assert "proto._organizePanel = function()" in panel
-    assert 'customElements.define("speaker-recognition-evaluation-panel"' not in panel
+    assert "class SpeakerRecognitionEvaluationPanel extends BasePanel" in panel
+    assert "proto._organizePanel" not in panel
+    assert 'customElements.define("speaker-recognition-evaluation-panel"' in panel
 
 
 def test_evaluation_tab_surfaces_live_paired_model_evidence() -> None:
@@ -28,7 +29,7 @@ def test_evaluation_tab_surfaces_live_paired_model_evidence() -> None:
     source = PANEL.read_text(encoding="utf-8")
 
     assert 'type: "speaker_recognition/evaluation_status"' in source
-    assert 'button.dataset.panelTab = "evaluation"' in source
+    assert '["evaluation", "Evaluation", "test"]' in source
     assert "Start testing" in source
     assert "Was that" in source
     assert "someone not enrolled" in source
@@ -42,7 +43,7 @@ def test_evaluation_tab_surfaces_live_paired_model_evidence() -> None:
     assert "Median backend time" in source
     assert "Median end-to-end model call" in source
     assert "Median effective Assist latency" in source
-    assert "raw similarity values are not comparable between models" in source
+    assert "Raw similarity values are not comparable between models" in source
 
 
 def test_evaluation_ui_keeps_shadow_engine_non_authoritative() -> None:

@@ -54,17 +54,10 @@ from .proxy import proxy_unique_id, validate_proxy_source
 from .profile_state import mark_change, profile_update_busy
 from .recognition import SpeakerRecognition
 
-from .audio import decode_wav, read_bounded_wav
-
-ENROLLMENT_PHRASES = (
-    "The morning light is warm across the kitchen table.",
-    "Please turn on the hallway lamp before it gets dark.",
-    "My favorite music sounds best on a quiet afternoon.",
-    "A small bird landed beside the open garden gate.",
-    "Tomorrow I will remember to water all the plants.",
-    "Home should feel comfortable, calm, and welcoming.",
+from .audio import (
+    EnrollmentSampleRateError, decode_wav, read_bounded_wav, take_key, validate_enrollment_pcm,
 )
-MIN_ENROLLMENT_SAMPLES = 5
+from .enrollment import ENROLLMENT_PHRASES, MIN_ENROLLMENT_SAMPLES
 
 
 async def _build_user_selector(hass: HomeAssistant) -> selector.SelectSelector:
@@ -84,7 +77,7 @@ async def _build_user_selector(hass: HomeAssistant) -> selector.SelectSelector:
 
 async def _async_validate_enrollment_sample(
     hass: HomeAssistant, media_item: object
-) -> None:
+) -> tuple[int, bytes]:
     """Reject unsupported, empty, or implausibly short enrollment media."""
     if not isinstance(media_item, dict):
         raise ValueError("Invalid media selection")
@@ -96,8 +89,8 @@ async def _async_validate_enrollment_sample(
         raise ValueError("Selected media must be a local Home Assistant media file")
     audio_data = await hass.async_add_executor_job(read_bounded_wav, resolved_media.path)
     pcm_data, sample_rate = await hass.async_add_executor_job(decode_wav, audio_data)
-    if sample_rate <= 0 or len(pcm_data) < sample_rate:
-        raise ValueError("Enrollment sample must contain at least 0.5 seconds of audio")
+    validate_enrollment_pcm(pcm_data, sample_rate)
+    return await hass.async_add_executor_job(take_key, pcm_data, sample_rate)
 
 
 def _replace_enrolled_user(
@@ -125,6 +118,7 @@ class EnrollmentFlowMixin:
     hass: HomeAssistant
     _enrollment_user_id: str
     _enrollment_samples: list[dict[str, Any]]
+    _enrollment_keys: dict[int, tuple[int, bytes]]
     _retry_sample_index: int | None
 
     async def async_step_enrollment_user(
@@ -134,6 +128,7 @@ class EnrollmentFlowMixin:
         if user_input is not None:
             self._enrollment_user_id = user_input[CONF_USER]
             self._enrollment_samples = []
+            self._enrollment_keys = {}
             self._retry_sample_index = None
             return await self.async_step_enrollment_sample()
 
@@ -156,14 +151,25 @@ class EnrollmentFlowMixin:
         )
 
         if user_input is not None:
+            media_item = user_input[CONF_SAMPLE]
             try:
-                await _async_validate_enrollment_sample(
-                    self.hass, user_input[CONF_SAMPLE]
-                )
+                key = await _async_validate_enrollment_sample(self.hass, media_item)
+            except EnrollmentSampleRateError:
+                errors[CONF_SAMPLE] = "enrollment_sample_rate"
             except Exception:
                 errors[CONF_SAMPLE] = "invalid_enrollment_sample"
             else:
-                media_item = user_input[CONF_SAMPLE]
+                if any(
+                    index != sample_index and (
+                        previous == key
+                        or self._enrollment_samples[index]["media_content_id"] == media_item["media_content_id"]
+                    )
+                    for index, previous in self._enrollment_keys.items()
+                ):
+                    errors[CONF_SAMPLE] = "duplicate_enrollment_sample"
+                else:
+                    self._enrollment_keys[sample_index] = key
+            if not errors:
                 if self._retry_sample_index is None:
                     self._enrollment_samples.append(media_item)
                 else:

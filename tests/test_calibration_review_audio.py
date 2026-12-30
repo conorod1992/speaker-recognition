@@ -35,9 +35,9 @@ def test_review_audio_is_captured_from_the_existing_correlated_pcm_cache() -> No
 def test_review_websocket_exposes_only_ten_decisions_and_lazy_audio() -> None:
     source = (ROOT / "review_audio_websocket.py").read_text(encoding="utf-8")
 
-    assert "_REVIEW_LIMIT = 10" in source
+    assert "_REVIEW_PAGE_SIZE = 10" in (ROOT / "telemetry.py").read_text(encoding="utf-8")
     assert 'f"{DOMAIN}/review_decisions"' in source
-    assert "history.review_recent(_REVIEW_LIMIT)" in source
+    assert 'history.review_page(msg["scope"], msg.get("after"))' in source
     assert 'f"{DOMAIN}/decision_audio"' in source
     assert "history.review_audio_for_decision" in source
     assert '"audio_expired"' in source
@@ -54,55 +54,36 @@ def test_calibration_ui_defaults_to_listen_decide_and_hides_diagnostics() -> Non
 
     assert 'type: "speaker_recognition/review_decisions"' in source
     assert 'type: "speaker_recognition/decision_audio"' in source
-    assert "▶ Play recording" in source
-    assert "<summary>Technical details</summary>" in source
-    panel = (ROOT / "www" / "speaker-recognition-panel.js").read_text(encoding="utf-8")
-    assert "Correctly unknown" in panel
-    assert "Someone not enrolled" in panel
-    assert "Ignore" in panel
-    assert "Ignore all" in source
+    results = (ROOT / "www" / "speaker-recognition-results.js").read_text(encoding="utf-8")
+    assert "data-review-play" in results
+    assert '<details class="decisionDiagnostics"' in results
+    assert "data-review-ignore" in results
     assert "speaker_recognition/review_dismiss" in source
     assert "speaker_recognition/review_dismiss_all" in source
-    assert "Review the latest recognition results" in source
-    assert "retention?.max_clips ?? 10" in source
+    assert "decision_ids: ids" in source
+    assert 'id="retentionNotice"' in source
     assert "Audio retention is off" in source
 
 
-def test_review_header_actions_are_bound_after_the_header_is_rendered() -> None:
-    source = (
-        ROOT / "www" / "speaker-recognition-calibration-panel.js"
-    ).read_text(encoding="utf-8")
-
-    render_position = source.index('actions.innerHTML =')
-    bind_method_position = source.index("  _bindCalibrationEvents() {")
-    ignore_binding_position = source.index(
-        'this.shadowRoot.getElementById("ignoreAllReviewsBtn")',
-        bind_method_position,
-    )
-    toggle_binding_position = source.index(
-        'this.shadowRoot.getElementById("toggleReviewedBtn")',
-        bind_method_position,
-    )
-
-    assert render_position < bind_method_position
-    assert ignore_binding_position > bind_method_position
-    assert toggle_binding_position > bind_method_position
-    assert source.count(
-        'this.shadowRoot.getElementById("ignoreAllReviewsBtn")'
-    ) == 1
+def test_review_header_actions_are_scoped_to_the_current_page() -> None:
+    source = (ROOT / "www" / "speaker-recognition-calibration-panel.js").read_text(encoding="utf-8")
+    assert 'id="ignorePage"' in source
+    assert 'on("ignorePage", () => this._dismissAllReviews())' in source
+    assert 'this._visibleDecisions().filter(item => !item.feedback)' in source
+    assert 'this._showReviewed ? "reviewed" : "pending"' in source
 
 
 def test_review_feedback_supports_not_enrolled_ground_truth() -> None:
     websocket = (ROOT / "review_audio_websocket.py").read_text(encoding="utf-8")
     frontend = (
-        ROOT / "www" / "speaker-recognition-panel.js"
+        ROOT / "www" / "speaker-recognition-results.js"
     ).read_text(encoding="utf-8")
 
     assert 'vol.Optional("actual_user_id"): vol.Any(str, None)' in websocket
     assert 'feedback == "missed_speaker"' in websocket
     assert 'feedback == "correct"' in websocket
     assert "__unknown__" in frontend
-    assert "Someone not enrolled" in frontend
+    assert "Unenrolled guest" in frontend
 
 
 
@@ -117,8 +98,8 @@ def test_review_queue_can_hide_dismissed_results_without_losing_reviewed_history
     assert "def dismiss_pending_reviews" in source
     assert 'item["review_dismissed"] = True' in source
     assert "this._showReviewed = false" in frontend
-    assert 'allDecisions.filter(item => !item.feedback)' in frontend
-    assert "Show reviewed" in frontend
+    assert 'data-scope="reviewed"' in frontend
+    assert 'data-scope="pending"' in frontend
 
 def test_review_audio_python_modules_compile() -> None:
     for name in ("telemetry.py", "review_audio_websocket.py"):

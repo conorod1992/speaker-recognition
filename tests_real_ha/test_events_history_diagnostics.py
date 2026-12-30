@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -79,11 +81,13 @@ def _event_data(sequence: int, *, entity_id: str = "stt.speaker_recognition") ->
 
 
 @pytest.mark.asyncio
-async def test_live_test_requires_conversation_on_the_same_satellite_turn(hass):
+@pytest.mark.parametrize("unrelated", [None, "assist_satellite.hall"])
+async def test_live_test_requires_conversation_on_the_same_satellite_turn(hass, unrelated):
     satellite = "assist_satellite.kitchen"
     hass.states.async_set(satellite, "listening")
     session_id = start_live_test(hass, satellite)
     assert claim_live_test_turn(hass, 1)
+    assert claim_live_test_turn(hass, 2)
     decision = CorrelatedRecognition(
         user_id="alice", candidate_user_id="alice", confidence=0.9, similarity=0.9,
         margin=None, accepted=True, all_scores={"alice": 0.9},
@@ -94,18 +98,64 @@ async def test_live_test_requires_conversation_on_the_same_satellite_turn(hass):
     assert session.session_id == session_id
     assert result["conversation_checked"] is False
     assert result["identity_applied"] is False
+    assert result["source_confirmed"] is False
+    assert result["satellite_id"] is None
     assert not record_live_test_result(
-        hass, "assist_satellite.hall", decision, threshold=0, identity_eligible=True,
+        hass, unrelated, decision, threshold=0, identity_eligible=True,
+        conversation_checked=True, identity_applied=True,
+    )
+    assert live_test_status(hass)[1] is None
+    assert not record_live_test_result(
+        hass, satellite, decision, threshold=0, identity_eligible=True,
         conversation_checked=True, identity_applied=True,
     )
     assert record_live_test_result(
-        hass, satellite, decision, threshold=0, identity_eligible=True,
-        conversation_checked=True, identity_applied=True,
+        hass, satellite, replace(decision, utterance_sequence=2, profile_signature="verified"), threshold=0,
+        identity_eligible=True, conversation_checked=True, identity_applied=True,
     )
     session, result = live_test_status(hass)
     assert session is None
     assert result["conversation_checked"] is True
+    assert result["profile_signature"] == "verified"
     assert result["identity_applied"] is True
+    assert result["source_confirmed"] is True
+    assert result["satellite_id"] == satellite
+
+
+@pytest.mark.asyncio
+async def test_live_test_rejects_pre_arm_stt_and_requires_pipeline_owner(hass, monkeypatch):
+    from custom_components.speaker_recognition import diagnostics
+
+    satellite = "assist_satellite.kitchen"
+    hass.states.async_set(satellite, "listening")
+    hass.data.setdefault(DOMAIN, {})["utterance_sequence"] = 2
+    start_live_test(hass, satellite)
+    assert not claim_live_test_turn(hass, 2)
+    decision = CorrelatedRecognition(
+        user_id="alice", candidate_user_id="alice", confidence=0.9, similarity=0.9,
+        margin=None, accepted=True, all_scores={"alice": 0.9},
+        stt_entity_id="stt.proxy", utterance_sequence=2,
+    )
+    assert not record_live_test_result(
+        hass, satellite, decision, threshold=0, identity_eligible=True, conversation_checked=True,
+    )
+    owner = asyncio.current_task()
+    monkeypatch.setattr(diagnostics, "_satellite_pipeline_task", lambda *_: owner)
+
+    async def claim(sequence, pipeline=None):
+        return claim_live_test_turn(hass, sequence, pipeline_task=pipeline)
+
+    assert not await asyncio.create_task(claim(3))
+    assert await asyncio.create_task(claim(4, owner))
+    diagnostics.discard_live_test_turn(hass, 4)
+    assert await asyncio.create_task(claim(5, owner))
+    assert record_live_test_result(
+        hass, None, replace(decision, utterance_sequence=5), threshold=0, identity_eligible=True,
+    )
+    session, result = live_test_status(hass)
+    assert session is not None
+    assert result["source_confirmed"] is True and result["satellite_id"] == satellite
+    assert not result["conversation_checked"]
 
 
 @pytest.mark.asyncio
@@ -308,17 +358,27 @@ async def test_config_entry_diagnostics_remain_useful_while_backend_is_offline(
 async def test_joint_calibration_recalculates_stale_recommendation_from_stored_history(
     hass, hass_ws_client, hass_storage,
 ):
+    from unittest.mock import AsyncMock
+    from custom_components.speaker_recognition.recognition import SpeakerRecognition
+
     entry = _main_entry(hass)
+    runtime = SpeakerRecognition(hass, [])
+    runtime._enrolled_users = {"alice", "bob"}
+    runtime._eligible_users = AsyncMock(return_value=runtime.enrolled_users)
+    runtime._revisions = {"alice": "a1", "bob": "b1"}
+    signature = runtime.profile_signature(runtime.enrolled_users)
     resident_records = [dict(
         decision_id=str(i), feedback="missed_speaker", actual_user_id="alice",
         created_at=f"2026-11-{1 if i < 9 else 2:02d}T12:00:00+00:00",
-        candidate_user_id="alice", similarity=0.8, margin=0.02,
+        candidate_user_id="alice", similarity=0.8, margin=0.02, profile_signature=signature,
+        all_scores={"alice": .8, "bob": .78},
         user_id=None, accepted=False, identity_eligible=False,
     ) for i in range(15)]
     guest_records = [dict(
         decision_id=f"guest-{i}", feedback="wrong_speaker", actual_user_id=None,
         created_at="2026-11-02T12:00:00+00:00",
-        candidate_user_id="alice", similarity=0.3, margin=0.02,
+        candidate_user_id="alice", similarity=0.3, margin=0.02, profile_signature=signature,
+        all_scores={"alice": .3, "bob": .28},
         user_id=None, accepted=False, identity_eligible=False,
     ) for i in range(3)]
     hass_storage[f"{DOMAIN}.decision_history"] = {
@@ -326,10 +386,11 @@ async def test_joint_calibration_recalculates_stale_recommendation_from_stored_h
         "data": {"records": resident_records + guest_records},
     }
     await _setup_integration(hass)
+    entry.runtime_data = runtime
     client = await hass_ws_client(hass)
     await client.send_json_auto_id({"type": f"{DOMAIN}/calibration_analysis"})
     analysis = (await client.receive_json())["result"]["backend"]["analysis"]
-    assert analysis["recommended_policy"] == {"min_similarity": 0.55, "min_margin": 0.0}
+    assert analysis["recommended_policy"] == {"min_similarity": 0.55, "min_margin": 0.02}
     await client.send_json_auto_id({"type": f"{DOMAIN}/apply_recommended_backend_thresholds", "entry_id": entry.entry_id})
     applied = await client.receive_json()
     assert applied["success"]

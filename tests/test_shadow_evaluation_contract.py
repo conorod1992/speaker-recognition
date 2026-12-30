@@ -26,6 +26,8 @@ def _paired_record(index: int) -> dict:
         "user_id": "alice",
         "candidate_user_id": "alice",
         "engine_id": "resemblyzer",
+        "profile_signature": "profile-1",
+        "shadow_profile_signature": "profile-1",
         "all_scores": {"alice": 0.55, "bob": 0.50},
         "backend_processing_seconds": 0.08 + (index % 3) * 0.01,
         "shadow_engine_id": "ecapa_tdnn",
@@ -89,6 +91,34 @@ def test_comparison_does_not_mix_revisions():
     calibration = _load_calibration_module()
     rows = [_paired_record(i) for i in range(18)]
     rows[1]["profile_signature"] = "another profile"
+    rows[1]["shadow_profile_signature"] = "another profile"
     result = calibration.analyze_engine_comparison(rows)
     assert not result["ready"]
     assert result["authoritative"] is None
+
+
+def test_shadow_profiles_must_agree_with_the_primary_turn_before_counting_coverage():
+    calibration = _load_calibration_module()
+    rows = [_paired_record(i) for i in range(7)]
+    rows[1]["shadow_profile_signature"] = "retrained mid-turn"
+    del rows[2]["shadow_profile_signature"]
+    rows[3]["profile_signature"] = rows[3]["shadow_profile_signature"] = None
+    rows[4]["shadow_all_scores"]["bob"] = float("nan")
+    rows[5]["feedback"] = "wrong_speaker"
+    rows[5]["actual_user_id"] = "no longer enrolled"
+    rows[6]["shadow_engine_id"] = "resemblyzer"
+    result = calibration.analyze_engine_comparison(rows)
+    assert result["paired_count"] == 1
+    assert result["unpaired_count"] == 6
+    assert result["in_sample"] is True
+    assert not result["ready"]
+
+
+def test_history_cannot_mix_rosters_even_if_the_signature_has_been_reused():
+    calibration = _load_calibration_module()
+    rows = [_paired_record(i) for i in range(16)]
+    del rows[0]["all_scores"]["bob"]
+    del rows[0]["shadow_all_scores"]["bob"]
+    result = calibration.analyze_engine_comparison(rows)
+    assert not result["ready"]
+    assert result["authoritative"] is result["shadow"] is None

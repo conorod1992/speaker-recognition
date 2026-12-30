@@ -104,7 +104,7 @@ class IdentityRecognition:
         self.calls = 0
 
     async def async_recognize(
-        self, audio_data: bytes, sample_rate: int = 16000
+        self, audio_data: bytes, sample_rate: int = 16000, *, diagnostics=None, utterance_sequence=None
     ) -> RecognitionResult:
         del audio_data, sample_rate
         self.calls += 1
@@ -127,7 +127,9 @@ class IdentityRecognition:
 class TimeoutRecognition:
     """Recognition runtime that simulates a backend timeout."""
 
-    async def async_recognize(self, audio_data: bytes, sample_rate: int = 16000):
+    async def async_recognize(
+        self, audio_data: bytes, sample_rate: int = 16000, *, diagnostics=None, utterance_sequence=None
+    ):
         del audio_data, sample_rate
         raise TimeoutError("backend timed out")
 

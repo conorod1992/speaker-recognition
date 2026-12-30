@@ -24,6 +24,7 @@ options:
   port: 8099
   log_level: "info"
   access_log: true
+  cpu_threads: 0
   embeddings_dir: "/share/speaker_recognition/embeddings"
   model_cache_dir: "/share/speaker_recognition/models"
   shadow_engine: "none"
@@ -34,6 +35,7 @@ schema:
   port: int(8099,8099)
   log_level: list(debug|info|warning|error|critical)
   access_log: bool
+  cpu_threads: int(0,64)
   embeddings_dir: str
   model_cache_dir: str
   shadow_engine: list(none|ecapa_tdnn)

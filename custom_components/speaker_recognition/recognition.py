@@ -19,7 +19,8 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from .profile_state import (
     ProfileState, ProfileWriteError, TrainingPending, fingerprint, index_profiles, shadow_revision,
 )
-from .audio import decode_persisted_training_wav, read_bounded_wav
+from .audio import DuplicateSampleError, decode_persisted_training_wav, read_bounded_wav
+from .correlation import RecognitionDiagnostics
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -67,17 +68,28 @@ def _valid_scores(candidate, similarity, margin, scores, seconds) -> bool:
     return True
 
 
-def duplicate_positions(samples: list[dict]) -> list[int]:
-    """Warn about exact duplicate PCM without retaining hashes or another copy."""
-    seen: set[tuple[int, str]] = set()
+def duplicate_positions(samples: list[dict], fresh: set[int] | None = None) -> list[int]:
+    """Reject duplicate new takes and retain original ordinals for legacy copies."""
+    seen: dict[tuple[int, str], int] = {}
     duplicates = []
     for index, sample in enumerate(samples, 1):
         audio = sample["audio"]
         key = (audio["sample_rate"], audio["audio_data"])
         if key in seen:
+            if fresh and (index in fresh or seen[key] in fresh):
+                raise DuplicateSampleError(
+                    f"Recordings {seen[key]} and {index} have the same audio. Choose a different take."
+                )
             duplicates.append(index)
-        seen.add(key)
+        else:
+            seen[key] = index
     return duplicates
+
+
+def _recording_ids(row: dict) -> list[str]:
+    items = row.get("samples", [])
+    return [item["media_content_id"] for item in (items if isinstance(items, list) else [items])
+            if isinstance(item, dict) and isinstance(item.get("media_content_id"), str)]
 
 
 class ProfileTooLarge(ValueError):
@@ -125,6 +137,7 @@ class ShadowRecognitionResult:
     margin: float | None
     all_scores: dict[str, float]
     processing_seconds: float
+    profile_signature: str | None = None
 
 
 class SpeakerRecognition:
@@ -155,6 +168,8 @@ class SpeakerRecognition:
         self._revisions: dict[str, str] = {}
         self._shadow_revisions: dict[str, str] = {}
         self.versioned = False
+        self.scoped_diagnostics = False
+        self.supports_required_samples = False
         self.on_revision_conflict: Callable[[], None] | None = None
         self.engine_id = DEFAULT_ENGINE_ID
         self.backend_policy = {"min_similarity": 0.55, "min_margin": 0.05}
@@ -373,7 +388,7 @@ class SpeakerRecognition:
         trained_user_set = set(trained_users)
         if not expected_users.issubset(trained_user_set):
             raise ValueError("Speaker Recognition app did not train all requested users")
-        for field in ("rejected_samples", "outlier_samples", "failed_samples"):
+        for field in ("rejected_samples", "outlier_samples", "failed_samples", "duplicate_samples"):
             if not isinstance(response.get(field, {}), dict):
                 raise ValueError("Invalid training diagnostics")
         for user_id in expected_users:
@@ -384,7 +399,7 @@ class SpeakerRecognition:
             if (type(rejected) is not int or rejected < 0
                     or accepted + rejected > MAX_TRAINING_SAMPLES):
                 raise ValueError("Invalid sample counts")
-            for field in ("outlier_samples", "failed_samples"):
+            for field in ("outlier_samples", "failed_samples", "duplicate_samples"):
                 positions = response.get(field, {}).get(user_id, [])
                 if not isinstance(positions, list) or not all(
                     type(pos) is int and 1 <= pos <= accepted + rejected for pos in positions
@@ -538,6 +553,8 @@ class SpeakerRecognition:
             if "profile_protocol" in response and (type(protocol) is not int or protocol != 1):
                 raise ValueError("Unsupported profile transaction protocol")
             self.versioned = protocol == 1
+            self.scoped_diagnostics = self.versioned and response.get("scoped_diagnostics") is True
+            self.supports_required_samples = self.versioned and response.get("supports_required_samples") is True
             self.engine_id = response.get("engine_id", DEFAULT_ENGINE_ID)
             defaults = response.get("acceptance_thresholds", self.backend_policy)
             if (not isinstance(self.engine_id, str) or not self.engine_id
@@ -609,11 +626,17 @@ class SpeakerRecognition:
                 if remote == target:
                     item["shadow_owned"] = [target]
             await self.profiles.save()
-        if self._shadow_engine_id and missing_shadow and not shadow_error:
+        # A failed lazy model load may recover on the next setup. Never retry
+        # training on top of a failed storage or journal recovery.
+        if self._shadow_engine_id and missing_shadow and shadow_error in (None, "EngineLoadError"):
             self._schedule_shadow_training(missing_shadow - self.shadow_conflicts)
         elif self._shadow_engine_id and shadow_error:
             _LOGGER.warning("Experimental shadow engine is unavailable")
         return self._trained
+
+    def can_require_recordings(self, count: int) -> bool:
+        """Protocol 1 originally supported one mandatory position per transaction."""
+        return count == 0 or (self.versioned and (count == 1 or self.supports_required_samples))
 
     async def async_train(self, user_ids: set[str] | None = None) -> bool:
         """Durably record intent before a train request and verify its receipt."""
@@ -641,20 +664,35 @@ class SpeakerRecognition:
                 and current["row"] == row and user not in self._uncertain
                 and user in self._enrolled_users):
             return True
-        if state.change.get("user") == user and state.change.get("required_sample") and not self.versioned:
-            self.training_error = "Update the backend to support safe recording replacement."
-            return False
         operation = state.begin(row, self._revisions.get(user))
+        required = operation.get("required_samples", [])
+        required_count = len(required) + int(bool(operation.get("required_sample")))
         self.training_details.pop(user, None)
         sent = False
         try:
+            # A saved operation may resume against a different backend version.
+            if not self.can_require_recordings(required_count):
+                raise ValueError("Backend cannot enforce required recording positions")
             samples, expected = await self._async_training_payload({user})
             if not samples:
                 raise ValueError("No recordings")
-            duplicates = await self.hass.async_add_executor_job(duplicate_positions, samples)
+            # Recheck the actual bytes after media resolution. A source may be
+            # edited after staging, or a retained WAV may have been offline then.
+            fresh = set(required)
+            if operation.get("required_sample"):
+                fresh.add(operation["required_sample"])
+            if state.requested_user == user:
+                retained = set(_recording_ids(current.get("row", {})))
+                fresh.update(i for i, media in enumerate(_recording_ids(row), 1) if media not in retained)
+            duplicates = await self.hass.async_add_executor_job(duplicate_positions, samples, fresh)
             payload: dict[str, Any] = {"voice_samples": samples}
             if self.versioned:
-                payload["transaction"] = state.transaction(user)
+                transaction = state.transaction(user)
+                if required and not self.supports_required_samples:
+                    # Preserve the queue intent in the journal. Only translate
+                    # the wire field for servers with the original strict schema.
+                    transaction["required_sample"], = transaction.pop("required_samples")
+                payload["transaction"] = transaction
             await state.save()
             sent = True
             response = await self._async_post("/train", payload)
@@ -698,12 +736,19 @@ class SpeakerRecognition:
                     self.conflicts.add(user)
                 if not sent or status in (400, 422):
                     self.training_error = "Check that every WAV is readable and at least three recordings contain clear, consistent speech."
-                if isinstance(error, ProfileTooLarge):
+                if isinstance(error, (ProfileTooLarge, DuplicateSampleError)):
                     self.training_error = str(error)
                 elif isinstance(error, ProfileWriteError):
                     self.training_error = "Could not save the profile update. Check Home Assistant storage and retry."
+                elif not self.can_require_recordings(required_count):
+                    self.training_error = (
+                        "Update the backend to validate all queued recordings." if required
+                        else "Update the backend to support safe recording replacement."
+                    )
                 if operation.get("required_sample") and status == 400:
                     self.training_error = "The replacement was rejected. Record it again. The original is unchanged."
+                if operation.get("required_samples") and status == 400:
+                    self.training_error = "A training recording was rejected. Review the queued clips. The original profile is unchanged."
                 state.pending.pop(user, None)
                 await state.save()
                 _LOGGER.warning("Profile update rejected (%s)", type(error).__name__)
@@ -925,10 +970,14 @@ class SpeakerRecognition:
         return True
 
     async def async_recognize(
-        self, audio_data: bytes, sample_rate: int = 16000
+        self, audio_data: bytes, sample_rate: int = 16000, *,
+        diagnostics: RecognitionDiagnostics | None = None,
+        utterance_sequence: int | None = None,
     ) -> RecognitionResult | None:
         """Recognize speaker from audio data without delaying Assist indefinitely."""
+        details = diagnostics if diagnostics is not None else RecognitionDiagnostics()
         if not self._trained:
+            details.recognition_reason = "backend_unavailable" if self.backend_unavailable else "no_profiles"
             return None
         try:
             audio_base64 = base64.b64encode(audio_data).decode("utf-8")
@@ -938,10 +987,12 @@ class SpeakerRecognition:
             }
             eligible = await self._eligible_users()
             if not eligible:
+                details.recognition_reason = "stale_revision" if self.conflicts or self._uncertain else "no_profiles"
                 return None
             if self.versioned:
                 payload["profile_revisions"] = {u: self._revisions[u] for u in eligible if u in self._revisions}
                 if not payload["profile_revisions"]:
+                    details.recognition_reason = "stale_revision"
                     return None
             if policy is not None:
                 payload["acceptance_thresholds"] = policy
@@ -1005,6 +1056,7 @@ class SpeakerRecognition:
             configured = await self._eligible_users()
             if self.versioned and (set(all_scores) != set(payload["profile_revisions"])
                                     or any(self._revisions.get(u) != v for u, v in payload["profile_revisions"].items())):
+                details.recognition_reason = "stale_revision"
                 raise ValueError("Profile revisions changed during recognition")
             if candidate_user_id not in configured:
                 raise ValueError("Backend returned an unconfigured speaker candidate")
@@ -1017,6 +1069,15 @@ class SpeakerRecognition:
             if not accepted and raw_user_id is not None:
                 raise ValueError("Rejected recognition result unexpectedly has a user_id")
 
+            details.backend_thresholds = (
+                {key: float(acknowledged[key]) for key in ("min_similarity", "min_margin")}
+                if acknowledged is not None else None
+            )
+            metrics = RecognitionDiagnostics.from_values(response)
+            details.queue_seconds = metrics.queue_seconds
+            details.preprocessing_seconds = metrics.preprocessing_seconds
+            details.embedding_seconds = metrics.embedding_seconds
+            details.scoring_seconds = metrics.scoring_seconds
             result = RecognitionResult(
                 engine_id=engine_id,
                 user_id=raw_user_id,
@@ -1030,13 +1091,24 @@ class SpeakerRecognition:
                 profile_signature=self.profile_signature(set(all_scores)),
             )
         except asyncio.TimeoutError:
+            details.recognition_reason = "request_timeout"
             _LOGGER.warning(
                 "Speaker recognition exceeded %.1fs; continuing Assist without identity",
                 RECOGNITION_TIMEOUT_SECONDS,
             )
             return None
         except (ClientError, OSError, ValueError, TypeError) as error:
-            if (self.versioned and getattr(error, "status", None) == 409
+            status = getattr(error, "status", None)
+            if status in (429, 503):
+                details.recognition_reason = "queue_busy"
+            elif status == 409:
+                details.recognition_reason = "stale_revision"
+            elif not details.recognition_reason:
+                details.recognition_reason = (
+                    "invalid_response" if isinstance(error, (ValueError, TypeError))
+                    else "backend_unavailable"
+                )
+            if (self.versioned and status == 409
                     and self.on_revision_conflict is not None):
                 # Stop using this snapshot immediately. Coalesce concurrent
                 # stale turns and leave reconciliation off the Assist path.
@@ -1046,6 +1118,19 @@ class SpeakerRecognition:
             _LOGGER.warning("Recognition unavailable (%s)", type(error).__name__)
             return None
         return result
+
+    async def async_evaluation_users(self) -> set[str]:
+        """Only compare complete, current copies of the same versioned roster."""
+        if not self.versioned or not self.shadow_ready:
+            return set()
+        users = await self._eligible_users() & self._enrolled_users
+        if not users <= self._shadow_enrolled_users or any(
+            user not in self._revisions
+            or self._shadow_revisions.get(user) != shadow_revision(self._revisions[user])
+            for user in users
+        ):
+            return set()
+        return users
 
     async def async_shadow_recognize(
         self, audio_data: bytes, sample_rate: int = 16000
@@ -1102,6 +1187,7 @@ class SpeakerRecognition:
                 margin=float(margin) if margin is not None else None,
                 all_scores={user: float(score) for user, score in scores.items()},
                 processing_seconds=float(processing_seconds),
+                profile_signature=self.profile_signature(set(scores)) if self.versioned else None,
             )
         except asyncio.TimeoutError:
             _LOGGER.debug(

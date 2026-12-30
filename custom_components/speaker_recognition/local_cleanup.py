@@ -10,11 +10,11 @@ import voluptuous as vol
 from homeassistant.components import websocket_api
 from homeassistant.helpers.storage import Store
 
-from .const import CONF_ENTRY_TYPE, CONF_PENDING_ENROLLMENT, DOMAIN, ENTRY_TYPE_MAIN
-from .enrollment import async_clear_drafts_locked, enrollment_draft_lock
+from .const import CONF_PENDING_ENROLLMENT, DOMAIN
+from .enrollment import async_clear_drafts_locked, async_journal_protection, enrollment_draft_lock
 from .enrollment_quality import async_cancel_quality_analysis
 from .live_evaluation import get_live_model_evaluation
-from .profile_state import profile_update_busy
+from .profile_state import fingerprint, profile_update_busy
 from .promotions import async_clear_promotions_locked, promotion_lock
 from .telemetry import get_decision_history
 
@@ -33,24 +33,6 @@ def _journal_keys(directory: Path) -> dict[str, str]:
     }
 
 
-async def _recovery_pending(hass) -> bool:
-    """HA may still have pre-transaction options after an interrupted write."""
-    for entry in hass.config_entries.async_entries(DOMAIN):
-        if entry.data.get(CONF_ENTRY_TYPE, ENTRY_TYPE_MAIN) != ENTRY_TYPE_MAIN:
-            continue
-        saved = await Store(hass, 1, f"{DOMAIN}.profiles.{entry.entry_id}").async_load()
-        if saved and (
-            saved.get("pending")
-            or any(
-                item.get("generation", 0) > entry.options.get("profile_generation", 0)
-                for section in ("confirmed", "removing")
-                for item in saved.get(section, {}).values()
-            )
-        ):
-            return True
-    return False
-
-
 async def _remove_obsolete_journals(hass):
     directory = Path(hass.config.path(".storage"))
     keys = await hass.async_add_executor_job(_journal_keys, directory)
@@ -63,9 +45,37 @@ async def _remove_obsolete_journals(hass):
             raise OSError("Journal removal could not be verified")
 
 
+def cleanup_preview(hass) -> tuple[dict[str, int], str]:
+    """Bind the impact counts to the specific local data about to be erased."""
+    data = hass.data[DOMAIN]
+    history = get_decision_history(hass)
+    evaluation = get_live_model_evaluation(hass)
+    trials, pending, current = evaluation.cleanup_snapshot() if evaluation else ([], None, None)
+    items = {
+        "decisions": history.decision_ids() if history else [],
+        "clips": history.review_audio_ids() if history else [],
+        "drafts": sorted(
+            sample["media_content_id"]
+            for samples in data.get("enrollment_staged", {}).values()
+            for sample in samples.values()
+        ),
+        "queued": [
+            (row["decision_id"], row["media_content_id"])
+            for row in data.get("promoted_samples", [])
+        ],
+        "comparisons": trials,
+    }
+    return {name: len(rows) for name, rows in items.items()}, fingerprint({
+        **items, "history_revision": history.revision if history else None,
+        "pending": pending, "current": current,
+    })
+
+
 @websocket_api.websocket_command({
     vol.Required("type"): f"{DOMAIN}/delete_local_data",
     vol.Required("confirm"): bool,
+    vol.Optional("expected_counts"): {str: int},
+    vol.Optional("confirmation"): str,
 })
 @websocket_api.require_admin
 @websocket_api.async_response
@@ -89,8 +99,13 @@ async def websocket_delete_local_data(hass, connection, msg):
         return
     try:
         async with main_lock, promotion_lock(hass), enrollment_draft_lock(hass):
-            if await _recovery_pending(hass):
+            if (await async_journal_protection(hass)).recovering:
                 connection.send_error(msg["id"], "profile_busy", "Finish profile recovery before cleanup.")
+                return
+            counts, confirmation = cleanup_preview(hass)
+            if (msg.get("expected_counts", counts) != counts
+                    or msg.get("confirmation", confirmation) != confirmation):
+                connection.send_error(msg["id"], "data_changed", "Local data changed. Review it before deleting.")
                 return
             await async_cancel_quality_analysis(hass)
             await async_clear_drafts_locked(hass)

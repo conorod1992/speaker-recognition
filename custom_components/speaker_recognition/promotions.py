@@ -11,10 +11,11 @@ from homeassistant.helpers.storage import Store
 from .calibration import _actual_user_for_engine_trial, contradictory_feedback
 from .const import DOMAIN
 from .enrollment import (
-    _delete_paths, _sample_location, _write_wav,
-    async_retry_deletions, async_save_recordings, pending_deletions,
+    ENROLLMENT_PHRASES, _delete_paths, _sample_location, _write_wav,
+    async_check_new_take, async_journal_protection, async_retry_deletions, async_save_recordings,
+    enrollment_draft_lock, pending_deletions, prune_take_keys,
 )
-from .profile_state import managed_reference
+from .profile_state import fingerprint, managed_reference, profile_update_busy
 from .telemetry import get_decision_history
 
 MAX_PROMOTED_PER_USER = 6
@@ -80,6 +81,42 @@ def validate_promoted_labels(hass, promoted: list[dict], user: str) -> bool:
     )
 
 
+def promotion_preview(rows: list[dict]) -> dict:
+    """Bind the bulk action to exactly the copies shown in the confirmation."""
+    return {"count": len(rows), "confirmation": fingerprint({"pending": rows})}
+
+
+def describe_promotions(hass, rows: list[dict], duplicate_ids: set[str]) -> list[dict]:
+    """Annotate pending copies on demand. Never extend review metadata retention."""
+    history = get_decision_history(hass)
+    data = hass.data[DOMAIN]
+    missing = data.get("unavailable_recordings", set())
+    counts = {}
+    described = []
+    for row in rows:
+        user = row["user"]
+        index = counts.get(user, len(ENROLLMENT_PHRASES))
+        counts[user] = index + 1
+        samples = data.get("enrollment_quality", {}).get(user, {}).get("samples", {})
+        record = history.decision(row["decision_id"]) if history else None
+        reason = None
+        if not record:
+            reason = "expired"
+        elif confirmed_user(record) != user:
+            reason = "label_changed"
+        elif row["media_content_id"] in missing:
+            reason = "missing"
+        elif row["decision_id"] in duplicate_ids or samples.get(index, {}).get("duplicate"):
+            reason = "duplicate"
+        elif samples.get(index, {}).get("assessment") == "insufficient_speech":
+            reason = "insufficient_speech"
+        described.append({
+            **row, "reason": reason,
+            **{name: (record or {}).get(name) for name in ("created_at", "satellite_id", "stt_entity_id")},
+        })
+    return described
+
+
 async def async_setup_promotions(hass) -> None:
     data = hass.data.setdefault(DOMAIN, {})
     if "promotion_store" in data:
@@ -116,6 +153,7 @@ async def _save(hass, rows, *, discard=(), new_path=None) -> None:
     await async_save_recordings(hass, store, payload, "training queue", new_path)
     data["promoted_samples"] = rows
     data["promotion_store_cleanup"] = pending
+    prune_take_keys(hass)
 
 
 def _items(row):
@@ -156,13 +194,8 @@ async def async_reconcile_promotions(hass, samples) -> None:
 
 async def async_promote_decision(hass, entry, decision_id: str) -> dict:
     """Copy retained audio after explicit confirmation, without touching the profile."""
-    async with promotion_lock(hass):
-        if any(
-            not waiter.done()
-            for waiter in hass.data[DOMAIN]
-            .get("enrollment_commit_waiters", {})
-            .values()
-        ):
+    async with promotion_lock(hass), enrollment_draft_lock(hass):
+        if profile_update_busy(hass.data[DOMAIN]):
             raise ValueError("Training is in progress; try again after it finishes")
         history = get_decision_history(hass)
         record = (
@@ -208,26 +241,29 @@ async def async_promote_decision(hass, entry, decision_id: str) -> dict:
             for item in _items(row)
             if isinstance(item, dict)
         )
-        if total >= MAX_PROMOTED_PER_USER or len(pending) >= MAX_PENDING_PROMOTIONS:
+        # Pending options may still roll back. Only reconciliation may consume
+        # a copy that is temporarily hidden by the provisional configuration.
+        stored = list(hass.data[DOMAIN].get("promoted_samples", []))
+        if total >= MAX_PROMOTED_PER_USER or len(stored) >= MAX_PENDING_PROMOTIONS:
             raise ValueError("The bounded promoted-sample limit has been reached")
         clip = history.review_audio_for_decision(decision_id)
         if clip is None:
             raise ValueError("The retained audio has expired")
         pcm = base64.b64decode(clip["pcm_base64"], validate=True)
         rate = clip["sample_rate"]
-        if (
-            not isinstance(rate, int)
-            or not 8000 <= rate <= 48000
-            or not rate <= len(pcm) <= rate * 60
-            or len(pcm) % 2
-        ):
+        if type(rate) is not int:
             raise ValueError("Invalid retained PCM audio")
-        path, media_id = _sample_location(hass, target, 6 + total)
+        key = await async_check_new_take(hass, target, pcm, rate)
+        path, media_id = _sample_location(hass, target, len(ENROLLMENT_PHRASES) + total)
         await hass.async_add_executor_job(_write_wav, path, pcm, rate)
         try:
             # Recheck after disk I/O: a simultaneous user/profile removal must not
             # leave a new staged recording assigned to an ineligible profile.
             user = await hass.auth.async_get_user(target)
+            if (profile_update_busy(hass.data[DOMAIN])
+                    or getattr(entry, "runtime_data", None) is not runtime
+                    or entry.options.get("voice_samples", []) != samples):
+                raise ValueError("The profile changed during promotion. Refresh and retry.")
             if (
                 not user
                 or not user.is_active
@@ -257,7 +293,8 @@ async def async_promote_decision(hass, entry, decision_id: str) -> dict:
         except (Exception, asyncio.CancelledError):
             await hass.async_add_executor_job(_delete_paths, [path])
             raise
-        await _save(hass, pending + [item], new_path=path)
+        await _save(hass, stored + [item], new_path=path)
+        hass.data[DOMAIN].setdefault("pending_take_keys", {})[media_id] = key
         history.mark_promoted(decision_id, target)
         from .enrollment_quality import schedule_quality_analysis
 
@@ -271,22 +308,29 @@ async def async_clear_promotions_locked(hass) -> None:
     await async_retry_deletions(hass, "promotion_store")
 
 
-async def async_discard_promotions(hass, user_id: str) -> None:
+async def async_discard_promotions(
+    hass, user_id: str, *, decision_id: str | None, confirmation: str | None,
+) -> dict:
     async with promotion_lock(hass):
-        if any(
-            not waiter.done()
-            for waiter in hass.data[DOMAIN]
-            .get("enrollment_commit_waiters", {})
-            .values()
-        ):
+        (await async_journal_protection(hass)).check_edit(user_id)
+        if profile_update_busy(hass.data[DOMAIN]):
             raise ValueError("Training is in progress")
-        rows = pending_promotions(hass)
-        discarded = [row for row in rows if row["user"] == user_id]
+        rows = list(hass.data[DOMAIN].get("promoted_samples", []))
+        pending = pending_promotions(hass, user_id)
+        if decision_id is not None:
+            discarded = [row for row in pending if row["decision_id"] == decision_id]
+            if len(discarded) != 1:
+                raise ValueError("This recording is no longer pending. Refresh and try again.")
+        elif not pending or promotion_preview(pending)["confirmation"] != confirmation:
+            raise ValueError("Review the current queued recordings before discarding them.")
+        else:
+            discarded = pending
         await _save(
-            hass, [row for row in rows if row["user"] != user_id],
+            hass, [row for row in rows if row not in discarded],
             discard=[row["media_content_id"] for row in discarded],
         )
         await async_retry_deletions(hass, "promotion_store")
         from .enrollment_quality import schedule_quality_analysis
 
         schedule_quality_analysis(hass, user_id)
+        return {"discarded": True, "count": len(discarded), "remaining": len(pending) - len(discarded)}

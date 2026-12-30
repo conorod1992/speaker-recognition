@@ -29,7 +29,7 @@ def start_api_server(port: int, workspace: Path) -> None:
     os.environ["SHADOW_ENGINE"] = "none"
     os.environ["API_TOKEN"] = ""
     sys.argv = ["speaker_recognition", "--host", API_HOST, "--port", str(port),
-                "--log-level", "error", "--no-access-log"]
+                "--log-level", "error", "--no-access-log", "--cpu-threads", "1"]
     from speaker_recognition.__main__ import main
 
     main()
@@ -108,6 +108,8 @@ async def test_train_and_recognize_speakers(api_server: str):
     async with SpeakerRecognitionClient(api_server, timeout=60.0) as client:
         health = await client.health_check()
         assert health.status == "healthy"
+        assert health.cpu_threads == 1
+        assert health.scoped_diagnostics
 
         speaker1_audio_data, speaker1_rate = read_audio_file_as_base64(
             speaker1_training_file
@@ -115,20 +117,17 @@ async def test_train_and_recognize_speakers(api_server: str):
         speaker2_audio_data, speaker2_rate = read_audio_file_as_base64(
             speaker2_training_file
         )
-        speaker1_sample = VoiceSample(
-            user="speaker1",
-            audio=AudioInput(
-                audio_data=speaker1_audio_data, sample_rate=speaker1_rate
-            ),
-        )
-        speaker2_sample = VoiceSample(
-            user="speaker2",
-            audio=AudioInput(
-                audio_data=speaker2_audio_data, sample_rate=speaker2_rate
-            ),
-        )
+        def examples(user, encoded, rate):
+            # Exercise the API with different crops of each bundled training
+            # clip. These are synthetic fixtures, not independent utterances.
+            pcm = base64.b64decode(encoded)
+            return [VoiceSample(user=user, audio=AudioInput(
+                audio_data=base64.b64encode(pcm[skip:]).decode(), sample_rate=rate,
+            )) for skip in (0, (rate // 20) * 2, (rate // 10) * 2)]
+
         training_request = TrainingRequest(
-            voice_samples=[speaker1_sample] * 3 + [speaker2_sample] * 3
+            voice_samples=examples("speaker1", speaker1_audio_data, speaker1_rate)
+            + examples("speaker2", speaker2_audio_data, speaker2_rate)
         )
 
         training_result = await client.train(training_request)
@@ -172,6 +171,12 @@ async def test_train_and_recognize_speakers(api_server: str):
             f"with confidence {recognition_result_1.confidence}. "
             f"All scores: {recognition_result_1.all_scores}"
         )
+        phases = (
+            recognition_result_1.queue_seconds, recognition_result_1.preprocessing_seconds,
+            recognition_result_1.embedding_seconds, recognition_result_1.scoring_seconds,
+        )
+        assert all(t is not None and t >= 0 for t in phases)
+        assert 0 < sum(phases) <= recognition_result_1.processing_seconds
 
         speaker2_recognition_audio, speaker2_rec_rate = read_audio_file_as_base64(
             speaker2_recognition_file

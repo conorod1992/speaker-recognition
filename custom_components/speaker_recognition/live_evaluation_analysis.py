@@ -2,61 +2,100 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass
+from math import isclose
 from statistics import median
 from typing import Any
 
 FALSE_IDENTIFICATION_WEIGHT = 5
 FALSE_UNKNOWN_WEIGHT = 1
-_SIMILARITY_STEP = 0.01
-_MARGIN_MAX = 0.50
+_SIMILARITIES = tuple(step / 100 for step in range(101))
+_MARGINS = tuple(step / 100 for step in range(51))
 _PREFIX_KEYS = ("1.0", "1.5", "2.0")
+
+
+@dataclass(frozen=True)
+class EvaluationScope:
+    """The two engines and the exact enrolled roster at one profile revision."""
+
+    engine_id: str
+    shadow_engine_id: str
+    profile_signature: str
+    users: frozenset[str]
 
 
 @dataclass(frozen=True)
 class _Trial:
     actual_user_id: str | None
     scores: dict[str, float]
-    backend_seconds: float | None
-    call_seconds: float | None
-    effective_added_seconds: float | None
+    backend_seconds: float
+    call_seconds: float
+    effective_added_seconds: float
     effective_is_upper_bound: bool
 
 
 def _number(value: Any) -> float | None:
-    return float(value) if isinstance(value, (int, float)) and value >= 0 else None
+    return float(value) if type(value) in (int, float) and 0 <= value < 86400 else None
 
 
 def _trial_from_engine(
-    record: dict[str, Any], engine: Any
+    record: dict[str, Any], engine: Any, signature: str
 ) -> tuple[str, _Trial] | None:
-    if not isinstance(engine, dict):
+    if not isinstance(engine, dict) or engine.get("profile_signature") != signature:
         return None
     engine_id = engine.get("engine_id")
     scores = engine.get("all_scores")
     if not isinstance(engine_id, str) or not engine_id or not isinstance(scores, dict):
         return None
-    normalized = {
-        str(user): float(score)
+    if not scores or not all(
+        isinstance(user, str) and user and type(score) in (float, int) and -1 <= score <= 1
         for user, score in scores.items()
-        if isinstance(user, str) and isinstance(score, (int, float))
-    }
-    if not normalized:
+    ):
         return None
-    actual = record.get("actual_user_id")
-    actual_user_id = actual if isinstance(actual, str) and actual else None
+    candidate, similarity = engine.get("candidate_user_id"), engine.get("similarity")
+    if (not isinstance(candidate, str) or scores.get(candidate) != max(scores.values())
+            or type(similarity) not in (float, int) or not -1 <= similarity <= 1
+            or not isclose(scores[candidate], similarity, abs_tol=1e-6)):
+        return None
+    if "actual_user_id" not in record:
+        return None
+    actual = record["actual_user_id"]
+    if actual is not None and (not isinstance(actual, str) or actual not in scores):
+        return None
+    backend = _number(engine.get("backend_processing_seconds"))
+    call = _number(engine.get("call_seconds"))
+    delay = _number(engine.get("effective_added_latency_seconds"))
+    if backend is None or call is None or delay is None:
+        return None
     return engine_id, _Trial(
-        actual_user_id=actual_user_id,
-        scores=normalized,
-        backend_seconds=_number(engine.get("backend_processing_seconds")),
-        call_seconds=_number(engine.get("call_seconds")),
-        effective_added_seconds=_number(engine.get("effective_added_latency_seconds")),
+        actual_user_id=actual,
+        scores=scores,
+        backend_seconds=backend,
+        call_seconds=call,
+        effective_added_seconds=delay,
         effective_is_upper_bound=bool(engine.get("effective_added_latency_upper_bound")),
     )
 
 
-def _trial(record: dict[str, Any], side: str) -> tuple[str, _Trial] | None:
-    return _trial_from_engine(record, record.get(side))
+def _pair(record: dict) -> tuple[EvaluationScope, _Trial, _Trial] | None:
+    first, second = record.get("authoritative"), record.get("shadow")
+    signature = first.get("profile_signature") if isinstance(first, dict) else None
+    if not isinstance(signature, str) or not signature:
+        return None
+    active = _trial_from_engine(record, first, signature)
+    shadow = _trial_from_engine(record, second, signature)
+    if (not active or not shadow or active[0] == shadow[0]
+            or active[1].scores.keys() != shadow[1].scores.keys()):
+        return None
+    scope = EvaluationScope(active[0], shadow[0], signature, frozenset(active[1].scores))
+    return scope, active[1], shadow[1]
+
+
+def matches_scope(record: dict, scope: EvaluationScope) -> bool:
+    """Check an unlabelled pending pair before allowing the admin to save it."""
+    pair = _pair({**record, "actual_user_id": None})
+    return pair is not None and pair[0] == scope
 
 
 def _decision(
@@ -105,13 +144,6 @@ def _evaluate(
         FALSE_IDENTIFICATION_WEIGHT * false_identifications
         + FALSE_UNKNOWN_WEIGHT * false_unknowns
     )
-    backend = [x.backend_seconds for x in trials if x.backend_seconds is not None]
-    calls = [x.call_seconds for x in trials if x.call_seconds is not None]
-    effective = [
-        x.effective_added_seconds
-        for x in trials
-        if x.effective_added_seconds is not None
-    ]
     known_trials = sum(x.actual_user_id is not None for x in trials)
     unknown_trials = len(trials) - known_trials
     return {
@@ -129,102 +161,117 @@ def _evaluate(
         "score": score,
         "similarity_threshold": round(similarity_threshold, 2),
         "margin_threshold": round(margin_threshold, 2),
-        "median_backend_seconds": median(backend) if backend else None,
-        "median_call_seconds": median(calls) if calls else None,
-        "median_effective_added_latency_seconds": median(effective) if effective else None,
+        "median_backend_seconds": median(x.backend_seconds for x in trials),
+        "median_call_seconds": median(x.call_seconds for x in trials),
+        "median_effective_added_latency_seconds": median(x.effective_added_seconds for x in trials),
         "effective_latency_contains_upper_bounds": any(
             x.effective_is_upper_bound for x in trials
         ),
     }
 
 
-def _best(engine_id: str, trials: list[_Trial]) -> dict[str, Any]:
+def _best(engine_id: str, trials: list[_Trial], *, measured: bool = False) -> dict[str, Any]:
+    """Scan the same grid, sorting scores once and calculating medians only once."""
     margin_relevant = any(len(trial.scores) > 1 for trial in trials)
-    margin_steps = (
-        range(0, int(_MARGIN_MAX / _SIMILARITY_STEP) + 1)
-        if margin_relevant
-        else (0,)
-    )
-    best: dict[str, Any] | None = None
-    for similarity_step in range(0, 101):
-        similarity = similarity_step * _SIMILARITY_STEP
-        for margin_step in margin_steps:
-            margin = margin_step * _SIMILARITY_STEP
-            metrics = _evaluate(engine_id, trials, similarity, margin)
-            if best is None or (
-                metrics["score"],
-                -metrics["correct"],
-                -metrics["similarity_threshold"],
-                -metrics["margin_threshold"],
-            ) < (
-                best["score"],
-                -best["correct"],
-                -best["similarity_threshold"],
-                -best["margin_threshold"],
-            ):
-                best = metrics
-    assert best is not None
+    margins = _MARGINS if margin_relevant else (0.0,)
+    # Begin with every trial rejected. At a fixed similarity cutoff, lowering
+    # the margin accepts each candidate once, changing the loss and hit count.
+    baseline_correct = sum(trial.actual_user_id is None for trial in trials)
+    baseline_loss = FALSE_UNKNOWN_WEIGHT * (len(trials) - baseline_correct)
+    changes = []
+    for trial in trials:
+        ranked = sorted(trial.scores.items(), key=lambda item: item[1], reverse=True)
+        candidate, similarity = ranked[0]
+        gap = similarity - ranked[1][1] if len(ranked) > 1 else 2.0
+        if gap <= 0 or similarity < 0:
+            continue
+        resident = trial.actual_user_id is not None
+        hit = candidate == trial.actual_user_id
+        delta_loss = (0 if hit else FALSE_IDENTIFICATION_WEIGHT) - (FALSE_UNKNOWN_WEIGHT if resident else 0)
+        changes.append((similarity, bisect_right(margins, gap) - 1, delta_loss, int(hit) - int(not resident)))
+
+    optimum = None
+    for similarity in _SIMILARITIES:
+        costs = [0] * len(margins)
+        hits = [0] * len(margins)
+        for score, index, cost, delta in changes:
+            if score >= similarity:
+                costs[index] += cost
+                hits[index] += delta
+        loss, correct = baseline_loss, baseline_correct
+        for index in reversed(range(len(margins))):
+            loss += costs[index]
+            correct += hits[index]
+            candidate_key = (loss, -correct, -similarity, -margins[index])
+            if optimum is None or candidate_key < optimum:
+                optimum = candidate_key
+    assert optimum is not None
+    best = _evaluate(engine_id, trials, -optimum[2], -optimum[3])
     best["margin_relevant"] = margin_relevant
+    best["latency_kind"] = "measured" if measured else "projected"
     return best
 
 
-def _prefix_analysis(
-    records: list[dict[str, Any]], prefix_key: str
-) -> dict[str, Any] | None:
-    trials: list[tuple[str, _Trial]] = []
-    for record in records:
-        prefixes = record.get("shadow_prefixes")
-        if not isinstance(prefixes, dict):
+def analyze_live_evaluation(
+    records: list[dict[str, Any]], scope: EvaluationScope | None = None,
+) -> dict[str, Any]:
+    """Compare the active profile set, or the latest comparable set in an offline snapshot."""
+    pairs: list[tuple[dict, _Trial, _Trial]] = []
+    seen: set[str] = set()
+    for record in reversed(records):
+        key = record.get("trial_id")
+        if not isinstance(key, str) or not key or key in seen:
             continue
-        trial = _trial_from_engine(record, prefixes.get(prefix_key))
-        if trial is not None:
-            trials.append(trial)
-    if not trials:
-        return None
-    engine_ids = {item[0] for item in trials}
-    if len(engine_ids) != 1:
-        return None
-    result = _best(next(iter(engine_ids)), [item[1] for item in trials])
-    result["prefix_seconds"] = float(prefix_key)
-    result["projected_early_start"] = True
-    return result
-
-
-def analyze_live_evaluation(records: list[dict[str, Any]]) -> dict[str, Any]:
-    """Compare both engines using only explicit live-test ground truth."""
-    authoritative: list[tuple[str, _Trial]] = []
-    shadow: list[tuple[str, _Trial]] = []
-    for record in records:
-        first = _trial(record, "authoritative")
-        second = _trial(record, "shadow")
-        if first is not None and second is not None:
-            authoritative.append(first)
-            shadow.append(second)
+        pair = _pair(record)
+        if not pair:
+            continue
+        if scope is None:
+            scope = pair[0]
+        if pair[0] == scope:
+            pairs.append((record, pair[1], pair[2]))
+            seen.add(key)
 
     result: dict[str, Any] = {
-        "trial_count": len(authoritative),
+        "trial_count": len(pairs),
+        "saved_trial_count": len(records),
+        "excluded_trial_count": len(records) - len(pairs),
+        "in_sample": True,
         "false_identification_weight": FALSE_IDENTIFICATION_WEIGHT,
         "false_unknown_weight": FALSE_UNKNOWN_WEIGHT,
         "authoritative": None,
         "shadow": None,
-        "shadow_prefixes": {
-            prefix_key: _prefix_analysis(records, prefix_key)
-            for prefix_key in _PREFIX_KEYS
-        },
+        "shadow_prefixes": dict.fromkeys(_PREFIX_KEYS),
     }
-    if not authoritative or len(authoritative) != len(shadow):
+    if not pairs or scope is None:
         return result
 
-    authoritative_ids = {item[0] for item in authoritative}
-    shadow_ids = {item[0] for item in shadow}
-    if len(authoritative_ids) != 1 or len(shadow_ids) != 1:
-        result["mixed_engines"] = True
-        return result
+    comparisons: dict[tuple[int, ...], tuple[dict, dict]] = {}
 
-    auth_trials = [item[1] for item in authoritative]
-    shadow_trials = [item[1] for item in shadow]
-    result["authoritative"] = _best(next(iter(authoritative_ids)), auth_trials)
-    result["shadow"] = _best(next(iter(shadow_ids)), shadow_trials)
-    result["known_trials"] = sum(x.actual_user_id is not None for x in auth_trials)
-    result["unknown_trials"] = len(auth_trials) - result["known_trials"]
+    def compare(indices: tuple[int, ...]) -> tuple[dict, dict]:
+        if indices not in comparisons:
+            comparisons[indices] = (
+                _best(scope.engine_id, [pairs[i][1] for i in indices], measured=True),
+                _best(scope.shadow_engine_id, [pairs[i][2] for i in indices]),
+            )
+        return comparisons[indices]
+
+    active, full = compare(tuple(range(len(pairs))))
+    result.update(authoritative=active, shadow=full,
+                  known_trials=active["known_trials"], unknown_trials=active["unknown_trials"])
+    for key in _PREFIX_KEYS:
+        subset: dict[int, _Trial] = {}
+        for index, (record, _, _) in enumerate(pairs):
+            prefixes = record.get("shadow_prefixes")
+            if not isinstance(prefixes, dict) or (_number(record.get("audio_seconds")) or 0) < float(key):
+                continue
+            prefix = _trial_from_engine(record, prefixes.get(key), scope.profile_signature)
+            if prefix and prefix[0] == scope.shadow_engine_id and prefix[1].scores.keys() == scope.users:
+                subset[index] = prefix[1]
+        if subset:
+            baseline, reference = compare(tuple(subset))
+            result["shadow_prefixes"][key] = {
+                **_best(scope.shadow_engine_id, list(subset.values())),
+                "prefix_seconds": float(key), "projected_early_start": True,
+                "paired_authoritative": baseline, "paired_full": reference,
+            }
     return result

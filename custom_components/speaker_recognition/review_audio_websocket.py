@@ -13,11 +13,14 @@ from .const import DOMAIN
 from .promotions import confirmed_user, promotion_lock, promotion_target
 from .telemetry import ReviewRetention, get_decision_history
 
-_REVIEW_LIMIT = 10
 _FEEDBACK_VALUES = ("correct", "wrong_speaker", "missed_speaker")
 
 
-@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/review_decisions"})
+@websocket_api.websocket_command({
+    vol.Required("type"): f"{DOMAIN}/review_decisions",
+    vol.Optional("scope", default="all"): vol.In(("pending", "reviewed", "all")),
+    vol.Optional("after"): vol.All(str, vol.Length(min=1, max=128)),
+})
 @websocket_api.require_admin
 @callback
 def websocket_review_decisions(
@@ -25,23 +28,12 @@ def websocket_review_decisions(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Return only the newest ten user-facing calibration decisions."""
+    """Return up to ten decisions after filtering, independently of audio retention."""
     history = get_decision_history(hass)
     if history is None:
-        connection.send_result(
-            msg["id"], {"decisions": [], "feedback_count": 0, "max_items": _REVIEW_LIMIT}
-        )
+        connection.send_error(msg["id"], "history_unavailable", "History is unavailable")
         return
-    decisions = history.review_recent(_REVIEW_LIMIT)
-    connection.send_result(
-        msg["id"],
-        {
-            "decisions": decisions,
-            "retention": history.retention_settings(),
-            "feedback_count": sum(1 for item in decisions if item.get("feedback")),
-            "max_items": _REVIEW_LIMIT,
-        },
-    )
+    connection.send_result(msg["id"], history.review_page(msg["scope"], msg.get("after")))
 
 
 @websocket_api.websocket_command(
@@ -162,10 +154,31 @@ def _save_feedback(hass, history, connection, msg, feedback, actual_user_id):
         )
         return
 
-    if not history.add_feedback(msg["decision_id"], feedback, actual_user_id):
+    edit_id = history.add_feedback(msg["decision_id"], feedback, actual_user_id)
+    if not edit_id:
         connection.send_error(msg["id"], "unknown_decision", "Decision was not found")
         return
-    connection.send_result(msg["id"], {"saved": True})
+    connection.send_result(msg["id"], {"saved": True, "edit_id": edit_id})
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): f"{DOMAIN}/review_undo_feedback",
+    vol.Required("decision_id"): str,
+    vol.Required("edit_id"): str,
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def websocket_undo_feedback(hass, connection, msg):
+    """Never undo over another admin's edit or change a promoted label."""
+    async with promotion_lock(hass):
+        history = get_decision_history(hass)
+        key = msg["decision_id"]
+        if promotion_target(hass, key):
+            connection.send_error(msg["id"], "promotion_conflict", "This recording is in use for training.")
+        elif not history or not history.undo_feedback(key, msg["edit_id"]):
+            connection.send_error(msg["id"], "feedback_changed", "This review changed. Refresh the list.")
+        else:
+            connection.send_result(msg["id"], {"undone": True})
 
 
 
@@ -206,6 +219,7 @@ async def websocket_review_dismiss(
 @websocket_api.websocket_command(
     {
         vol.Required("type"): f"{DOMAIN}/review_dismiss_all",
+        vol.Optional("decision_ids"): vol.All([str], vol.Length(min=1, max=10)),
     }
 )
 @websocket_api.require_admin
@@ -215,14 +229,15 @@ async def websocket_review_dismiss_all(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Dismiss all currently pending review decisions."""
+    """Dismiss the confirmed page. Older clients explicitly request the full queue."""
     history = get_decision_history(hass)
     if history is None:
         connection.send_error(msg["id"], "history_unavailable", "History is unavailable")
         return
     try:
         async with promotion_lock(hass):
-            count = await history.dismiss_pending_reviews()
+            ids = set(msg["decision_ids"]) if "decision_ids" in msg else None
+            count = await history.dismiss_pending_reviews(ids)
     except OSError:
         connection.send_error(msg["id"], "save_failed", "Could not verify removal. Check storage and retry.")
         return
@@ -231,6 +246,11 @@ async def websocket_review_dismiss_all(
 
 @websocket_api.websocket_command({
     vol.Required("type"): f"{DOMAIN}/configure_review_audio",
+    vol.Optional("expected"): {
+        vol.Required("enabled"): bool,
+        vol.Required("max_clips"): int,
+        vol.Required("max_days"): int,
+    },
     vol.Required("enabled"): bool,
     vol.Required("max_clips"): vol.All(int, vol.Range(min=1, max=10)),
     vol.Required("max_days"): vol.All(int, vol.Range(min=0, max=3650)),
@@ -267,6 +287,14 @@ async def _update_retention(hass, connection, msg, policy):
     try:
         # A concurrent promotion must finish copying before the clear can return.
         async with promotion_lock(hass):
+            if "expected" in msg:
+                current = history.retention_settings()
+                if any(current[key] != value for key, value in msg["expected"].items()):
+                    connection.send_error(
+                        msg["id"], "settings_changed",
+                        "Review audio settings changed. Check the latest policy and try again.",
+                    )
+                    return
             settings = await history.async_set_retention(policy, clear=policy is None)
     except OSError:
         connection.send_error(msg["id"], "save_failed", "Could not persist audio settings. Check storage and retry.")
@@ -287,6 +315,7 @@ def async_register_review_audio_websocket(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_review_decisions)
     websocket_api.async_register_command(hass, websocket_decision_audio)
     websocket_api.async_register_command(hass, websocket_review_feedback)
+    websocket_api.async_register_command(hass, websocket_undo_feedback)
     websocket_api.async_register_command(hass, websocket_review_dismiss)
     websocket_api.async_register_command(hass, websocket_review_dismiss_all)
     data["review_audio_websocket_registered"] = True

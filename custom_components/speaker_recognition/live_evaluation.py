@@ -14,7 +14,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 
 from .const import DOMAIN
-from .live_evaluation_analysis import analyze_live_evaluation
+from .correlation import RecognitionDiagnostics
+from .live_evaluation_analysis import EvaluationScope, analyze_live_evaluation
 from .recognition import (
     RecognitionResult,
     ShadowRecognitionResult,
@@ -49,6 +50,8 @@ def _shadow_payload(
 ) -> dict[str, Any]:
     return {
         "engine_id": result.engine_id,
+        "profile_signature": result.profile_signature,
+        "latency_kind": "projected",
         "candidate_user_id": result.candidate_user_id,
         "similarity": result.similarity,
         "margin": result.margin,
@@ -70,6 +73,7 @@ class LiveModelEvaluation:
         self._current: dict[str, Any] | None = None
         self._analysis_revision = 0
         self._analysis_cache: dict[str, Any] | None = None
+        self._analysis_scope: EvaluationScope | None = None
         self._analysis_lock = asyncio.Lock()
 
     async def async_load(self) -> None:
@@ -85,21 +89,31 @@ class LiveModelEvaluation:
         self._analysis_cache = None
         self._store.async_delay_save(lambda: {"records": self._records}, _SAVE_DELAY)
 
-    async def async_analysis(self) -> dict[str, Any]:
+    async def async_analysis(self, scope: EvaluationScope | None = None) -> dict[str, Any]:
         """Coalesce polls and calculate each changed snapshot outside HA's loop."""
         async with self._analysis_lock:
-            while self._analysis_cache is None:
+            while self._analysis_cache is None or self._analysis_scope != scope:
                 revision = self._analysis_revision
+                args = () if scope is None else (scope,)
                 result = await self.hass.async_add_executor_job(
-                    analyze_live_evaluation, deepcopy(self._records)
+                    analyze_live_evaluation, deepcopy(self._records), *args
                 )
                 if revision == self._analysis_revision:
                     self._analysis_cache = result
+                    self._analysis_scope = scope
             return deepcopy(self._analysis_cache)
 
     @property
     def records(self) -> list[dict[str, Any]]:
         return [dict(item) for item in self._records]
+
+    def cleanup_snapshot(self) -> tuple[list[str | None], str | None, str | None]:
+        """Identify saved and unfinished trials without copying model scores."""
+        return (
+            [row.get("trial_id") for row in self._records],
+            (self.pending or {}).get("trial_id"),
+            (self._current or {}).get("trial_id"),
+        )
 
     def _prune_stale_current(self) -> None:
         current = self._current
@@ -137,6 +151,7 @@ class LiveModelEvaluation:
         *,
         audio_data: bytes,
         started_at: float,
+        utterance_sequence: int,
     ) -> str | None:
         """Arm one live trial at the authoritative model-call start."""
         self._prune_stale_current()
@@ -150,19 +165,25 @@ class LiveModelEvaluation:
         ):
             return None
 
-        key = _audio_key(audio_data)
+        key = uuid4().hex
         self._current = {
-            "trial_id": uuid4().hex,
+            "trial_id": key,
+            "utterance_sequence": utterance_sequence,
             "created_at": datetime.now(timezone.utc).isoformat(),
-            "_audio_key": key,
+            "_audio_key": _audio_key(audio_data),
             "_pair_started_at": started_at,
         }
         return key
 
+    def abandon_utterance(self, sequence: int) -> None:
+        """A failed or cancelled STT turn will never supply timing or audio."""
+        if self._current is not None and self._current["utterance_sequence"] == sequence:
+            self._current = None
+
     def _current_for_key(self, key: str) -> dict[str, Any] | None:
         self._prune_stale_current()
         current = self._current
-        if not isinstance(current, dict) or current.get("_audio_key") != key:
+        if not isinstance(current, dict) or current.get("trial_id") != key:
             return None
         return current
 
@@ -181,6 +202,8 @@ class LiveModelEvaluation:
         else:
             current["authoritative"] = {
                 "engine_id": result.engine_id,
+                "profile_signature": result.profile_signature,
+                "latency_kind": "measured",
                 "candidate_user_id": result.candidate_user_id,
                 "similarity": result.similarity,
                 "margin": result.margin,
@@ -200,10 +223,11 @@ class LiveModelEvaluation:
         sample_rate: int,
     ) -> bool:
         """Score full and early ECAPA views after Assist without CPU interference."""
-        key = _audio_key(pcm_audio)
-        current = self._current_for_key(key)
-        if current is None or current.get("_shadow_started"):
+        current = self._current
+        if (current is None or not current.get("_timing_attached") or current.get("_shadow_started")
+                or current["_audio_key"] != _audio_key(pcm_audio)):
             return False
+        key = current["trial_id"]
         current["_shadow_started"] = True
 
         async def _score(audio: bytes) -> tuple[ShadowRecognitionResult | None, float]:
@@ -279,13 +303,15 @@ class LiveModelEvaluation:
 
     def attach_assist_timing(self, pcm_audio: bytes, event_data: dict[str, Any]) -> bool:
         """Bind the paired model calls to the exact Assist turn and STT timing."""
-        key = _audio_key(pcm_audio)
-        current = self._current_for_key(key)
-        if current is None:
-            return False
+        self._prune_stale_current()
+        current = self._current
         sequence = event_data.get("utterance_sequence")
+        if (current is None or current.get("_timing_attached")
+                or current["utterance_sequence"] != sequence
+                or current["_audio_key"] != _audio_key(pcm_audio)):
+            return False
+        key = current["trial_id"]
         entity_id = event_data.get("entity_id")
-        current["utterance_sequence"] = sequence if isinstance(sequence, int) else None
         current["stt_entity_id"] = entity_id if isinstance(entity_id, str) else None
         for name in (
             "stt_seconds",
@@ -318,9 +344,15 @@ class LiveModelEvaluation:
         ):
             return
 
+        if engine is current.get("authoritative"):
+            engine["effective_added_latency_seconds"] = pipeline_added
+            engine["effective_added_latency_upper_bound"] = False
+            return
+
         post_prepare_analysis = max(0.0, recognition_seconds - preparation_seconds)
         if pipeline_added > 0:
-            remaining_stt = max(0.0, post_prepare_analysis - pipeline_added)
+            # Negative remaining time is the preparation that ran after STT.
+            remaining_stt = post_prepare_analysis - pipeline_added
             engine["effective_added_latency_seconds"] = max(
                 0.0, call_seconds - remaining_stt
             )
@@ -416,7 +448,7 @@ class LiveModelEvaluation:
             and self._current is None,
             "scoring": self._current is not None,
             "pending": dict(self.pending) if isinstance(self.pending, dict) else None,
-            "trial_count": len(self._records),
+            "saved_trial_count": len(self._records),
         }
 
 
@@ -424,7 +456,9 @@ class LiveEvaluationSpeakerRecognition(SpeakerRecognition):
     """SpeakerRecognition runtime that timestamps opt-in A/B trials."""
 
     async def async_recognize(
-        self, audio_data: bytes, sample_rate: int = 16000
+        self, audio_data: bytes, sample_rate: int = 16000, *,
+        diagnostics: RecognitionDiagnostics | None = None,
+        utterance_sequence: int | None = None,
     ) -> RecognitionResult | None:
         evaluation = get_live_model_evaluation(self.hass)
         started = perf_counter()
@@ -432,13 +466,16 @@ class LiveEvaluationSpeakerRecognition(SpeakerRecognition):
             evaluation.begin_pair(
                 audio_data=audio_data,
                 started_at=started,
+                utterance_sequence=utterance_sequence,
             )
-            if evaluation is not None and self.shadow_ready
+            if evaluation is not None and utterance_sequence is not None and self.shadow_ready
             else None
         )
         result = None
         try:
-            result = await super().async_recognize(audio_data, sample_rate=sample_rate)
+            result = await super().async_recognize(
+                audio_data, sample_rate=sample_rate, diagnostics=diagnostics
+            )
         finally:
             if key is not None and evaluation is not None:
                 evaluation.record_authoritative_result(
@@ -447,10 +484,13 @@ class LiveEvaluationSpeakerRecognition(SpeakerRecognition):
         return result
 
     async def async_test_recognize(
-        self, audio_data: bytes, sample_rate: int = 16000
+        self, audio_data: bytes, sample_rate: int = 16000, *,
+        diagnostics: RecognitionDiagnostics | None = None,
     ) -> RecognitionResult | None:
         """A panel recording is not an Assist turn or a live evaluation."""
-        return await super().async_recognize(audio_data, sample_rate=sample_rate)
+        return await super().async_recognize(
+            audio_data, sample_rate=sample_rate, diagnostics=diagnostics
+        )
 
 
 async def async_setup_live_model_evaluation(hass: HomeAssistant) -> LiveModelEvaluation:

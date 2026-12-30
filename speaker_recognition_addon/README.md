@@ -63,6 +63,21 @@ Enable or disable HTTP access logging.
 - Default: `true`
 - Type: `bool`
 
+### CPU threads
+
+Leave `cpu_threads` at **0** for the Torch runtime default. An integer
+from 1 through 64 sets the CPU threads per operation across both models.
+Restart the app to change it. The standalone service accepts
+`--cpu-threads` or `CPU_THREADS`. The `cpu_threads` field in `/health`
+reports the configured override, with zero meaning automatic.
+
+On a shared CPU, compare automatic, 1, 2 and 4 with the same requests.
+Check the added Assist delay and missed or timed-out matches with and
+without concurrent transcription and enrollment. From a repository
+checkout, `uv run python scripts/encoder_threads.py` times the bundled
+clips and compares their embeddings and scores. This local benchmark
+cannot establish recognition accuracy or measure whole Assist turns.
+
 ### Option: `embeddings_dir`
 
 Directory where voice embeddings are stored.
@@ -93,11 +108,44 @@ The `/health` response includes `status`, `trained`, `enrolled_users`, and encod
 warm-up information. The profile fields let the integration restore recognition
 availability without retraining on each Home Assistant restart.
 
+If recovery of the optional ECAPA profiles fails, the service keeps the
+primary model available. Check `shadow_error` in `/health` and the app log.
+Back up the shadow folder and repair its storage or restore a known-good
+backup before restarting. Avoid deleting a pending transaction journal.
+An error recovering the primary journal still prevents startup.
+
 Update the app before the integration and verify `profile_protocol` is 1.
 The `profile_revisions` map identifies committed profile versions. A busy
 snapshot cannot confirm whether training finished. HA retries from its saved
 media references after an interrupted request. Keep the embeddings and
 enrollment media together when backing up.
+
+On servers advertising `scoped_diagnostics`, POST the eligible
+`profile_revisions` map to `/profiles/diagnostics` to check just those
+voices. An empty map returns no voices. If a revision is stale, refresh
+the roster after HTTP 409. The response echoes the checked revisions.
+Link a warning to an original recording only when the corresponding
+profile has `original_sample_numbers` set to true.
+
+The primary encoder runs one operation at a time. Live recognition gets
+priority between preview and training recordings. One live request can
+wait up to 60 ms for the encoder. A full wait slot or an expired wait
+returns HTTP 503. After two live calls the next queued enrollment or
+sync step gets a turn. A newer preview for the same speaker supersedes the
+older one. A training job can have one queued successor.
+
+Until a successful training commit, recognition sees the previous complete
+profiles. If a removal overtakes training, refresh the roster and check
+the desired profiles before retrying HTTP 409. A scoped sync with
+`remove_revisions` set to an empty map is read-only and leaves pending
+work alone.
+
+`/health` counts primary encoder admission attempts in `recognition_requests`
+and busy responses in `recognition_busy_count`. Both counts reset at service
+startup. Successful `/recognize` responses include queue wait, preprocessing,
+embedding and scoring times in `queue_seconds`, `preprocessing_seconds`,
+`embedding_seconds` and `scoring_seconds`. Their total is part of
+`processing_seconds`. Network and Home Assistant delays are measured separately.
 
 To remove a paired voice use **Voices → Remove selected voice** in HA. Direct
 API clients should always pass `remove_revisions` with `desired_users` to
@@ -115,6 +163,19 @@ Multi-sample enrollment stores a normalized reference centroid per user together
 with all accepted sample embeddings. Retraining one user rebuilds only that
 profile. Legacy single-embedding `.npy` files are loaded for compatibility and
 migrated when that user is retrained.
+
+New or retrained profiles require at least three distinct usable recordings.
+Repeated mono PCM at the same sample rate counts once per person, including
+when calculating outliers and the two strongest example scores. Existing
+profiles remain readable. If a replacement or rebuild lacks three distinct
+usable takes, record fresh samples. A failed replacement leaves the active
+profile intact.
+
+`duplicate_samples` lists excluded one-based positions alongside
+`failed_samples` and `outlier_samples`. When `supports_required_samples` is
+true in `/health`, a transaction may specify `required_samples` with a
+list of one-based positions. If any of those recordings duplicates another
+take or fails quality checks, the entire training request fails.
 
 ## Integration setup
 

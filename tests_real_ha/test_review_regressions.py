@@ -13,6 +13,7 @@ from homeassistant.setup import async_setup_component
 from custom_components.speaker_recognition import async_update_main_listener
 from custom_components.speaker_recognition.const import DOMAIN
 from custom_components.speaker_recognition.live_evaluation import LiveModelEvaluation
+from custom_components.speaker_recognition.live_evaluation_analysis import EvaluationScope
 from custom_components.speaker_recognition.telemetry import DecisionHistory
 
 
@@ -100,6 +101,46 @@ async def test_async_evaluation_status_websocket_returns_a_result(hass, hass_ws_
     result = await client.receive_json()
     assert result["success"] is True
     assert result["result"]["trial_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_two_panels_cannot_label_or_discard_a_different_trial(hass, hass_ws_client):
+    assert await async_setup_component(hass, DOMAIN, {})
+    evaluation = hass.data[DOMAIN]["live_model_evaluation"]
+    first, second = await hass_ws_client(hass), await hass_ws_client(hass)
+    scope = EvaluationScope("resemblyzer", "ecapa_tdnn", "version", frozenset({"alice"}))
+    scores = {
+        "all_scores": {"alice": 0.8}, "candidate_user_id": "alice", "similarity": 0.8,
+        "backend_processing_seconds": 0.1, "call_seconds": 0.2,
+        "effective_added_latency_seconds": 0.01, "profile_signature": scope.profile_signature,
+    }
+    trial = {
+        "authoritative": dict(scores, engine_id=scope.engine_id),
+        "shadow": dict(scores, engine_id=scope.shadow_engine_id),
+    }
+
+    async def request(client, action, **values):
+        await client.send_json_auto_id({"type": f"{DOMAIN}/evaluation_{action}", **values})
+        return await client.receive_json()
+
+    with patch("custom_components.speaker_recognition.shadow_websocket._live_scope", return_value=scope):
+        evaluation.pending = dict(trial, trial_id="one")
+        for client in (first, second):
+            page = await request(client, "status")
+            assert page["result"]["pending"]["trial_id"] == "one"
+        result = await request(first, "label", trial_id="one", actual_user_id="alice")
+        assert result["result"]["trial_count"] == 1
+
+        evaluation.pending = dict(trial, trial_id="two")
+        for action, values in (("label", {"actual_user_id": None}), ("discard", {})):
+            stale = await request(second, action, trial_id="one", **values)
+            assert stale["error"]["code"] == "no_pending_trial"
+            assert not (await request(second, action, **values))["success"]
+            assert evaluation.pending["trial_id"] == "two"
+            assert [row["trial_id"] for row in evaluation.records] == ["one"]
+        result = await request(second, "discard", trial_id="two")
+        assert result["result"]["pending"] is None
+        assert result["result"]["trial_count"] == 1
 
 
 @pytest.mark.asyncio

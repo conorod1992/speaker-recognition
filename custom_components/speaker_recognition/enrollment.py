@@ -19,12 +19,16 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.storage import Store
 
-from .const import CONF_SAMPLES, CONF_VOICE_SAMPLES, DOMAIN
+from .audio import (
+    DuplicateSampleError, decode_persisted_training_wav, read_bounded_wav,
+    take_key, validate_enrollment_pcm,
+)
+from .const import CONF_ENTRY_TYPE, CONF_SAMPLES, CONF_VOICE_SAMPLES, DOMAIN, ENTRY_TYPE_MAIN
 from .profile_state import ENROLLMENT_DIRECTORY, managed_recording_name, managed_reference
 
 ENROLLMENT_PHRASES = (
     "The morning light is warm across the kitchen table.",
-    "Please turn on the hallway lamp before it gets dark.",
+    "The hallway lamp casts a soft glow after dark.",
     "My favorite music sounds best on a quiet afternoon.",
     "A small bird landed beside the open garden gate.",
     "Tomorrow I will remember to water all the plants.",
@@ -50,6 +54,7 @@ class SatelliteEnrollmentSession:
     expiry: asyncio.TimerHandle | None = None
     unsubscribe: Callable[[], None] | None = None
     replacement: dict | None = None
+    is_current: Callable[[], bool] | None = None
 
 
 def _domain_data(hass: HomeAssistant) -> dict:
@@ -138,39 +143,161 @@ async def async_setup_enrollment_drafts(hass: HomeAssistant) -> None:
         await _load_drafts(hass)
 
 
-def _unavailable_recordings(hass, media_ids: set[str]) -> set[str]:
-    """Resolve the bounded pending samples off the event loop."""
+def _wav_key(data: bytes) -> tuple[int, bytes]:
+    return take_key(*decode_persisted_training_wav(data))
+
+
+def _inspect_recordings(hass, media_ids: set[str]) -> tuple[set[str], dict]:
+    """Rebuild in-memory take keys, including drafts saved by older versions."""
     missing = set()
+    keys = {}
     for media_id in media_ids:
         try:
             path = _managed_media_path(hass, media_id)
             if path is not None and path.is_file():
+                keys[media_id] = _wav_key(read_bounded_wav(path))
                 continue
-        except (OSError, RuntimeError):
+        except (OSError, RuntimeError, ValueError):
             pass
         missing.add(media_id)
-    return missing
+    return missing, keys
+
+
+def _pending_ids(data: dict) -> set[str]:
+    return {row["media_content_id"] for row in data.get("promoted_samples", [])} | {
+        sample["media_content_id"]
+        for drafts in data.get("enrollment_staged", {}).values()
+        for sample in drafts.values()
+    }
+
+
+def prune_take_keys(hass: HomeAssistant) -> None:
+    """Forget temporary keys when the corresponding drafts or copies leave the queue."""
+    data = _domain_data(hass)
+    keys = data.get("pending_take_keys", {})
+    for media_id in keys.keys() - _pending_ids(data):
+        keys.pop(media_id)
 
 
 async def async_check_pending_recordings(hass: HomeAssistant) -> None:
     """Check media on setup and reload, never on every status poll."""
     data = _domain_data(hass)
-    media_ids = {row["media_content_id"] for row in data.get("promoted_samples", [])}
-    media_ids.update(
-        sample["media_content_id"]
-        for drafts in data.get("enrollment_staged", {}).values()
-        for sample in drafts.values()
-    )
-    data["unavailable_recordings"] = (
-        await hass.async_add_executor_job(_unavailable_recordings, hass, media_ids)
-        if media_ids else set()
-    )
+    media_ids = _pending_ids(data)
+    missing, keys = await hass.async_add_executor_job(_inspect_recordings, hass, media_ids)
+    # A new take can arrive while a backend reload is reading existing files.
+    old = data.get("pending_take_keys", {})
+    data["pending_take_keys"] = {**{k: v for k, v in old.items() if k not in media_ids}, **keys}
+    data["unavailable_recordings"] = missing
+    prune_take_keys(hass)
+
+
+def pending_duplicates(hass, user_id, promoted) -> tuple[list[int], set[str]]:
+    """Return repeated phrase slots and queued decisions in the proposed order."""
+    keys = _domain_data(hass).get("pending_take_keys", {})
+    seen = set()
+
+    def repeated(item):
+        key = keys.get(item["media_content_id"])
+        if key is None:
+            return False
+        if key in seen:
+            return True
+        seen.add(key)
+        return False
+
+    drafts = sorted(staged_samples(hass, user_id).items())
+    slots = [index for index, item in drafts if repeated(item)]
+    decisions = {item["decision_id"] for item in promoted if repeated(item)}
+    return slots, decisions
+
+
+async def async_check_new_take(
+    hass, user_id, pcm_data, sample_rate, *, sample_index=None, replacement=None,
+) -> tuple[int, bytes]:
+    """Check the proposed recording under the draft lock, excluding the slot being retaken."""
+    from .promotions import pending_promotions
+
+    validate_enrollment_pcm(pcm_data, sample_rate)
+    key = await hass.async_add_executor_job(take_key, pcm_data, sample_rate)
+    keys = _domain_data(hass).get("pending_take_keys", {})
+    for index, item in staged_samples(hass, user_id).items():
+        if index != sample_index and keys.get(item["media_content_id"]) == key:
+            raise DuplicateSampleError(f"Same audio as phrase {index + 1}. Record this one again.")
+    for index, item in enumerate(pending_promotions(hass, user_id), 1):
+        if keys.get(item["media_content_id"]) == key:
+            raise DuplicateSampleError(f"Same audio as queued recording {index}. Choose a different take.")
+    if sample_index is not None and replacement is None:
+        # A full set supersedes the active set. Reusing an old take once is fine.
+        return key
+
+    # An append or single replacement keeps the remaining profile recordings.
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        runtime = getattr(entry, "runtime_data", None)
+        if not hasattr(runtime, "_async_read_media"):
+            continue
+        for row in entry.options.get(CONF_VOICE_SAMPLES, []):
+            if row.get("user") != user_id:
+                continue
+            for index, item in enumerate(profile_recordings(row)):
+                if replacement and index == replacement["index"]:
+                    continue
+                if not isinstance(item, dict) or not item.get("media_content_id"):
+                    continue
+                try:
+                    wav = await runtime._async_read_media(item["media_content_id"])
+                    previous = await hass.async_add_executor_job(_wav_key, wav)
+                except (ValueError, OSError):
+                    # Preserve a new draft through temporary media failures.
+                    # Training rechecks all included WAVs before publishing.
+                    continue
+                if previous == key:
+                    raise DuplicateSampleError(
+                        f"Same audio as profile recording {index + 1}. Choose a different take."
+                    )
+    return key
 
 
 def pending_deletions(saved) -> set[str]:
     """Only queue IDs in the integration's own recording namespace."""
     ids = saved.get("pending_delete") if isinstance(saved, dict) else None
     return {item for item in ids if managed_reference(item)} if isinstance(ids, list) else set()
+
+
+@dataclass
+class JournalProtection:
+    """Unresolved operations and media that can survive a delayed HA options write."""
+
+    recovering: set[str]
+    media_ids: set[str]
+
+    def check_edit(self, user_id: str) -> None:
+        if user_id in self.recovering:
+            raise ValueError("Wait for this voice profile to finish recovery before editing recordings.")
+
+
+async def async_journal_protection(hass: HomeAssistant) -> JournalProtection:
+    """Read durable receipts even before entry setup or while the backend is offline."""
+    protection = JournalProtection(set(), set())
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        if entry.data.get(CONF_ENTRY_TYPE, ENTRY_TYPE_MAIN) != ENTRY_TYPE_MAIN:
+            continue
+        saved = await Store(hass, 1, f"{DOMAIN}.profiles.{entry.entry_id}").async_load()
+        if not saved:
+            continue
+        generation = entry.options.get("profile_generation", 0)
+        configured = _configured_media_ids(entry.options.get(CONF_VOICE_SAMPLES, []))
+        staged = _pending_ids(_domain_data(hass))
+        for section in ("pending", "confirmed", "removing"):
+            for user, item in saved.get(section, {}).items():
+                if section == "pending" or item.get("generation", 0) > generation:
+                    protection.recovering.add(user)
+                if row := item.get("row"):
+                    media = _configured_media_ids([row])
+                    protection.media_ids.update(media)
+                    # Pre-generation receipts can still restore a missing row.
+                    if not item.get("generation") and (media - configured) & staged:
+                        protection.recovering.add(user)
+    return protection
 
 
 async def async_retry_deletions(hass: HomeAssistant, key: str) -> None:
@@ -181,7 +308,12 @@ async def async_retry_deletions(hass: HomeAssistant, key: str) -> None:
         return
     # A user can also pick a panel recording as a native enrollment WAV.
     # Active profile references always take precedence over a stale deletion.
-    retained = _active_media_ids(hass)
+    try:
+        protection = await async_journal_protection(hass)
+    except OSError:
+        # Leave the verified deletion queue intact until recovery can be checked.
+        return
+    retained = _active_media_ids(hass) | protection.media_ids
     disposable = pending - retained
     if disposable and not await hass.async_add_executor_job(_delete_managed, hass, disposable, retained):
         return
@@ -259,6 +391,7 @@ async def async_consume_committed_drafts(hass: HomeAssistant, profiles: list[dic
                 remaining[user_id] = unused
         if remaining != current:
             await _save_drafts(hass, remaining)
+            prune_take_keys(hass)
         await async_retry_deletions(hass, "enrollment_draft_store")
 
 
@@ -340,14 +473,25 @@ async def async_clear_drafts_locked(hass: HomeAssistant) -> None:
     await _save_drafts(hass, {}, discard=[
         item["media_content_id"] for row in drafts.values() for item in row.values()
     ])
+    prune_take_keys(hass)
     await async_retry_deletions(hass, "enrollment_draft_store")
 
 
-async def async_discard_staged_samples(hass: HomeAssistant, user_id: str, *, removing: bool = False) -> int:
+class DraftChangedError(ValueError):
+    """A take changed after an administrator reviewed the draft."""
+
+
+async def async_discard_staged_samples(
+    hass: HomeAssistant, user_id: str, *, removing: bool = False,
+    is_current: Callable[[], bool] | None = None,
+) -> int:
     """Discard uncommitted audio for one user without touching active profiles."""
     async with enrollment_draft_lock(hass):
         await _load_drafts(hass)
         if not removing:
+            (await async_journal_protection(hass)).check_edit(user_id)
+            if is_current is not None and not is_current():
+                raise DraftChangedError("Recordings changed. Refresh before discarding.")
             _check_draft_writable(hass, user_id)
         else:
             for session in list(_satellite_sessions(hass).values()):
@@ -359,6 +503,7 @@ async def async_discard_staged_samples(hass: HomeAssistant, user_id: str, *, rem
             await _save_drafts(
                 hass, staging, discard=[item["media_content_id"] for item in samples.values()]
             )
+            prune_take_keys(hass)
         await async_retry_deletions(hass, "enrollment_draft_store")
         _domain_data(hass).setdefault("enrollment_quality", {}).pop(user_id, None)
         return len(samples)
@@ -402,7 +547,7 @@ async def async_cleanup_orphaned_samples(
     """Reclaim interrupted enrollment files after a safe grace period."""
     from .promotions import pending_promotions
 
-    media_ids: set[str] = set()
+    media_ids = (await async_journal_protection(hass)).media_ids
     for row in configured_samples:
         values = row.get("samples", [])
         for value in values if isinstance(values, list) else [values]:
@@ -465,7 +610,8 @@ async def async_cleanup_managed_samples(
     retained_samples: list[dict] | None = None,
 ) -> bool:
     """Remove superseded panel recordings after a successful profile update."""
-    retained_ids = _configured_media_ids(retained_samples or []) | _active_media_ids(hass)
+    protection = await async_journal_protection(hass)
+    retained_ids = _configured_media_ids(retained_samples or []) | _active_media_ids(hass) | protection.media_ids
     media_ids = _configured_media_ids([row for row in voice_samples if row.get("user") in user_ids])
     return await hass.async_add_executor_job(
         _delete_managed, hass, media_ids - retained_ids, retained_ids
@@ -504,22 +650,24 @@ async def async_stage_pcm_sample(
     *,
     replacement: dict | None = None,
     session: SatelliteEnrollmentSession | None = None,
+    is_current: Callable[[], bool] | None = None,
 ) -> dict[str, float | bool | str]:
     """Persist one enrollment sample and return basic quality metrics."""
     if not 0 <= sample_index < len(ENROLLMENT_PHRASES):
         raise ValueError("Invalid sample index")
-    if sample_rate <= 0 or len(pcm_data) < sample_rate:
-        raise ValueError("Enrollment sample must contain at least 0.5 seconds of audio")
-    if len(pcm_data) > sample_rate * 2 * 30:
-        raise ValueError("Enrollment sample is too long")
-
     async with enrollment_draft_lock(hass):
         await _load_drafts(hass)
+        (await async_journal_protection(hass)).check_edit(user_id)
+        if is_current is not None and not is_current():
+            raise DraftChangedError("Recordings changed. Review the current draft before saving this take.")
         _check_draft_writable(hass, user_id)
         staged = dict(staged_samples(hass, user_id))
         if staged and any(sample.get("replacement") != replacement for sample in staged.values()):
             raise ValueError("Finish or discard this voice's current draft before starting another")
         previous = staged.get(sample_index)
+        key = await async_check_new_take(
+            hass, user_id, pcm_data, sample_rate, sample_index=sample_index, replacement=replacement,
+        )
 
         absolute_path, media_id = _sample_location(hass, user_id, sample_index)
         await hass.async_add_executor_job(_write_wav, absolute_path, pcm_data, sample_rate)
@@ -545,6 +693,8 @@ async def async_stage_pcm_sample(
             _satellite_sessions(hass).pop(session.satellite_id)
             _completed_satellite_captures(hass)[session.session_id] = time.monotonic()
 
+        _domain_data(hass).setdefault("pending_take_keys", {})[media_id] = key
+        prune_take_keys(hass)
         await async_retry_deletions(hass, "enrollment_draft_store")
 
     # Imported lazily so capture/media primitives remain independently reusable.
@@ -578,21 +728,6 @@ def _satellite_sessions(hass: HomeAssistant) -> dict[str, SatelliteEnrollmentSes
     return _domain_data(hass).setdefault("enrollment_satellite_sessions", {})
 
 
-_TURN_MARKER_TTL = 10 * 60.0
-
-
-def _completed_enrollment_turns(hass: HomeAssistant) -> dict[int, float]:
-    """Keep time-bounded completion markers until their conversation consumes them."""
-    return _domain_data(hass).setdefault("completed_enrollment_turns", {})
-
-
-def consume_completed_enrollment_turn(hass: HomeAssistant, sequence: int) -> bool:
-    """Consume only a recent capture marker from the same Assist turn."""
-    turns = _completed_enrollment_turns(hass)
-    timestamp = turns.pop(sequence, None)
-    return timestamp is not None and time.monotonic() - timestamp <= _TURN_MARKER_TTL
-
-
 def _completed_satellite_captures(hass: HomeAssistant) -> dict[str, float]:
     """Return recent satellite capture completions and prune stale entries."""
     completed = _domain_data(hass).setdefault("completed_satellite_captures", {})
@@ -611,6 +746,7 @@ def completed_satellite_capture_ids(hass: HomeAssistant) -> list[str]:
 def start_satellite_session(
     hass: HomeAssistant, user_id: str, satellite_id: str, sample_index: int,
     replacement: dict | None = None,
+    *, is_current: Callable[[], bool] | None = None,
 ) -> str:
     """Expect exactly one enrollment turn from a chosen satellite."""
     session_id = secrets.token_urlsafe(12)
@@ -622,6 +758,7 @@ def start_satellite_session(
         sample_index=sample_index,
         expires_at=time.monotonic() + _SESSION_TIMEOUT,
         replacement=replacement,
+        is_current=is_current,
     )
     _satellite_sessions(hass)[satellite_id] = session
 
@@ -723,20 +860,31 @@ def claim_satellite_enrollment_turn(
         if not _current_session(hass, session):
             retire_satellite_turn(hass, session)
     listening = _listening_satellite_ids(hass)
+    candidates = {
+        satellite: sessions[satellite] for satellite in listening
+        if satellite in sessions and sessions[satellite].claimed_utterance_sequence is None
+    }
+    owner = pipeline_task or asyncio.current_task()
+    tasks = {satellite: _satellite_pipeline_task(hass, satellite) for satellite in candidates}
+    matches = [satellite for satellite, task in tasks.items() if task is not None and task is owner]
+    if len(matches) == 1:
+        # A second listening room must not invalidate an exact task binding.
+        session = candidates[matches[0]]
+        session.source_verified = True
+        session.claimed_utterance_sequence = utterance_sequence
+        return session
+
     if len(listening) != 1:
-        # Never leave an ambiguous armed prompt to absorb the next command.
-        for satellite in listening:
-            if (session := sessions.get(satellite)) and session.claimed_utterance_sequence is None:
+        # Retire ambiguous prompts, never a different pipeline's known task.
+        for satellite, session in candidates.items():
+            if tasks[satellite] is None or tasks[satellite] is owner:
                 retire_satellite_turn(hass, session)
         return None
 
-    session = sessions.get(listening[0])
-    if session is None or session.claimed_utterance_sequence is not None:
+    session = candidates.get(listening[0])
+    if session is None or tasks[session.satellite_id] is not None:
         return None
-    task = _satellite_pipeline_task(hass, session.satellite_id)
-    if task is not None and task is not (pipeline_task or asyncio.current_task()):
-        return None  # A browser or a different pipeline is active.
-    session.source_verified = task is not None
+    # No task inspection is available. Conversation must confirm this room.
     session.claimed_utterance_sequence = utterance_sequence
     return session
 
@@ -766,17 +914,10 @@ async def async_capture_claimed_satellite_sample(
             return False
         await async_stage_pcm_sample(
             hass, session.user_id, session.sample_index, pcm_data, sample_rate,
-            replacement=session.replacement, session=session,
+            replacement=session.replacement, session=session, is_current=session.is_current,
         )
     finally:
         retire_satellite_turn(hass, session)
-    if not from_conversation:
-        completed_turns = _completed_enrollment_turns(hass)
-        now = time.monotonic()
-        for sequence, timestamp in list(completed_turns.items()):
-            if now - timestamp > _TURN_MARKER_TTL:
-                completed_turns.pop(sequence, None)
-        completed_turns[utterance_sequence] = now
     return True
 
 

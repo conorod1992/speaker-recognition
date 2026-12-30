@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+from array import array
+import hashlib
 from io import BytesIO
 from pathlib import Path
+import struct
+import sys
 import wave
 
 UNSUPPORTED_WAV_MESSAGE = (
@@ -11,6 +15,35 @@ UNSUPPORTED_WAV_MESSAGE = (
 )
 MAX_UPLOADED_WAV_SECONDS = 30
 MAX_LOCAL_WAV_BYTES = 16 * 1024 * 1024
+
+
+class DuplicateSampleError(ValueError):
+    """A take duplicates another recording intended for the same profile."""
+
+
+class EnrollmentSampleRateError(ValueError):
+    """A new recording is outside the recognition service's supported range."""
+
+
+def _validate_sample_rate(sample_rate: int) -> None:
+    if not 8000 <= sample_rate <= 96000:
+        raise EnrollmentSampleRateError("Choose a WAV between 8,000 and 96,000 Hz.")
+
+
+def validate_enrollment_pcm(pcm_data: bytes, sample_rate: int) -> None:
+    """Validate new enrollment audio without changing legacy or live STT decoding."""
+    _validate_sample_rate(sample_rate)
+    if len(pcm_data) % 2:
+        raise ValueError("PCM audio has an incomplete 16-bit sample")
+    if len(pcm_data) < sample_rate:
+        raise ValueError("Enrollment sample must contain at least 0.5 seconds of audio")
+    if len(pcm_data) > sample_rate * 2 * MAX_UPLOADED_WAV_SECONDS:
+        raise ValueError("Enrollment sample is too long")
+
+
+def take_key(pcm_data: bytes, sample_rate: int) -> tuple[int, bytes]:
+    """Compare decoded mono PCM and rate without keeping a second copy of audio."""
+    return sample_rate, hashlib.sha256(pcm_data).digest()
 
 
 def read_bounded_wav(path: Path) -> bytes:
@@ -25,7 +58,8 @@ def read_bounded_wav(path: Path) -> bytes:
 
 
 def decode_wav(
-    audio_data: bytes, *, max_duration_seconds: int | None = MAX_UPLOADED_WAV_SECONDS
+    audio_data: bytes, *, max_duration_seconds: int | None = MAX_UPLOADED_WAV_SECONDS,
+    validate_upload_rate: bool = True,
 ) -> tuple[bytes, int]:
     """Decode a PCM WAV file to signed 16-bit mono PCM."""
     try:
@@ -36,6 +70,8 @@ def decode_wav(
                 raise ValueError(UNSUPPORTED_WAV_MESSAGE)
 
             sample_rate = wav_file.getframerate()
+            if validate_upload_rate:
+                _validate_sample_rate(sample_rate)
             channels = wav_file.getnchannels()
             frames = wav_file.getnframes()
             if (
@@ -60,7 +96,7 @@ def decode_persisted_training_wav(audio_data: bytes) -> tuple[bytes, int]:
     rebuilds decode the bounded local file and cap only the in-memory PCM sent to
     the backend. The original WAV on disk is never modified.
     """
-    pcm_data, sample_rate = decode_wav(audio_data, max_duration_seconds=None)
+    pcm_data, sample_rate = decode_wav(audio_data, max_duration_seconds=None, validate_upload_rate=False)
     if sample_rate <= 0:
         return pcm_data, sample_rate
     max_pcm_bytes = sample_rate * 2 * MAX_UPLOADED_WAV_SECONDS
@@ -77,7 +113,7 @@ def prepare_live_pcm(
     audio is not subject to the enrollment/upload duration cap.
     """
     if audio_data.startswith(b"RIFF") and audio_data[8:12] == b"WAVE":
-        return decode_wav(audio_data, max_duration_seconds=None)
+        return decode_wav(audio_data, max_duration_seconds=None, validate_upload_rate=False)
     return pcm_to_mono(audio_data, channels), sample_rate
 
 
@@ -91,6 +127,14 @@ def pcm_to_mono(pcm_data: bytes, channels: int) -> bytes:
         return pcm_data
     if len(pcm_data) % (channels * 2):
         raise ValueError("PCM audio has an incomplete audio frame")
+
+    if channels == 2:
+        # Floor division preserves the historical rounding of negative odd sums.
+        pairs = struct.iter_unpack("<hh", pcm_data)
+        samples_mono = array("h", ((left + right) // 2 for left, right in pairs))
+        if sys.byteorder != "little":
+            samples_mono.byteswap()
+        return samples_mono.tobytes()
 
     mono = bytearray()
     for offset in range(0, len(pcm_data), channels * 2):

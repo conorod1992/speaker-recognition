@@ -32,7 +32,7 @@ async def _promotion_environment(hass, tmp_path, hass_ws_client):
         items = []
         for i in range(5):
             item = await async_stage_pcm_sample(
-                hass, user.id, i, b"\x01\x00" * 16000, 16000
+                hass, user.id, i, b"\x01\x00" * (16000 + i), 16000
             )
             items.append({"media_content_id": item["media_content_id"]})
         samples.append({"user": user.id, "samples": items})
@@ -47,11 +47,14 @@ async def _promotion_environment(hass, tmp_path, hass_ws_client):
     client = await hass_ws_client(hass)
     history = get_decision_history(hass)
 
-    def decision(feedback="missed_speaker", actual=None, audio=True):
-        sequence = len(history.recent(200)) + 1
+    sequence = 0
+
+    def decision(feedback="missed_speaker", actual=None, audio=True, pcm=None):
+        nonlocal sequence
+        sequence += 1
         if audio:
             hass.data[DOMAIN].setdefault("utterance_audio", {})[sequence] = (
-                b"\x02\x00" * 16000,
+                pcm if pcm is not None else b"\x02\x00" * (16000 + sequence),
                 16000,
             )
         ident = history.record_event(
@@ -145,7 +148,7 @@ async def test_promotion_persists_without_training_and_rejects_duplicates(
     await async_setup_promotions(hass)
     assert pending_promotions(hass, alice.id) == pending
     assert not (await send("promote_decision", decision_id=ident))["success"]
-    assert (await send("discard_promoted_samples", user_id=alice.id))["success"]
+    assert (await send("discard_promoted_samples", user_id=alice.id, decision_id=ident, confirm=True))["success"]
     assert not path.exists()
     assert not (await send("promote_decision", decision_id=ident))["success"]
 
@@ -257,7 +260,9 @@ async def test_promoted_and_phrase_samples_share_advisory_preview(hass, promotio
         await async_stage_pcm_sample(hass, alice.id, 0, b"\x03\x00" * 16000, 16000)
         await hass.async_block_till_done()
         assert set(hass.data[DOMAIN]["enrollment_quality"][alice.id]["samples"]) == {0, 6}
-        assert (await send("discard_promoted_samples", user_id=alice.id))["success"]
+        preview = (await send("status"))["result"]["promotion_previews"][alice.id]
+        assert (await send("discard_promoted_samples", user_id=alice.id, confirm=True,
+                           confirmation=preview["confirmation"]))["success"]
         await hass.async_block_till_done()
         assert set(hass.data[DOMAIN]["enrollment_quality"][alice.id]["samples"]) == {0}
 
@@ -365,6 +370,71 @@ async def test_interrupted_promotion_recovers_one_commit(hass, promotion_environ
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("receipt", ["pending", "confirmed", "legacy"])
+async def test_offline_recovery_protects_training_media(hass, promotion_environment, receipt):
+    """A crash can persist the new profile journal before HA flushes its options."""
+    from homeassistant.config_entries import ConfigEntryState
+
+    from custom_components.speaker_recognition.profile_state import mark_change
+    from custom_components.speaker_recognition.recognition import RecognitionBackendUnavailable
+
+    alice, bob, entry, backend, history, decision, send = promotion_environment
+    ident = decision(actual=alice.id)
+    assert (await send("promote_decision", decision_id=ident))["success"]
+    queued = pending_promotions(hass, alice.id)[0]
+    samples = []
+    for i in range(5):
+        take = await async_stage_pcm_sample(hass, alice.id, i, bytes([10 + i, 0]) * 16000, 16000)
+        samples.append({"media_content_id": take["media_content_id"]})
+    samples.append({k: v for k, v in queued.items() if k != "user"})
+    changed = {"user": alice.id, "samples": samples}
+    paths = [_managed_media_path(hass, item["media_content_id"]) for item in samples]
+    state = entry.runtime_data.profiles
+    state.change = mark_change(dict(entry.options), alice.id)["profile_change"]
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    item = state.begin(changed, backend.revisions[alice.id])
+    backend.revisions[alice.id] = item["id"]
+    if receipt != "pending":
+        state.finish(alice.id, item["id"])
+        if receipt == "legacy":
+            state.confirmed[alice.id].pop("generation")
+    await state.save()
+
+    # Even before entry setup, a stale draft must not be disposable.
+    result = await send("discard_staged_samples", user_id=alice.id)
+    assert result["error"]["code"] == "discard_failed"
+    with patch("custom_components.speaker_recognition.async_initialize_recognition",
+               side_effect=RecognitionBackendUnavailable("offline")):
+        assert not await hass.config_entries.async_setup(entry.entry_id)
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+    assert changed not in entry.options["voice_samples"]
+    status = (await send("status"))["result"]
+    result = await send("discard_staged_samples", user_id=alice.id,
+                        draft_confirmation=status["draft_confirmations"][alice.id])
+    assert result["error"]["code"] == "discard_failed"
+    with pytest.raises(ValueError, match="recovery"):
+        await async_stage_pcm_sample(hass, alice.id, 0, bytes(32000), 16000)
+    result = await send("discard_promoted_samples", user_id=alice.id, decision_id=ident, confirm=True)
+    assert result["error"]["code"] == "discard_failed"
+    assert (await send("delete_local_data", confirm=True))["error"]["code"] == "profile_busy"
+    assert len(staged_samples(hass, alice.id)) == 5
+    assert pending_promotions(hass, alice.id) == [queued]
+
+    # A different voice can still record and delete, even during the outage.
+    await async_stage_pcm_sample(hass, bob.id, 0, bytes(32000), 16000)
+    assert (await send("discard_staged_samples", user_id=bob.id))["success"]
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    assert changed in entry.options["voice_samples"]
+    assert not pending_promotions(hass, alice.id)
+    assert not staged_samples(hass, alice.id)
+    assert not any(name == "POST /train" for name, _ in backend.requests)
+    for path in paths:
+        assert await hass.async_add_executor_job(path.is_file)
+    await async_stage_pcm_sample(hass, alice.id, 0, bytes(32000), 16000)
+    assert (await send("discard_staged_samples", user_id=alice.id))["success"]
+
+
+@pytest.mark.asyncio
 async def test_lost_reply_is_checked_against_backend_revision(hass, promotion_environment):
     alice, bob, entry, backend, history, decision, send = promotion_environment
     ident = decision(actual=alice.id)
@@ -466,6 +536,40 @@ async def test_panel_test_does_not_consume_a_live_trial(hass, promotion_environm
     assert result["result"]["available"] is False
     recognize.assert_awaited_once()
     evaluation.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_panel_test_reports_busy_and_measured_scores_without_enrollment(
+    hass, promotion_environment
+):
+    from aiohttp import ClientError
+
+    alice, bob, entry, _backend, _history, _decision, send = promotion_environment
+    wav = _managed_media_path(hass, entry.options["voice_samples"][0]["samples"][0]["media_content_id"])
+    data = base64.b64encode(await hass.async_add_executor_job(wav.read_bytes)).decode()
+    runtime = entry.runtime_data
+    busy = ClientError("private backend response")
+    busy.status = 503
+    with patch.object(runtime, "_async_post", side_effect=busy):
+        response = await send("test_sample", wav_base64=data)
+    assert response["result"] == {"available": False, "recognition_reason": "queue_busy"}
+    success = {
+        "user_id": alice.id, "candidate_user_id": alice.id,
+        "all_scores": {alice.id: .9, bob.id: .4}, "accepted": True, "confidence": .9,
+        "similarity": .9, "margin": .5, "engine_id": runtime.engine_id,
+        "acceptance_thresholds": runtime.acceptance_thresholds or runtime.backend_policy,
+        "processing_seconds": .04, "queue_seconds": .003, "scoring_seconds": .001,
+    }
+    with patch.object(runtime, "_async_post", return_value=success):
+        response = await send("test_sample", wav_base64=data)
+    result = response["result"]
+    assert result["available"] and result["user_id"] == alice.id
+    assert result["profile_signature"] == runtime.profile_signature({alice.id, bob.id})
+    assert result["backend_thresholds"] == success["acceptance_thresholds"]
+    assert result["backend_processing_seconds"] == .04
+    assert result["queue_seconds"] == .003
+    assert not staged_samples(hass, alice.id)
+    assert not pending_promotions(hass)
 
 
 @pytest.mark.asyncio
@@ -1053,8 +1157,10 @@ async def test_failed_audio_deletion_is_reported_and_retried_after_restart(
             roots = hass.config.media_dirs
             if operation == "offline":
                 hass.config.media_dirs = {}
-            for command in ("discard_staged_samples", "discard_promoted_samples"):
-                assert (await send(command, user_id=alice.id))["success"]
+            assert (await send("discard_staged_samples", user_id=alice.id))["success"]
+            ident = pending_promotions(hass)[0]["decision_id"]
+            assert (await send("discard_promoted_samples", user_id=alice.id,
+                               decision_id=ident, confirm=True))["success"]
             hass.config.media_dirs = roots
         elif operation == "retake":
             fresh = await async_stage_pcm_sample(hass, alice.id, 0, bytes(16000), 16000)
