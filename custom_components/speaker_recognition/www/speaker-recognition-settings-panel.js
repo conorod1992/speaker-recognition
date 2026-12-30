@@ -358,12 +358,18 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
         ${chosen === "personalization_only" || chosen === "personalize_all"
           ? `<p>${t(chosen === "personalize_all"
               ? "Administrator and owner matches can share a name without granting account access. A false match can grant an ordinary account’s permissions."
-              : "Voice matching never chooses an account. Signed-in users keep their account.")}</p>
-             ${entry.speaker_note_enabled === false ? `<p>${t("To pass a name to an AI agent, enable the speaker note in the proxy options under Devices & services.")}</p>` : ""}`
+              : "Voice matching never chooses an account. Signed-in users keep their account.")}</p>`
           : `<p class="${chosen === "all_users" ? "warning" : ""}">${t(chosen === "all_users"
               ? "A recording or false match could grant administrator permissions. Voice is not secure authentication."
               : "Anonymous requests can use a matched non-administrator account. A recording or false match could grant that account’s permissions.")}</p>`}
       </div>
+      ${typeof entry.speaker_note_enabled === "boolean" ? `
+        <label class="speakerNote">${t("Include a speaker note")}
+          <input type="checkbox" role="switch" data-field="speaker_note_enabled"
+            aria-describedby="note-help-${this._escape(entry.entry_id)}"
+            ${this._value(entry.entry_id, "speaker_note_enabled") ? "checked" : ""} ${disabled}>
+        </label>
+        <p id="note-help-${this._escape(entry.entry_id)}">${t("Sends your note with each message to the AI agent. By default it includes the speaker’s name or “unknown”. Leave off for the built-in Home Assistant agent.")}</p>` : ""}
     </div>`;
   }
 

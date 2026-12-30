@@ -717,7 +717,11 @@ message, so speaker details can be removed from the system prompt.
 
 To use it:
 
-1. Turn the option on in the proxy's options. It is off by default.
+1. In **Speaker Recognition → Settings**, find your Conversation proxy.
+   Under **Voice permissions**, turn on **Include a speaker note** and select
+   **Save service**. The switch is off by default and independent of account
+   permissions. Edit the note template under **Devices & services** in the
+   proxy's options.
 2. Remove `user_name` and personal details from the agent's prompt.
 3. Tell the agent in its prompt what the note means, and not to read it aloud.
 

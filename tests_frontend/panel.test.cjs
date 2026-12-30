@@ -1494,13 +1494,39 @@ test("a Repairs link selects the relevant proxy once and offers names without ad
   assert.equal(root.activeElement, target);
   changeField(w, target, "personalize_all");
   assert.match(target.closest(".policy").textContent, /without granting account access/);
-  assert.match(target.closest(".policy").textContent, /enable the speaker note/);
+  assert.equal(target.closest(".policy").querySelector('[role="switch"]').checked, false);
   assert.equal(proxy.identity_policy, "non_admins");
   const other = root.querySelector('[data-settings-entry="conversation"] [data-field="identity_policy"]');
   other.focus();
   linked._render();
   assert.equal(root.activeElement, other);
   linked.remove();
+});
+
+test("speaker notes save independently, survive redraw and stay scoped to the edited proxy", async t => {
+  const { p } = setup(t);
+  const proxy = p._settings.conversation_entries[0];
+  Object.assign(proxy, { identity_policy: "personalize_all", speaker_note_enabled: false });
+  p._settings.conversation_entries.push({ ...proxy, entry_id: "other" });
+  const calls = [];
+  p._call = async msg => { calls.push(msg); return {}; };
+  p._refreshSettings = p._refreshCalibration = async () => {};
+  p._activate("settings");
+  const toggle = id => p.shadowRoot.querySelector(`[data-settings-entry="${id}"] [role="switch"]`);
+  const save = () => p.shadowRoot.querySelector('[data-save-conversation="conversation"]').onclick();
+  for (const enabled of [true, false]) {
+    toggle("conversation").click();
+    p._render();
+    assert.equal(toggle("conversation").checked, enabled);
+    assert.equal(toggle("other").checked, false);
+    assert.equal(proxy.speaker_note_enabled, !enabled);
+    await save();
+    assert.deepEqual(JSON.parse(JSON.stringify(calls.at(-1))), {
+      type: "speaker_recognition/update_settings", entry_id: "conversation",
+      expected: { speaker_note_enabled: !enabled }, speaker_note_enabled: enabled,
+    });
+    assert.equal(proxy.speaker_note_enabled, enabled);
+  }
 });
 
 test("voice account permissions require explicit decisions and warn about admin access", async t => {

@@ -255,6 +255,7 @@ def websocket_settings(
         vol.Optional(CONF_SPEAKER_WAIT_MS): vol.All(int, vol.Range(min=0, max=MAX_SPEAKER_WAIT_MS)),
         vol.Optional("conversation_entity"): str,
         vol.Optional(CONF_IDENTITY_POLICY): vol.In(IDENTITY_POLICIES),
+        vol.Optional(CONF_SPEAKER_NOTE_ENABLED): bool,
         vol.Optional("min_confidence"): vol.All(
             vol.Coerce(float), vol.Range(min=0.0, max=1.0)
         ),
@@ -274,8 +275,10 @@ def websocket_update_settings(
         return
 
     entry_type = entry.data.get(CONF_ENTRY_TYPE, ENTRY_TYPE_MAIN)
-    if CONF_IDENTITY_POLICY in msg and entry_type != ENTRY_TYPE_CONVERSATION:
-        connection.send_error(msg["id"], "invalid_entry", "Only Conversation proxies can apply voice identities.")
+    if entry_type != ENTRY_TYPE_CONVERSATION and (
+        CONF_IDENTITY_POLICY in msg or CONF_SPEAKER_NOTE_ENABLED in msg
+    ):
+        connection.send_error(msg["id"], "invalid_entry", "Voice permissions and notes require a Conversation proxy.")
         return
     options = dict(entry.options)
     fields = _editable_settings(entry)
@@ -350,6 +353,8 @@ def websocket_update_settings(
             options[CONF_CONVERSATION_ENTITY] = conversation_entity
         if CONF_IDENTITY_POLICY in msg:
             options[CONF_IDENTITY_POLICY] = msg[CONF_IDENTITY_POLICY]
+        if CONF_SPEAKER_NOTE_ENABLED in msg:
+            options[CONF_SPEAKER_NOTE_ENABLED] = msg[CONF_SPEAKER_NOTE_ENABLED]
         if CONF_MIN_CONFIDENCE in msg:
             threshold = msg[CONF_MIN_CONFIDENCE]
             if not math.isfinite(threshold):

@@ -98,6 +98,7 @@ function fixture() {
         proxy.min_confidence = .84;
         return { new_threshold: .84 };
       case "update_settings":
+        if ("speaker_note_enabled" in msg) proxy.speaker_note_enabled = msg.speaker_note_enabled;
         if (msg.conversation_entity) proxy.conversation_entity = msg.conversation_entity;
         if (msg.identity_policy) {
           proxy.identity_policy = msg.identity_policy;
@@ -371,6 +372,9 @@ test("live requests wait for feedback and permission changes require a separate 
   const policy = el('[data-field="identity_policy"]');
   await policy.selectOption("personalization_only");
   await el(".policy").filter({ hasText: "speaker note" }).waitFor();
+  const note = page.getByRole("switch", { name: "Include a speaker note" });
+  assert.equal(await note.isChecked(), false);
+  await note.press("Space");
   await policy.selectOption("all_users");
   page.once("dialog", dialog => dialog.dismiss());
   await el('[data-save-conversation="agent"]').click();
@@ -379,6 +383,8 @@ test("live requests wait for feedback and permission changes require a separate 
   await el('[data-save-conversation="agent"]').click();
   await el("#settingsNotice").filter({ hasText: "Settings saved" }).waitFor();
   assert.equal(calls.find(msg => msg.type.endsWith("/update_settings")).identity_policy, "non_admins");
+  assert.equal(calls.find(msg => msg.type.endsWith("/update_settings")).speaker_note_enabled, true);
+  assert.equal(await note.isChecked(), true);
   await checkWidth(page);
 });
 

@@ -173,6 +173,14 @@ export const styles = `
   .strictness #strictnessRange { flex: 1; padding-inline: 0; }
   .strictness #backendSimilarity { width: 92px; }
   .policy { margin-top: 16px; }
+  .speakerNote { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; cursor: pointer; }
+  .speakerNote + p { margin-top: 0; color: var(--sub); }
+  @media (forced-colors: none) {
+    label.speakerNote input[role="switch"] { appearance: none; width: 40px; height: 24px; min-height: 0; padding: 3px; margin: 0; border: 0; border-radius: 12px; background: var(--sub); }
+    .speakerNote input::before { content: ""; display: block; width: 18px; height: 18px; border-radius: 50%; background: var(--card); }
+    .speakerNote input:checked { background: var(--accent); }
+    .speakerNote input:checked::before { margin-inline-start: auto; background: var(--on-accent); }
+  }
   .note, .message { background: var(--quiet); padding: 12px 16px; border-radius: 12px; margin: 12px 0; }
   .message.good { background: var(--tint); }
   .message.warning { background: var(--danger-bg); }

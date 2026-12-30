@@ -191,6 +191,31 @@ async def test_explicit_migration_choice_is_scoped_to_one_proxy(hass, hass_ws_cl
     assert entry.options["identity_policy"] == "personalization_only"
 
 
+async def test_panel_notes_preserve_template_and_reject_stale_or_invalid_edits(hass, hass_ws_client):
+    assert await async_setup_component(hass, DOMAIN, {})
+    main, proxy = _main_entry(hass), _conversation_entry(hass)
+    template = "Resident {{ user_name }}"
+    hass.config_entries.async_update_entry(proxy, options={"speaker_note_template": template})
+    client = await hass_ws_client(hass)
+
+    async def write(entry, value, expected):
+        await client.send_json_auto_id({
+            "type": f"{DOMAIN}/update_settings", "entry_id": entry.entry_id,
+            "speaker_note_enabled": value, "expected": {"speaker_note_enabled": expected},
+        })
+        return await client.receive_json()
+
+    assert not (await write(main, True, False))["success"]
+    assert not (await write(proxy, "false", False))["success"]
+    result = (await write(proxy, True, False))["result"]["values"]
+    assert result["speaker_note_enabled"] and result["identity_policy_needs_review"]
+    assert "speaker_note_template" not in result
+    assert (await write(proxy, False, False))["error"]["code"] == "settings_changed"
+    assert proxy.options["speaker_note_enabled"] is True
+    assert (await write(proxy, False, True))["success"]
+    assert proxy.options == {"speaker_note_template": template, "speaker_note_enabled": False}
+
+
 async def test_calibration_rechecks_policy_and_admin_roles_for_old_anonymous_turns(hass):
     assert await async_setup_component(hass, DOMAIN, {})
     await hass.auth.async_create_user("Owner")
