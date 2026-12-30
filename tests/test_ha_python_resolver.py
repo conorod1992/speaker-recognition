@@ -1,10 +1,49 @@
 """Protect stable/upcoming Home Assistant interpreter selection."""
 
+from io import BytesIO
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
 
 import pytest
 
+from scripts import resolve_ha_python as resolver
 from scripts.resolve_ha_python import harness_core_version, latest_harness_version, resolve_python
+
+
+@pytest.mark.parametrize("after", ["10", "Thu, 01 Jan 1970 00:00:10 GMT"])
+def test_rate_limit_retry_honours_server_and_keeps_stdout_clean(after, capsys):
+    limited = HTTPError("url", 429, "limited", {"Retry-After": after}, BytesIO())
+    with patch.object(resolver, "urlopen", side_effect=[limited, BytesIO(b"3.15\n")]), \
+            patch.object(resolver.time, "time", return_value=0), \
+            patch.object(resolver.time, "sleep") as sleep:
+        assert resolve_python("upcoming") == ("dev", "3.15")
+    sleep.assert_called_once_with(10)
+    assert capsys.readouterr().out == ""
+
+
+def test_metadata_retries_are_bounded_and_back_off():
+    with patch.object(resolver, "urlopen", side_effect=URLError("offline")) as read, \
+            patch.object(resolver.time, "sleep") as sleep, pytest.raises(URLError):
+        latest_harness_version()
+    assert read.call_count == 4
+    assert [int(call.args[0]) for call in sleep.call_args_list] == [2, 4, 8]
+
+
+@pytest.mark.parametrize("code", [404, 429])
+def test_permanent_or_long_rate_limit_errors_propagate(code):
+    error = HTTPError("url", code, "failure", {"Retry-After": "90"} if code == 429 else {}, BytesIO())
+    with patch.object(resolver, "urlopen", side_effect=error), \
+            patch.object(resolver.time, "sleep") as sleep, pytest.raises(HTTPError):
+        latest_harness_version()
+    sleep.assert_not_called()
+
+
+def test_retries_json_on_503_but_does_not_retry_invalid_content():
+    failed = HTTPError("url", 503, "unavailable", {}, BytesIO())
+    with patch.object(resolver, "urlopen", side_effect=[failed, BytesIO(b"bad")]), \
+            patch.object(resolver.time, "sleep") as sleep, pytest.raises(ValueError):
+        latest_harness_version()
+    sleep.assert_called_once()
 
 
 def test_extracts_exact_home_assistant_pin() -> None:

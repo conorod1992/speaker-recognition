@@ -3,24 +3,62 @@
 from __future__ import annotations
 
 import argparse
+from email.utils import parsedate_to_datetime
+from http.client import IncompleteRead
 import json
 from pathlib import Path
+import random
 import re
 import sys
+import time
+from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
 CORE_RAW = "https://raw.githubusercontent.com/home-assistant/core"
 PYPI_HARNESS = "https://pypi.org/pypi/pytest-homeassistant-custom-component/json"
 
 
+def _retry_after(value: str | None) -> float:
+    if not value:
+        return 0
+    try:
+        if value.isascii() and value.isdigit():
+            return float(value)
+        return parsedate_to_datetime(value).timestamp() - time.time()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return 0
+
+
+def _read(url: str) -> bytes:
+    """Retry transient metadata failures without ever printing to GitHub outputs."""
+    for attempt in range(4):
+        try:
+            with urlopen(url, timeout=20) as response:
+                return response.read()
+        except (URLError, TimeoutError, ConnectionError, IncompleteRead) as error:
+            if attempt == 3:
+                raise
+            delay = 2 ** (attempt + 1) + random.random()
+            if isinstance(error, HTTPError):
+                error.close()
+                if error.code not in (408, 429, 500, 502, 503, 504):
+                    raise
+                retry_after = _retry_after((error.headers or {}).get("Retry-After"))
+                if retry_after > 60:
+                    # Let CI fail instead of ignoring a long rate-limit window.
+                    raise
+                delay = max(delay, retry_after)
+            print(f"Metadata fetch failed ({error}). Retrying in {delay:.1f}s", file=sys.stderr)
+            time.sleep(delay)
+    raise AssertionError("unreachable")
+
+
 def _get_json(url: str) -> dict:
-    with urlopen(url, timeout=20) as response:
-        return json.load(response)
+    return json.loads(_read(url))
 
 
 def _get_text(url: str) -> str:
-    with urlopen(url, timeout=20) as response:
-        return response.read().decode("utf-8").strip()
+    return _read(url).decode("utf-8").strip()
 
 
 def harness_core_version(requires_dist: list[str]) -> str:
