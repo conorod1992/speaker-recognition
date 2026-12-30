@@ -36,6 +36,11 @@ model runs in the background and cannot apply a Home Assistant account.
    Check **Observed performance** for shadow coverage and the time Assist
    actually waited after transcription.
 
+CAM++ checks for speech locally before enrollment or matching. It needs six
+30 ms frames classified as speech. This can reject short or very quiet takes
+and cannot guarantee that every non-speech sound is rejected. Detection
+preserves the original speech and pauses for the model.
+
 The comparison applies the saved settings for each model to the same labelled
 turns with matching voices and profile revisions. It uses stored scores,
 so it can work with review audio disabled. It adds no saved audio. A missing

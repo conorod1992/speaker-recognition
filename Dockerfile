@@ -36,7 +36,11 @@ CMD ["python", "-m", "speaker_recognition"]
 # Build with --target campplus to omit Torch, Resemblyzer and SpeechBrain.
 FROM common AS campplus
 
-RUN uv pip install --system --no-cache ".[campplus]"
+# Build the WebRTC extension without keeping the compiler in the image.
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev && \
+    uv pip install --system --no-cache ".[campplus]" && \
+    python -c "import webrtcvad; webrtcvad.Vad(3)" && \
+    apt-get purge -y --auto-remove gcc libc6-dev && rm -rf /var/lib/apt/lists/*
 ENV PRIMARY_ENGINE=campplus
 
 FROM common AS full

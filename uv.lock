@@ -278,8 +278,10 @@ campplus = [
     { name = "onnxruntime" },
     { name = "python-dotenv" },
     { name = "scipy" },
+    { name = "setuptools" },
     { name = "typer" },
     { name = "uvicorn" },
+    { name = "webrtcvad" },
 ]
 server = [
     { name = "fastapi" },
@@ -318,12 +320,14 @@ requires-dist = [
     { name = "python-dotenv", marker = "extra == 'server'", specifier = ">=0.20.0" },
     { name = "resemblyzer", marker = "extra == 'server'", specifier = ">=0.1.3" },
     { name = "scipy", marker = "extra == 'campplus'", specifier = ">=1.11.0" },
+    { name = "setuptools", marker = "extra == 'campplus'", specifier = ">=70,<81" },
     { name = "setuptools", marker = "extra == 'server'", specifier = ">=59.6.0,<81" },
     { name = "torch", marker = "extra == 'server'", specifier = ">=1.9.0,<3.0.0", index = "https://download.pytorch.org/whl/cpu" },
     { name = "typer", marker = "extra == 'campplus'", specifier = ">=0.23.2" },
     { name = "typer", marker = "extra == 'server'", specifier = ">=0.23.2" },
     { name = "uvicorn", marker = "extra == 'campplus'", specifier = ">=0.34.0" },
     { name = "uvicorn", marker = "extra == 'server'", specifier = ">=0.16.0" },
+    { name = "webrtcvad", marker = "extra == 'campplus'", specifier = "==2.0.10" },
 ]
 provides-extras = ["campplus", "server"]
 

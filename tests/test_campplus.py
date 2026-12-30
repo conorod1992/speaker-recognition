@@ -22,9 +22,13 @@ from speaker_recognition.models import (
 )
 
 
-def audio(freq: int = 170, rate: int = 16000, seconds: float = 1) -> AudioInput:
-    signal = np.sin(np.arange(int(rate * seconds)) * (2 * np.pi * freq / rate))
-    pcm = (signal * 16000).astype("<i2").tobytes()
+def audio(offset: int = 0, rate: int = 16000, seconds: float = 1, gain: float = 1) -> AudioInput:
+    from scipy.signal import resample_poly
+
+    with wave.open("example_data/speaker1_1.wav", "rb") as wav:
+        signal = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2")
+        samples = resample_poly(signal.astype(np.float32), rate, wav.getframerate())
+    pcm = (samples[offset:offset + int(rate * seconds)] * gain).astype("<i2").tobytes()
     return AudioInput(audio_data=base64.b64encode(pcm).decode(), sample_rate=rate)
 
 
@@ -116,12 +120,38 @@ def test_local_features_match_model_contract_and_load_once(tmp_path, monkeypatch
 
 def test_cam_rejects_unusable_audio_without_loading_the_model(tmp_path):
     engine = cam.CampPlusEngine(str(tmp_path), 1)
-    for clip in [audio(freq=0), audio(seconds=0.1)]:
+    for clip in [audio(gain=0), audio(seconds=0.1)]:
         with pytest.raises(InsufficientSpeechError):
             engine.prepare_audio(clip)
     with pytest.raises(ValueError, match="30 seconds"):
-        engine.prepare_audio(audio(seconds=31))
+        engine.prepare_audio(AudioInput(audio_data=base64.b64encode(b"\x01\x00\x00\x00" * 248000).decode(),
+                                        sample_rate=16000))
     assert engine._session is None
+
+
+@pytest.mark.parametrize("volume", [0.0001, 0.05])
+def test_noise_cannot_reach_cam_inference_or_enrollment(tmp_path, monkeypatch, volume):
+    from speaker_recognition.recognizer import SpeakerRecognizer
+
+    model = SpeakerRecognizer(Config(primary_engine="campplus", embeddings_directory=str(tmp_path)))
+    monkeypatch.setattr(model.engine, "embed_prepared", lambda *_: pytest.fail("noise reached inference"))
+    noise = np.random.default_rng(42).normal(0, volume * 32767, 32000).astype("<i2")
+    clip = AudioInput(audio_data=base64.b64encode(noise.tobytes()).decode(), sample_rate=16000)
+    training = TrainingRequest(voice_samples=[VoiceSample(user="alice", audio=clip)])
+    assert model.enrollment_quality(training).samples[0].assessment == "insufficient_speech"
+    with pytest.raises(ValueError):
+        model.train(training)
+    assert not model.enrolled_users
+    with pytest.raises(InsufficientSpeechError):
+        model.engine.prepare_audio(clip)
+
+
+@pytest.mark.parametrize("gain", [1.0, 0.03])
+def test_short_speech_passes_unchanged(tmp_path, gain):
+    engine = cam.CampPlusEngine(str(tmp_path), 1)
+    clip = audio(seconds=0.75, gain=gain)
+    original = np.frombuffer(base64.b64decode(clip.audio_data), dtype="<i2")
+    np.testing.assert_array_equal(engine.prepare_audio(clip), original / 32768.0)
 
 
 def test_missing_runtime_cannot_produce_a_match_or_publish_a_profile(tmp_path, monkeypatch):

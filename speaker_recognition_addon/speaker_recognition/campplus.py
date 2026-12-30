@@ -51,6 +51,27 @@ def _read_model(path: Path) -> bytes:
     return data
 
 
+def _require_speech(samples: NDArray[np.float32]) -> None:
+    """Use a fresh WebRTC detector for each clip, leaving model input unchanged."""
+    try:
+        vad = import_module("webrtcvad").Vad(3)
+    except ImportError as error:
+        raise EngineLoadError("CAM++ speech detection unavailable") from error
+    # Limit gain on near-silent clips and attenuate loud stationary noise.
+    # The initial detector transient can flag several frames of pure noise.
+    rms = float(np.sqrt(np.mean(samples * samples)))
+    gain = min(10.0, 0.01 / max(rms, 1e-8))
+    frame = _SAMPLE_RATE * 30 // 1000
+    pcm = (np.clip(samples * gain, -1, 1) * 32767).astype("<i2")
+    voiced = 0
+    for start in range(0, len(pcm) - frame + 1, frame):
+        if vad.is_speech(pcm[start:start + frame].tobytes(), _SAMPLE_RATE):
+            voiced += 1
+            if voiced >= 6:  # 180 ms, including the detector's speech tail
+                return
+    raise InsufficientSpeechError("CAM++ requires usable speech")
+
+
 class CampPlusEngine:
     """CPU inference with WeSpeaker's 80-bin, mean-centred Kaldi features."""
 
@@ -93,7 +114,9 @@ class CampPlusEngine:
         if rate != _SAMPLE_RATE:
             factor = gcd(rate, _SAMPLE_RATE)
             samples = resample_poly(samples, _SAMPLE_RATE // factor, rate // factor)
-        return np.asarray(samples, dtype=np.float32)
+        samples = np.asarray(samples, dtype=np.float32)
+        _require_speech(samples)
+        return samples
 
     def _features(self, waveform: NDArray[np.float32]) -> NDArray[np.float32]:
         options = self._kaldi.FbankOptions()

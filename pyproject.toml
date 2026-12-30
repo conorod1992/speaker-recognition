@@ -24,6 +24,8 @@ campplus = [
     "onnxruntime==1.19.2",
     "python-dotenv>=1.0.0",
     "scipy>=1.11.0",
+    "setuptools>=70,<81",
+    "webrtcvad==2.0.10",
     "typer>=0.23.2",
     "uvicorn>=0.34.0",
 ]
