@@ -41,9 +41,10 @@ function fixture() {
   const proxy = {
     entry_id: "agent", conversation_entity: "conversation.home_assistant",
     conversation_options: ["conversation.home_assistant", "conversation.other"], min_confidence: .73,
+    identity_policy: "non_admins", identity_policy_needs_review: true, speaker_note_enabled: false,
   };
   const settings = {
-    main: { entry_id: "main", backend_url: "http://backend:8099", acceptance_thresholds: policy },
+    main: { entry_id: "main", backend_url: "http://backend:8099", acceptance_thresholds: policy, engine_id: "resemblyzer" },
     stt_entries: [{ entry_id: "stt", stt_entity: "stt.whisper", stt_options: ["stt.whisper"], speaker_wait_ms: 300 }],
     conversation_entries: [proxy],
     review_audio: { enabled: true, max_clips: 10, max_days: 0, retained: 2 },
@@ -68,6 +69,9 @@ function fixture() {
       case "review_decisions": {
         const pending = decisions.filter(d => !d.feedback);
         return { decisions: msg.scope === "pending" ? pending : decisions.filter(d => d.feedback),
+          pending_ids: pending.map(d => d.decision_id), reviewed_ids: decisions.filter(d => d.feedback).map(d => d.decision_id),
+          retained_turns: decisions.filter(d => d.has_audio).map(d => d.utterance_sequence),
+          retained_ids: decisions.filter(d => d.has_audio).map(d => d.decision_id),
           pending_count: pending.length, reviewed_count: 26 - pending.length, retention: settings.review_audio };
       }
       case "decision_audio": return { pcm_base64: Buffer.alloc(16000 * 2 * 4).toString("base64"), sample_rate: 16000 };
@@ -78,6 +82,11 @@ function fixture() {
         delete decisions[Number(msg.decision_id)].feedback;
         return {};
       case "calibration_analysis": return {
+        comparison: {
+          residents: 12, guests: 0,
+          primary: { correct_identity: 10, wrong_speaker: 1, median_latency_seconds: .065, similarity_threshold: .55, margin_threshold: .05 },
+          shadow: { correct_identity: 11, wrong_speaker: 0, median_latency_seconds: .083, similarity_threshold: .45, margin_threshold: .05 },
+        },
         analysis_id: "analysis-1", conversation_entries: [{ ...proxy, title: "Main Assist", analysis: {
           labelled_count: 23, ready: true, current_threshold: proxy.min_confidence,
           recommended_threshold: proxy.min_confidence === .73 ? .84 : null,
@@ -89,8 +98,13 @@ function fixture() {
         proxy.min_confidence = .84;
         return { new_threshold: .84 };
       case "update_settings":
-        proxy.conversation_entity = msg.conversation_entity;
-        return { values: { conversation_entity: msg.conversation_entity } };
+        if ("speaker_note_enabled" in msg) proxy.speaker_note_enabled = msg.speaker_note_enabled;
+        if (msg.conversation_entity) proxy.conversation_entity = msg.conversation_entity;
+        if (msg.identity_policy) {
+          proxy.identity_policy = msg.identity_policy;
+          proxy.identity_policy_needs_review = false;
+        }
+        return { values: proxy };
       case "stage_sample":
         status.staged.alice.push(msg.sample_index);
         status.draft_confirmations.alice = "take-" + status.staged.alice.length;
@@ -113,11 +127,11 @@ function fixture() {
       default: throw Error("Unexpected request " + msg.type);
     }
   }
-  return { calls, reply, status, settings };
+  return { calls, reply, status, settings, decisions };
 }
 
 async function openPanel(t, width = 390, { dark = false, language = "en", long = false } = {}) {
-  const { status, settings, calls, reply } = fixture();
+  const { status, settings, calls, reply, decisions } = fixture();
   if (long) {
     status.users[0].name = "Alexandra von Weiden" + "schneider".repeat(4);
     status.satellites[0].name = "Küchenfenster " + "Sprachassistent".repeat(4);
@@ -154,7 +168,14 @@ async function openPanel(t, width = 390, { dark = false, language = "en", long =
       return stream;
     };
     document.querySelector(host).hass = {
-      language, themes: { darkMode: dark }, states: {}, connection: { sendMessagePromise: window.requestHA },
+      language, themes: { darkMode: dark }, states: {}, connection: {
+        sendMessagePromise: window.requestHA,
+        async subscribeMessage(fn, msg) {
+          if (msg.type !== "speaker_recognition/subscribe_reviews") throw new Error("Unexpected subscription");
+          window.notifyReviews = fn;
+          return () => { window.notifyReviews = null; };
+        },
+      },
     };
   }, { host, dark, language });
   await page.locator("#recentRequests").waitFor();
@@ -162,7 +183,7 @@ async function openPanel(t, width = 390, { dark = false, language = "en", long =
   const shot = async name => {
     if (screenshots) await page.screenshot({ path: join(screenshots, name + ".png"), animations: "disabled" });
   };
-  return { page, calls, status, settings, shot };
+  return { page, calls, status, settings, shot, decisions };
 }
 
 async function checkWidth(page) {
@@ -190,12 +211,19 @@ test("all four views fit phone, tablet, desktop and zoomed layouts in Chrome", a
       if (id === "calibration") await page.locator("#identityCalibration").waitFor();
       await checkWidth(page);
       if (width === 390 && ["enrollment", "calibration"].includes(id)) {
-        const button = page.locator(id === "enrollment" ? "#recordBtn" : ".reviewDecision [data-feedback]").first();
+        const button = page.locator(id === "enrollment" ? "#satelliteBtn" : ".reviewDecision [data-feedback]").first();
         const { y, height } = await button.boundingBox();
         assert.ok(y >= 0 && y + height <= 800, "First action must fit on screen");
       }
       await page.mouse.move(0, 0);
       await shot(`${id}-${width}-${language}${dark ? "-dark" : ""}`);
+      if (id === "calibration") {
+        const replay = page.locator("#modelReplay");
+        await replay.locator("summary").click();
+        await checkWidth(page);
+        assert.match(await replay.innerText(), /83 ms/);
+        assert.match(await replay.innerText(), language === "de" ? /Keine Beispiele/ : /No examples/);
+      }
     }
     await page.locator("#tab-settings").press("Home");
     assert.ok(await page.locator("#tab-enrollment:focus").count());
@@ -208,6 +236,7 @@ test("all four views fit phone, tablet, desktop and zoomed layouts in Chrome", a
 test("record across tabs, finish a profile and verify the selected voice in Test", async t => {
   const { page, calls, shot } = await openPanel(t);
   const el = selector => page.locator(selector);
+  await el('[data-source="mic"]').click();
   await el("#recordBtn").click();
   await el("#stopBtn").waitFor();
   await el("#tab-calibration").click();
@@ -216,7 +245,7 @@ test("record across tabs, finish a profile and verify the selected voice in Test
     const root = document.querySelector(host).shadowRoot;
     const level = root.querySelector("#level");
     if (level?.value > 0) window.sawSignal = true;
-    return window.sawSignal && root.querySelector("#elapsed").textContent !== "0:00";
+    return window.sawSignal && /2\d s left/.test(root.querySelector("#elapsed").textContent);
   }, host);
   await shot("recording");
   await el("#stopBtn").click();
@@ -320,12 +349,52 @@ test("review playback, keyboard focus, feedback and settings stay attached to th
   assert.equal(await el('[data-field="min_confidence"]').inputValue(), "0.84");
 });
 
+test("live requests wait for feedback and permission changes require a separate save", async t => {
+  const { page, calls, decisions } = await openPanel(t, 360);
+  const el = selector => page.locator(selector);
+  await el("#tab-calibration").click();
+  await el('[data-review-play="0"]').click();
+  const player = el('[data-review-audio="0"]');
+  await player.evaluate(audio => { audio.pause(); window.beforeUpdate = audio; });
+  const row = el('[data-decision-id="1"]');
+  await row.locator("[data-correct-person]").click();
+  await row.locator("[data-feedback-speaker]").selectOption("ben");
+  decisions.unshift({ ...decisions[0], decision_id: "new", utterance_sequence: 4 });
+  await page.evaluate(() => window.notifyReviews({}));
+  await el("#showNewRequests").waitFor();
+  assert.equal(await row.locator("[data-feedback-speaker]").inputValue(), "ben");
+  await el("#showNewRequests").click();
+  await el('[data-decision-id="new"]').waitFor();
+  assert.equal(await el(".reviewDecision").first().getAttribute("data-decision-id"), "new");
+  assert.ok(await player.evaluate(audio => audio === window.beforeUpdate));
+  assert.equal(await row.locator("[data-feedback-speaker]").inputValue(), "ben");
+  await el("#tab-settings").click();
+  const policy = el('[data-field="identity_policy"]');
+  await policy.selectOption("personalization_only");
+  await el(".policy").filter({ hasText: "speaker note" }).waitFor();
+  const note = page.getByRole("switch", { name: "Include a speaker note" });
+  assert.equal(await note.isChecked(), false);
+  await note.press("Space");
+  await policy.selectOption("all_users");
+  page.once("dialog", dialog => dialog.dismiss());
+  await el('[data-save-conversation="agent"]').click();
+  assert.equal(calls.filter(msg => msg.type.endsWith("/update_settings")).length, 0);
+  await policy.selectOption("non_admins");
+  await el('[data-save-conversation="agent"]').click();
+  await el("#settingsNotice").filter({ hasText: "Settings saved" }).waitFor();
+  assert.equal(calls.find(msg => msg.type.endsWith("/update_settings")).identity_policy, "non_admins");
+  assert.equal(calls.find(msg => msg.type.endsWith("/update_settings")).speaker_note_enabled, true);
+  assert.equal(await note.isChecked(), true);
+  await checkWidth(page);
+});
+
 test("denied permission, missing devices and service outages offer recovery actions", async t => {
   const { page, shot, status } = await openPanel(t);
   const el = selector => page.locator(selector);
   await page.evaluate(() => {
     navigator.mediaDevices.getUserMedia = async () => { throw new DOMException("Denied", "NotAllowedError"); };
   });
+  await el('[data-source="mic"]').click();
   await el("#recordBtn").click();
   await page.getByText("Could not access the microphone", { exact: false }).waitFor();
   assert.equal(await el("#stopBtn").count(), 0);

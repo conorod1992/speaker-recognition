@@ -65,8 +65,10 @@ Enable or disable HTTP access logging.
 
 ### CPU threads
 
-Leave `cpu_threads` at **0** for the Torch runtime default. An integer
-from 1 through 64 sets the CPU threads per operation across both models.
+New installs use **1** to limit contention with speech recognition on shared
+hosts. Existing settings are preserved. Set `cpu_threads` to **0** to keep
+the native runtime and environment defaults, or 1–64 to set the thread
+count for OpenMP, OpenBLAS, MKL and inference.
 Restart the app to change it. The standalone service accepts
 `--cpu-threads` or `CPU_THREADS`. The `cpu_threads` field in `/health`
 reports the configured override, with zero meaning automatic.
@@ -77,6 +79,29 @@ without concurrent transcription and enrollment. From a repository
 checkout, `uv run python scripts/encoder_threads.py` times the bundled
 clips and compares their embeddings and scores. This local benchmark
 cannot establish recognition accuracy or measure whole Assist turns.
+
+### Overlapping requests
+
+One additional live recognition can wait up to `recognition_grace_ms`
+(default **180**, range 0–500). Set 0 to fail immediately when busy.
+Further arrivals get a busy response immediately. This setting does
+not extend the Home Assistant recognition deadline. The standalone
+equivalents are `--recognition-grace-ms` and `RECOGNITION_GRACE_MS`.
+
+### Speaker models
+
+The full app uses `primary_engine: resemblyzer` and `shadow_engine: none`.
+For an optional local comparison, select `campplus` or `ecapa_tdnn` as the
+shadow engine. Restart the app and reload the integration. A shadow match
+never changes the active result. See the [CAM++ guide](../docs/campplus.md)
+for model attribution, offline installation, interpreting guest matches,
+switching to CAM++ and rolling back.
+
+Use `primary_engine: campplus` and `shadow_engine: none` to run CAM++ alone.
+The same model cannot run in both roles. Optional model weights are fetched
+on first use and cached in `model_cache_dir` (default
+`/share/speaker_recognition/models`). The app checks the pinned CAM++ file
+before loading. Rebuilding profiles requires access to saved enrollment WAVs.
 
 ### Option: `embeddings_dir`
 
@@ -108,11 +133,19 @@ The `/health` response includes `status`, `trained`, `enrolled_users`, and encod
 warm-up information. The profile fields let the integration restore recognition
 availability without retraining on each Home Assistant restart.
 
-If recovery of the optional ECAPA profiles fails, the service keeps the
+If recovery of the optional shadow profiles fails, the service keeps the
 primary model available. Check `shadow_error` in `/health` and the app log.
 Back up the shadow folder and repair its storage or restore a known-good
 backup before restarting. Avoid deleting a pending transaction journal.
-An error recovering the primary journal still prevents startup.
+
+If the primary transaction cannot be verified, `/health` reports
+`profile_recovery_required` while the app pauses recognition and writes.
+Back up the full embeddings directory, HA configuration and enrollment
+media. Restore a known-good backup, fix storage or open **Settings → System
+→ Repairs**. When safe, the repair offers to preserve the affected files
+in a private quarantine folder and rebuild from readable recordings. Review
+the counts first. Quarantined files contain voice data. Protect them and
+include them when planning permanent deletion.
 
 Update the app before the integration and verify `profile_protocol` is 1.
 The `profile_revisions` map identifies committed profile versions. A busy
@@ -158,6 +191,11 @@ Speaker embeddings are stored in `/share/speaker_recognition/embeddings`.
 Because `/share` is mapped read/write by Supervisor, embeddings survive app
 container rebuilds and upgrades. Uninstalling the app does not remove files in
 the shared folder automatically.
+
+The original Resemblyzer profiles stay in the top-level embeddings folder.
+Primary CAM++ profiles live under `primary/campplus` and each optional engine
+uses its own folder under `shadow`. If a profile is removed while an engine is
+inactive, select it in the same role and reload HA to finish pending cleanup.
 
 Multi-sample enrollment stores a normalized reference centroid per user together
 with all accepted sample embeddings. Retraining one user rebuilds only that

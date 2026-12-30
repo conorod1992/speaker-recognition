@@ -32,6 +32,7 @@ pytestmark = pytest.mark.asyncio
 ])
 async def test_reason_and_acknowledged_timing_survive_history_merge(hass, monkeypatch, cause, reason):
     assert await async_setup_component(hass, DOMAIN, {})
+    await hass.auth.async_create_user("Owner")
     user = await hass.auth.async_create_user("Review test")
     main = assist._main_entry(hass)
     main.mock_state(hass, ConfigEntryState.LOADED)

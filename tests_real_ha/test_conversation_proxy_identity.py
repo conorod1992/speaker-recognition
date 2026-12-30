@@ -194,6 +194,7 @@ async def test_real_config_flow_creates_conversation_proxy_entry(
     assert entry.data[CONF_ENTRY_TYPE] == ENTRY_TYPE_CONVERSATION
     assert entry.data[CONF_CONVERSATION_ENTITY] == SOURCE_ENTITY_ID
     assert entry.data[CONF_MIN_CONFIDENCE] == MIN_CONFIDENCE
+    assert entry.data["identity_policy"] == "non_admins"
     assert entry.unique_id == f"{ENTRY_TYPE_CONVERSATION}_{SOURCE_ENTITY_ID}"
 
 
@@ -273,6 +274,7 @@ async def test_recognized_user_enriches_anonymous_conversation_context(
     hass: HomeAssistant,
 ) -> None:
     """A high-confidence recognized HA user becomes the downstream context user."""
+    await hass.auth.async_create_user("Owner")
     alice = await hass.auth.async_create_user("Alice")
     main = _main_entry(hass)
     entity = _proxy_entity(hass, main)

@@ -13,7 +13,10 @@ export ACCESS_LOG=$(bashio::config 'access_log')
 if bashio::config.has_value 'cpu_threads'; then
     export CPU_THREADS=$(bashio::config 'cpu_threads')
 else
-    export CPU_THREADS=0
+    export CPU_THREADS=1
+fi
+if bashio::config.has_value 'recognition_grace_ms'; then
+    export RECOGNITION_GRACE_MS=$(bashio::config 'recognition_grace_ms')
 fi
 export EMBEDDINGS_DIR=$(bashio::config 'embeddings_dir')
 if bashio::config.has_value 'model_cache_dir'; then
@@ -21,10 +24,19 @@ if bashio::config.has_value 'model_cache_dir'; then
 else
     export MODEL_CACHE_DIR="/share/speaker_recognition/models"
 fi
+if bashio::config.has_value 'primary_engine'; then
+    export PRIMARY_ENGINE=$(bashio::config 'primary_engine')
+else
+    export PRIMARY_ENGINE="resemblyzer"
+fi
 if bashio::config.has_value 'shadow_engine'; then
     export SHADOW_ENGINE=$(bashio::config 'shadow_engine')
 else
     export SHADOW_ENGINE="none"
+fi
+if [[ "${CAMPPLUS_ONLY:-false}" == "true" ]] && [[ "$PRIMARY_ENGINE" != campplus || "$SHADOW_ENGINE" != none ]]; then
+    bashio::log.fatal "The CAM++-only build requires primary_engine=campplus and shadow_engine=none."
+    exit 1
 fi
 export API_TOKEN=$(bashio::config 'api_token')
 export ALLOW_INSECURE_REMOTE=$(bashio::config 'allow_insecure_remote')

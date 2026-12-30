@@ -158,7 +158,7 @@ def test_evaluation_ui_surfaces_duration_table_and_per_turn_prefix_diagnostics()
         INTEGRATION / "www" / "speaker-recognition-evaluation-panel.js"
     ).read_text(encoding="utf-8")
 
-    assert "ECAPA audio-length experiment" in frontend
+    assert "{shadow} audio-length experiment" in frontend
     assert "Eligible labelled trials" in frontend
     assert '["1.0", "1.5", "2.0"]' in frontend
     assert "prefix.paired_full" in frontend
@@ -166,7 +166,7 @@ def test_evaluation_ui_surfaces_duration_table_and_per_turn_prefix_diagnostics()
     assert "2.5 s" not in frontend
     assert "Projected Assist latency" in frontend
     assert "same labelled turns" in frontend
-    assert "ECAPA early-audio diagnostics" in frontend
+    assert "{shadow} early-audio diagnostics" in frontend
 
 
 def test_updated_evaluation_modules_compile() -> None:

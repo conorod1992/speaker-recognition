@@ -600,8 +600,10 @@ async def test_conversation_checks_current_revision_before_applying_identity(
     ):
         await proxy.async_process(_input(user_id=incoming))
     assert source.received.context.user_id == (alice.id if turn == "current" else incoming)
-    assert history.recent()[0]["identity_applied"] is (
-        None if turn == "authenticated" else turn == "current"
+    row = history.recent()[0]
+    assert row["identity_applied"] is (True if turn == "current" else None)
+    assert row["identity_blocked_reason"] == (
+        "stale_profile" if turn in ("changed", "pending") else None
     )
 
 

@@ -1,10 +1,12 @@
 """Data models for speaker recognition."""
 
-from typing import Annotated, Optional
+from pathlib import Path
+from typing import Annotated, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from speaker_recognition.const import (
+    CAMPPLUS_ENGINE_ID,
     DEFAULT_ACCESS_LOG,
     DEFAULT_ALLOW_INSECURE_REMOTE,
     DEFAULT_API_TOKEN,
@@ -15,9 +17,10 @@ from speaker_recognition.const import (
     DEFAULT_LOG_LEVEL,
     DEFAULT_MODEL_CACHE_DIR,
     DEFAULT_PORT,
-    DEFAULT_SHADOW_ENGINE,
+    DEFAULT_RECOGNITION_GRACE_MS,
     MAX_AUDIO_BASE64_CHARS,
     MAX_CPU_THREADS,
+    MAX_RECOGNITION_GRACE_MS,
     MAX_SAMPLE_RATE,
     MAX_TRAINING_AUDIO_BYTES,
     MAX_TRAINING_SAMPLES,
@@ -33,22 +36,48 @@ class AcceptanceThresholds(BaseModel):
     min_margin: float = Field(0.05, ge=0.0, le=1.0, allow_inf_nan=False)
 
 
+CAMPPLUS_DEFAULTS = AcceptanceThresholds(min_similarity=0.45, min_margin=0.05)
+RESEMBLYZER_DEFAULTS = AcceptanceThresholds(min_similarity=0.55, min_margin=0.05)
+
+
 class Config(BaseModel):
     """Application configuration."""
 
     model_config = ConfigDict(validate_assignment=True)
 
-    acceptance_thresholds: AcceptanceThresholds = AcceptanceThresholds(min_similarity=0.55, min_margin=0.05)
+    acceptance_thresholds: AcceptanceThresholds = RESEMBLYZER_DEFAULTS
     host: str = DEFAULT_HOST
     port: int = DEFAULT_PORT
     log_level: str = DEFAULT_LOG_LEVEL
     access_log: bool = DEFAULT_ACCESS_LOG
     cpu_threads: int = Field(default=DEFAULT_CPU_THREADS, strict=True, ge=0, le=MAX_CPU_THREADS)
+    recognition_grace_ms: int = Field(
+        default=DEFAULT_RECOGNITION_GRACE_MS, strict=True, ge=0, le=MAX_RECOGNITION_GRACE_MS
+    )
     embeddings_directory: str = DEFAULT_EMBEDDINGS_DIR
     model_cache_directory: str = DEFAULT_MODEL_CACHE_DIR
-    shadow_engine: str = DEFAULT_SHADOW_ENGINE
+    primary_engine: Literal["resemblyzer", "campplus"] = "resemblyzer"
+    shadow_engine: Literal["none", "ecapa_tdnn", "campplus"] = "none"
     api_token: str = DEFAULT_API_TOKEN
     allow_insecure_remote: bool = DEFAULT_ALLOW_INSECURE_REMOTE
+
+    @model_validator(mode="after")
+    def _engine_defaults(self) -> "Config":
+        if self.primary_engine == self.shadow_engine:
+            raise ValueError("Select different primary and shadow engines")
+        if "acceptance_thresholds" not in self.model_fields_set:
+            # Do not mark the engine default as an explicit user override.
+            defaults = CAMPPLUS_DEFAULTS if self.primary_engine == CAMPPLUS_ENGINE_ID else RESEMBLYZER_DEFAULTS
+            object.__setattr__(self, "acceptance_thresholds", defaults)
+        return self
+
+    @property
+    def profile_directory(self) -> Path:
+        """Preserve the original directory layout for existing Resemblyzer profiles."""
+        root = Path(self.embeddings_directory)
+        if self.primary_engine != DEFAULT_ENGINE_ID:
+            return root / "primary" / self.primary_engine
+        return root
 
 
 class AudioInput(BaseModel):
@@ -309,6 +338,14 @@ class DenoiseResult(BaseModel):
     engine: str = "rnnoise"
 
 
+class ProfileRecoveryRequest(BaseModel):
+    """Explicit consent for one exact damaged primary storage snapshot."""
+
+    model_config = ConfigDict(extra="forbid")
+    confirm: bool = Field(strict=True)
+    recovery_token: str = Field(pattern=r"^[a-f0-9]{32}$")
+
+
 class HealthResponse(BaseModel):
     """Health check response data model."""
 
@@ -324,10 +361,15 @@ class HealthResponse(BaseModel):
     profile_revisions: dict[str, str] = Field(default_factory=dict)
     shadow_profile_revisions: dict[str, str] = Field(default_factory=dict)
     invalid_profile_count: int = 0
+    profile_recovery_required: bool = False
+    profile_recovery_error: Optional[str] = None
+    profile_recovery_token: Optional[str] = None
+    profile_recovery_files: int = 0
     trained: bool = False
     enrolled_users: list[str] = Field(default_factory=list)
     encoder_ready: bool = False
     cpu_threads: int = DEFAULT_CPU_THREADS
+    recognition_grace_ms: int = DEFAULT_RECOGNITION_GRACE_MS
     warmup_seconds: Optional[float] = None
     warmup_error: Optional[str] = None
     engine_id: str = DEFAULT_ENGINE_ID

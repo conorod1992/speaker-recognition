@@ -65,6 +65,8 @@ class ProfileState:
 
     def __init__(self, base_url: str):
         self.backend = hashlib.sha256(base_url.rstrip("/").encode()).hexdigest()
+        self.engine_id = "resemblyzer"
+        self.shadow_id: str | None = None
         self.store: Any = None
         self.confirmed: dict[str, dict] = {}
         self.pending: dict[str, dict] = {}
@@ -76,6 +78,58 @@ class ProfileState:
         self.unpaired: set[str] = set()
         self.generation = 0
         self._saved: dict | None = None
+
+    def select_engines(self, primary: str, shadow: str | None) -> None:
+        """Bind existing receipts to the model that issued them.
+
+        A switch can reuse saved recordings, never an old embedding. Remember
+        only revision IDs for the inactive models. On return they authorize a
+        rebuild or a pending removal only if the remote copy is unchanged.
+        """
+        self.engine_id, self.shadow_id = primary, shadow
+        for removing, rows in ((False, self.confirmed), (True, self.removing)):
+            for item in rows.values():
+                if item.get("local_only"):
+                    continue
+                old = item.get("engine_id", "resemblyzer")
+                old_shadow = item.get("shadow_id", "ecapa_tdnn")
+                if old == primary and (not shadow or old_shadow == shadow):
+                    continue
+                # Account for an in-flight shadow write before rotating its
+                # source revision, including a lost acknowledgement.
+                owned = set(item.get("shadow_owned", []))
+                if not removing and item.get("shadow_enabled") and item.get("revision"):
+                    owned.add(shadow_revision(item["revision"]))
+                if removing and item.get("complete"):
+                    owned.clear()
+                if shadow and old_shadow != shadow:
+                    others = item.setdefault("other_shadows", {})
+                    if owned:
+                        others[old_shadow] = sorted(owned)
+                    owned = set(others.pop(shadow, []))
+                    item.update(shadow_id=shadow, shadow_revision=None)
+                item.update(shadow_owned=sorted(owned), shadow_enabled=False)
+                if old != primary:
+                    prior = item.setdefault("other_primaries", {})
+                    if item.get("revision") and not item.get("primary_complete"):
+                        prior[old] = item["revision"]
+                    revision = prior.pop(primary, None)
+                    item.update(engine_id=primary, revision=revision)
+                    if removing:
+                        item["primary_complete"] = revision is None
+                    else:
+                        item.update(needs_rebuild=True, details=None)
+                if removing:
+                    item["complete"] = bool(item.get("primary_complete") and not owned)
+
+    def engine_receipt(self, previous: dict) -> dict:
+        """Carry the other models' ownership proofs through training or deletion."""
+        return {
+            "engine_id": self.engine_id,
+            "shadow_id": self.shadow_id or previous.get("shadow_id", "ecapa_tdnn"),
+            "other_primaries": previous.get("other_primaries", {}),
+            "other_shadows": previous.get("other_shadows", {}),
+        }
 
     async def open(
         self, store, rows: list[dict], change: dict | None, generation: int = 0
@@ -167,11 +221,13 @@ class ProfileState:
         user = row["user"]
         existing = self.pending.get(user)
         change = self.change if self.requested_user == user else {}
-        if (existing and existing["row"] == row and existing["expected_revision"] == revision
+        if (existing and existing.get("engine_id", "resemblyzer") == self.engine_id
+                and existing["row"] == row and existing["expected_revision"] == revision
                 and (not change or existing["id"] == change.get("id"))):
             return existing
         prior = self.confirmed.get(user, {})
         item = {
+            "engine_id": self.engine_id,
             "id": change.get("id") or uuid4().hex,
             "generation": change.get("generation", prior.get("generation", 0)),
             "row": row,
@@ -193,6 +249,7 @@ class ProfileState:
         if previous.get("revision") and previous.get("shadow_enabled"):
             owned.add(shadow_revision(previous["revision"]))
         self.confirmed[user] = {
+            **self.engine_receipt(previous),
             "shadow_owned": sorted(owned), "shadow_enabled": previous.get("shadow_enabled", False),
             "supersedes": item.get("supersedes"),
             "generation": item.get("generation", 0),
@@ -221,6 +278,7 @@ class ProfileState:
             owned.add(shadow_revision(previous["revision"]))
         change = self.change if self.change.get("user") == user else {}
         self.removing[user] = {
+            **self.engine_receipt(previous),
             "id": change.get("id") or uuid4().hex,
             "generation": change.get("generation", previous.get("generation", 0)),
             "supersedes": previous.get("id"),

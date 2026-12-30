@@ -96,12 +96,20 @@ class ProfileTooLarge(ValueError):
     """An individual profile cannot be split without losing recordings."""
 
 
+class _ShadowBusy(OSError):
+    """The backend declined a shadow training request before it started."""
+
+
 class InsufficientSpeechError(RuntimeError):
     """The backend found no usable speech in this recording."""
 
 
 class RecognitionBackendUnavailable(RuntimeError):
     """Raised when the Speaker Recognition backend cannot provide valid status."""
+
+
+class ProfileRecoveryRequired(RecognitionBackendUnavailable):
+    """The backend cannot establish the last committed primary profiles."""
 
 
 @dataclass(frozen=True)
@@ -154,6 +162,7 @@ class SpeakerRecognition:
         self.hass = hass
         self.voice_samples = voice_samples
         self.backend_unavailable = False
+        self.recovery_required = False
         self.acceptance_thresholds: dict[str, float] | None = None
         self._trained = False
         self._enrolled_users: set[str] = set()
@@ -246,6 +255,18 @@ class SpeakerRecognition:
             allow_redirects=False,
             timeout=ClientTimeout(total=timeout_seconds),
         ) as response:
+            if (path in ("/recognize", "/shadow/train") and response.status == 503
+                    and getattr(response, "content_type", None) == "application/json"):
+                body = await response.json()
+                detail = body.get("detail") if isinstance(body, dict) else None
+                if path == "/shadow/train" and detail in (
+                    {"code": "shadow_busy"}, "Shadow engine is temporarily busy",
+                ):
+                    raise _ShadowBusy
+                if detail in (
+                    {"code": "profile_recovery_required"}, {"code": "primary_model_unavailable"},
+                ):
+                    raise OSError("Primary recognition unavailable")
             if path == "/recognize" and response.status == 422:
                 body = await response.json()
                 detail = body.get("detail") if isinstance(body, dict) else None
@@ -301,6 +322,10 @@ class SpeakerRecognition:
             or not all(isinstance(user, str) and user for user in users)
         ):
             return "backend_incompatible"
+        self.recovery_required = health.get("profile_recovery_required") is True
+        if self.recovery_required and health.get("profile_protocol") == 1:
+            # A new installation must be able to connect to open HA Repairs.
+            return None
         if health.get("status") == "degraded" or health.get("encoder_ready") is False:
             return "backend_starting"
         return None
@@ -445,6 +470,7 @@ class SpeakerRecognition:
         confirmed = self.profiles.confirmed
         return fingerprint({
             "backend": self.profiles.backend,
+            **({"engine": self.engine_id} if self.engine_id != DEFAULT_ENGINE_ID else {}),
             "versions": {
                 user: self._revisions.get(user) or confirmed.get(user, {}).get("id")
                 or fingerprint(confirmed.get(user, {}).get("row"))
@@ -474,7 +500,8 @@ class SpeakerRecognition:
     def revision_token(self, user: str) -> str:
         """Bind explicit administrator confirmation to this backend and revision."""
         revision = self._revisions.get(user, "legacy" if user in self._enrolled_users else "absent")
-        return hashlib.sha256(f"{self.profiles.backend}:{user}:{revision}".encode()).hexdigest()
+        key = f"{self.profiles.backend}:{self.engine_id}:{user}:{revision}"
+        return hashlib.sha256(key.encode()).hexdigest()
 
     def _confirmed_replacement(self, user: str) -> bool:
         change = self.profiles.change
@@ -489,6 +516,14 @@ class SpeakerRecognition:
             revision = self._revisions.get(user)
             pending = state.pending.get(user)
             prior = state.confirmed.get(user)
+            if pending and pending.get("engine_id", DEFAULT_ENGINE_ID) != self.engine_id:
+                # A lost acknowledgement on a disabled model cannot be proved
+                # by observing a different engine's profile directory.
+                if self._confirmed_replacement(user) and state.requested_user == user:
+                    self._enrolled_users.discard(user)
+                    continue
+                self.conflicts.add(user)
+                continue
             if pending and self.versioned and pending["id"] == revision:
                 state.finish(user, revision)
                 prior = state.confirmed[user]
@@ -510,17 +545,20 @@ class SpeakerRecognition:
                     pending["expected_revision"] = None
                 continue
             if prior is None and pending is None:
-                # Adopt only existing, configured profiles on an in-place
-                # upgrade. Never claim unknown profiles at a new destination.
-                if state.switched or state.initialized or state.change.get("user") == user:
+                # Only Resemblyzer predates the HA journal. Even a matching
+                # account ID cannot prove ownership of a newer model's copy
+                # when the local journal was lost or restored separately.
+                if (self.engine_id != DEFAULT_ENGINE_ID or state.switched
+                        or state.initialized or state.change.get("user") == user):
                     self.conflicts.add(user)
                     continue
-                prior = {"row": row, "revision": revision}
-                if user in self._shadow_revisions:
+                prior = {"row": row, "revision": revision, **state.engine_receipt({})}
+                if state.shadow_id == "ecapa_tdnn" and user in self._shadow_revisions:
                     # An in-place upgrade can have two independent legacy hashes.
                     prior["shadow_owned"] = [self._shadow_revisions[user]]
                 state.confirmed[user] = prior
-            if prior and self.versioned and prior.get("revision") is None:
+            if (prior and self.versioned and prior.get("revision") is None
+                    and not prior.get("needs_rebuild")):
                 prior["revision"] = revision
             if (prior and not pending and prior.get("revision") != revision) or (
                 pending and pending.get("expected_revision") != revision
@@ -534,7 +572,7 @@ class SpeakerRecognition:
                     self._restore_confirmed_row(user, prior)
                 continue
             if (pending or state.requested_user == user or user in self._uncertain
-                    or (prior and prior["row"] != row)):
+                    or (prior and (prior.get("needs_rebuild") or prior["row"] != row))):
                 self._enrolled_users.discard(user)
         state.initialized = True
         await state.save()
@@ -547,8 +585,19 @@ class SpeakerRecognition:
         """Refresh authoritative and optional shadow profile status."""
         try:
             response = await self._async_get("/health")
+            self.recovery_required = response.get("profile_recovery_required") is True
+            if self.recovery_required:
+                # An uncertain roster is never an empty installation. Neither
+                # adoption nor automatic retraining is safe until confirmation.
+                self._trained = False
+                self._enrolled_users.clear()
+                self._shadow_enrolled_users.clear()
+                self._shadow_engine_id = None
+                raise ProfileRecoveryRequired
             if response.get("profiles_busy"):
                 raise ValueError("Profile update is in progress")
+            if response.get("encoder_ready") is False:
+                raise ValueError("Primary speaker model is unavailable")
             protocol = response.get("profile_protocol")
             if "profile_protocol" in response and (type(protocol) is not int or protocol != 1):
                 raise ValueError("Unsupported profile transaction protocol")
@@ -556,7 +605,7 @@ class SpeakerRecognition:
             self.scoped_diagnostics = self.versioned and response.get("scoped_diagnostics") is True
             self.supports_required_samples = self.versioned and response.get("supports_required_samples") is True
             self.engine_id = response.get("engine_id", DEFAULT_ENGINE_ID)
-            defaults = response.get("acceptance_thresholds", self.backend_policy)
+            defaults = response.get("acceptance_thresholds", {"min_similarity": 0.55, "min_margin": 0.05})
             if (not isinstance(self.engine_id, str) or not self.engine_id
                     or not isinstance(defaults, dict)
                     or not _number(defaults.get("min_similarity"), 0, 1)
@@ -597,6 +646,7 @@ class SpeakerRecognition:
             ) from error
 
         self._enrolled_users = set(enrolled_users)
+        self.profiles.select_engines(self.engine_id, shadow_engine_id)
         await self._reconcile_revisions()
         self._trained = trained and bool((self.configured_users - self.conflicts) & self._enrolled_users)
         self._shadow_engine_id = shadow_engine_id
@@ -697,6 +747,8 @@ class SpeakerRecognition:
             sent = True
             response = await self._async_post("/train", payload)
             self._validate_training_response(response, expected)
+            if response.get("engine_id", self.engine_id) != self.engine_id:
+                raise ValueError("Unexpected primary model in training response")
             if self.versioned and response.get("profile_revisions") != {user: operation["id"]}:
                 raise ValueError("Missing or stale transaction receipt")
             self.training_details[user] = {
@@ -716,6 +768,7 @@ class SpeakerRecognition:
                     try:
                         health = await self._async_get("/health")
                         committed = (not health.get("profiles_busy")
+                                     and health.get("engine_id", DEFAULT_ENGINE_ID) == self.engine_id
                                      and self._revision_map(health, "profile_revisions").get(user) == operation["id"])
                     except (ClientError, OSError, ValueError, TypeError, asyncio.TimeoutError):
                         committed = False
@@ -788,7 +841,7 @@ class SpeakerRecognition:
         prior = self.profiles.confirmed.get(user)
         if prior:
             self._restore_confirmed_row(user, prior)
-        if (prior and user not in self.conflicts
+        if (prior and not prior.get("needs_rebuild") and user not in self.conflicts
                 and self._revisions.get(user) == prior["revision"]
                 and (self.versioned or user in self._enrolled_users)):
             self._enrolled_users.add(user)
@@ -801,7 +854,8 @@ class SpeakerRecognition:
 
     async def async_train_shadow(self, user_ids: set[str]) -> bool:
         """Best-effort training for the experimental engine only."""
-        if not self._shadow_engine_id or len(user_ids) != 1:
+        engine = self._shadow_engine_id
+        if not engine or len(user_ids) != 1:
             return False
         user = next(iter(user_ids))
         source = self._revisions.get(user)
@@ -821,10 +875,7 @@ class SpeakerRecognition:
                 return False
         try:
             samples, expected_users = await self._async_training_payload(user_ids)
-            if (not samples or expected_users != user_ids
-                    or row != index_profiles(self.voice_samples).get(user)
-                    or source != self._revisions.get(user)
-                    or user not in await self._eligible_users()):
+            if not samples or expected_users != user_ids:
                 return False
             payload: dict[str, Any] = {"voice_samples": samples}
             if self.versioned:
@@ -833,8 +884,30 @@ class SpeakerRecognition:
                     "expected_revision": expected,
                 }
                 payload["source_revision"] = source
-            response = await self._async_post("/shadow/train", payload, timeout_seconds=300)
+            # A previous score can still hold the backend's shadow lock.
+            # Only retry explicit refusals, never an ambiguous write or a
+            # model failure. Revalidate consent after each asynchronous wait.
+            for delay in (0, 0.25, 0.75):
+                if delay:
+                    await asyncio.sleep(delay)
+                if (user not in await self._eligible_users()
+                        or row != index_profiles(self.voice_samples).get(user)
+                        or engine != self._shadow_engine_id
+                        or source != self._revisions.get(user)
+                        or expected != self._shadow_revisions.get(user)
+                        or user in self.conflicts or user in self.shadow_conflicts):
+                    return False
+                try:
+                    response = await self._async_post("/shadow/train", payload, timeout_seconds=300)
+                    break
+                except _ShadowBusy:
+                    continue
+            else:
+                _LOGGER.warning("Experimental shadow profile training is still busy")
+                return False
             trained_users = self._validate_training_response(response, expected_users)
+            if response.get("engine_id", self._shadow_engine_id) != self._shadow_engine_id:
+                raise ValueError("Unexpected shadow model in training response")
             if self.versioned:
                 if response.get("profile_revisions") != {user: target}:
                     raise ValueError("Invalid shadow training receipt")
@@ -976,6 +1049,9 @@ class SpeakerRecognition:
     ) -> RecognitionResult | None:
         """Recognize speaker from audio data without delaying Assist indefinitely."""
         details = diagnostics if diagnostics is not None else RecognitionDiagnostics()
+        if self.recovery_required:
+            details.recognition_reason = "backend_unavailable"
+            return None
         if not self._trained:
             details.recognition_reason = "backend_unavailable" if self.backend_unavailable else "no_profiles"
             return None

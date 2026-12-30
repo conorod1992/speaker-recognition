@@ -12,8 +12,10 @@ RUN apt-get update \
     && /opt/speaker-recognition/bin/pip install --no-cache-dir --upgrade pip \
     && rm -rf /var/lib/apt/lists/*
 
-COPY requirements.txt ./
-RUN /opt/speaker-recognition/bin/pip install --no-cache-dir -r requirements.txt
+ARG CAMPPLUS_ONLY=false
+COPY requirements.txt requirements-campplus.txt ./
+RUN if [ "$CAMPPLUS_ONLY" = "true" ]; then requirements=requirements-campplus.txt; else requirements=requirements.txt; fi \
+    && /opt/speaker-recognition/bin/pip install --no-cache-dir -r "$requirements"
 # Keep the RNNoise runtime packaged for future experimentation, but production
 # startup/API code does not import it or allocate RNNoise state.
 RUN /opt/speaker-recognition/bin/pip install --no-cache-dir --no-deps pyrnnoise==0.4.3
@@ -22,6 +24,7 @@ RUN /opt/speaker-recognition/bin/pip install --no-cache-dir --no-deps pyrnnoise=
 FROM ghcr.io/home-assistant/base-debian:bookworm
 
 ARG BUILD_ARCH="unknown"
+ARG CAMPPLUS_ONLY=false
 ARG BUILD_VERSION="3.4.1"
 
 LABEL \
@@ -45,10 +48,10 @@ RUN apt-get update \
 COPY --from=builder /opt/speaker-recognition /opt/speaker-recognition
 COPY speaker_recognition ./speaker_recognition
 
-ENV PATH="/opt/speaker-recognition/bin:${PATH}"
+ENV PATH="/opt/speaker-recognition/bin:${PATH}" CAMPPLUS_ONLY=${CAMPPLUS_ONLY}
 
 COPY rootfs /
 
 RUN chmod a+x /etc/s6-overlay/s6-rc.d/speaker-recognition/run \
     && SPEAKER_RECOGNITION_SKIP_WARMUP=1 /opt/speaker-recognition/bin/python -c \
-        "import ctypes; from speaker_recognition.api import app; from speaker_recognition.neural_denoise import rnnoise_frame_size; ctypes.CDLL('libgomp.so.1'); assert app.title and rnnoise_frame_size() == 480"
+        "import ctypes, os, kaldi_native_fbank, onnxruntime; from speaker_recognition.models import config; config.primary_engine = 'campplus' if os.environ['CAMPPLUS_ONLY'] == 'true' else 'resemblyzer'; from speaker_recognition.api import app; from speaker_recognition.neural_denoise import rnnoise_frame_size; ctypes.CDLL('libgomp.so.1'); assert app.title and rnnoise_frame_size() == 480"

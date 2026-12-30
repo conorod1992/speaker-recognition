@@ -69,6 +69,7 @@ def test_training_cannot_hold_an_assist_turn_indefinitely():
         with pytest.raises(HTTPException) as exc:
             api.recognize(None)
         assert exc.value.status_code == 503
-        assert .04 < perf_counter() - start < .5
+        assert api.health_check().recognition_grace_ms == 180
+        assert .14 < perf_counter() - start < .6
     assert api._RECOGNIZER_LOCK.acquire_live(0)
     api._RECOGNIZER_LOCK.release()

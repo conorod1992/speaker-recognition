@@ -52,11 +52,24 @@ class SpeakerRecognitionEvaluationPanel extends BasePanel {
   _formatEngineName(engineId) {
     if (engineId === "resemblyzer") return "Resemblyzer";
     if (engineId === "ecapa_tdnn") return "ECAPA-TDNN";
-    return engineId || "Unknown engine";
+    if (engineId === "campplus") return "CAM++";
+    return engineId || this._t("Unknown engine");
+  }
+
+  _modelPair(data, scores = null) {
+    const status = data.shadow_status || {};
+    const active = scores?.authoritative?.engine_id || status.primary_engine_id ||
+      data.authoritative?.engine_id || this._settings?.main?.engine_id;
+    const other = scores?.shadow?.engine_id || status.engine_id || data.shadow?.engine_id;
+    return {
+      primary: active ? this._formatEngineName(active) : this._t("The active model"),
+      shadow: other && other !== active ? this._formatEngineName(other) : this._t("The comparison model"),
+      option: active === "campplus" ? "ecapa_tdnn" : "campplus",
+    };
   }
 
   _evaluationUserName(userId) {
-    if (!userId) return "Not enrolled";
+    if (!userId) return this._t("Not enrolled");
     const users = this._status && Array.isArray(this._status.users) ? this._status.users : [];
     const match = users.find(user => user.id === userId);
     return match ? match.name : userId;
@@ -91,12 +104,15 @@ class SpeakerRecognitionEvaluationPanel extends BasePanel {
   }
 
   _renderComparisonTable(data) {
+    const t = this._label.bind(this);
+    const pair = this._modelPair(data, data);
     const authoritative = data.authoritative;
     const shadow = data.shadow;
     if (!authoritative || !shadow) {
       return `<div class="comparisonEmpty">
-        <strong>No comparable A/B trials yet</strong>
-        <p class="muted">Start testing, use Assist normally, then tell the evaluator who actually spoke. There is no trial limit. Clear saved trials when you are finished.</p>
+        <strong>${t("No comparable A/B trials yet")}</strong>
+        ${data.shadow_status?.enabled && data.shadow_status.ready
+          ? `<p class="muted">${t("Start testing, use Assist normally, then tell the evaluator who actually spoke. Clear saved trials when you are finished.")}</p>` : ""}
       </div>`;
     }
 
@@ -114,12 +130,14 @@ class SpeakerRecognitionEvaluationPanel extends BasePanel {
       ["Median effective Assist latency", "effective"],
     ];
     return `<div class="comparisonTableWrap"><table class="comparisonTable">
-      <thead><tr><th>Metric</th><th>${this._escape(this._formatEngineName(authoritative.engine_id))}<span>Active</span></th><th>${this._escape(this._formatEngineName(shadow.engine_id))}<span>Shadow</span></th></tr></thead>
-      <tbody>${rows.map(([label, key]) => `<tr><th>${this._escape(label)}</th><td>${this._escape(this._metricValue(authoritative, key))}</td><td>${this._escape(this._metricValue(shadow, key))}</td></tr>`).join("")}</tbody>
+      <thead><tr><th>${t("Metric")}</th><th>${this._escape(pair.primary)}<span>${t("Active")}</span></th><th>${this._escape(pair.shadow)}<span>${t("Shadow")}</span></th></tr></thead>
+      <tbody>${rows.map(([label, key]) => `<tr><th>${t(label)}</th><td>${this._escape(this._metricValue(authoritative, key))}</td><td>${this._escape(this._metricValue(shadow, key))}</td></tr>`).join("")}</tbody>
     </table></div>`;
   }
 
   _renderPrefixComparisonTable(data) {
+    const t = this._label.bind(this);
+    const pair = this._modelPair(data, data);
     const prefixes = data.shadow_prefixes || {};
     const rows = [
       ["Eligible labelled trials", "trials"],
@@ -138,18 +156,21 @@ class SpeakerRecognitionEvaluationPanel extends BasePanel {
       if (!prefix?.paired_full || !prefix?.paired_authoritative) return "";
       const columns = [prefix, prefix.paired_full, prefix.paired_authoritative];
       return `<div class="comparisonTableWrap"><table class="comparisonTable prefixTable">
-        <thead><tr><th>Metric</th><th>ECAPA ${duration} s (projected)</th><th>ECAPA full (projected)</th><th>Active (measured)</th></tr></thead>
-        <tbody>${rows.map(([label, key]) => `<tr><th>${this._escape(label)}</th>${columns.map(column => `<td>${this._escape(this._metricValue(column, key))}</td>`).join("")}</tr>`).join("")}</tbody>
+        <thead><tr><th>${t("Metric")}</th>
+          <th>${t("{shadow} {duration} s (projected)", { ...pair, duration })}</th>
+          <th>${t("{shadow} full (projected)", pair)}</th><th>${t("{primary} (measured)", pair)}</th></tr></thead>
+        <tbody>${rows.map(([label, key]) => `<tr><th>${t(label)}</th>${columns.map(column => `<td>${this._escape(this._metricValue(column, key))}</td>`).join("")}</tr>`).join("")}</tbody>
       </table></div>`;
     }).join("");
     return tables ? `<div class="prefixExperiment">
-      <h3>ECAPA audio-length experiment</h3>
-      <p>Each table compares the same labelled turns with the current profile versions. Sample sizes may differ across durations. Only the active Assist delay was measured.</p>
+      <h3>${t("{shadow} audio-length experiment", pair)}</h3>
+      <p>${t("Each table compares the same labelled turns with the current profile versions. Sample sizes may differ across durations. Only the active Assist delay was measured.")}</p>
       ${tables}
     </div>` : "";
   }
 
-  _renderPendingPrefixDiagnostics(pending) {
+  _renderPendingPrefixDiagnostics(pending, pair) {
+    const t = this._label.bind(this);
     const prefixes = pending && pending.shadow_prefixes;
     if (!prefixes || typeof prefixes !== "object" || !Object.keys(prefixes).length) return "";
     const rows = ["1.0", "1.5", "2.0"].filter(key => prefixes[key]).map(key => {
@@ -157,21 +178,23 @@ class SpeakerRecognitionEvaluationPanel extends BasePanel {
       return `<tr><th>${this._escape(`${key} s`)}</th><td>${this._escape(this._evaluationUserName(engine.candidate_user_id))}</td><td>${this._escape(Number(engine.similarity).toFixed(3))}</td><td>${this._escape(this._evalMs(engine.backend_processing_seconds))}</td><td>${this._escape(this._pendingLatency(engine))}</td></tr>`;
     }).join("");
     if (!rows) return "";
-    return `<div class="prefixPending"><h4>ECAPA early-audio diagnostics</h4><div class="comparisonTableWrap"><table class="comparisonTable pendingTable">
-      <thead><tr><th>Audio used</th><th>Candidate</th><th>Similarity</th><th>Backend time</th><th>Projected Assist latency</th></tr></thead>
+    return `<div class="prefixPending"><h4>${t("{shadow} early-audio diagnostics", pair)}</h4><div class="comparisonTableWrap"><table class="comparisonTable pendingTable">
+      <thead><tr>${["Audio used", "Candidate", "Similarity", "Backend time", "Projected Assist latency"].map(label => `<th>${t(label)}</th>`).join("")}</tr></thead>
       <tbody>${rows}</tbody>
     </table></div></div>`;
   }
 
   _renderPendingDiagnostics(data) {
+    const t = this._label.bind(this);
     const pending = data.pending;
     if (!pending) return "";
+    const pair = this._modelPair(data, pending);
     if (pending.authoritative_error || pending.shadow_error || !pending.authoritative || !pending.shadow) {
-      const error = pending.authoritative_error || pending.shadow_error || "The paired score was incomplete.";
+      const error = pending.authoritative_error || pending.shadow_error || this._t("The paired score was incomplete.");
       return `<div class="evaluationPending">
-        <h3>Trial could not be scored</h3>
+        <h3>${t("Trial could not be scored")}</h3>
         <p>${this._escape(error)}</p>
-        <button id="evaluationDiscardBtn" class="secondary">Discard and wait for another</button>
+        <button id="evaluationDiscardBtn" class="secondary">${t("Discard and wait for another")}</button>
       </div>`;
     }
 
@@ -193,55 +216,57 @@ class SpeakerRecognitionEvaluationPanel extends BasePanel {
     if (configured.length === 1) {
       const userId = configured[0];
       const name = this._evaluationUserName(userId);
-      groundTruth = `<div class="groundTruth"><strong>Was that ${this._escape(name)}?</strong><div class="evaluationButtons">
-        <button data-evaluation-user="${this._escape(userId)}">Yes — ${this._escape(name)}</button>
-        <button data-evaluation-user="__unknown__" class="secondary">No — someone not enrolled</button>
-        <button id="evaluationDiscardBtn" class="secondary">Discard trial</button>
+      groundTruth = `<div class="groundTruth"><strong>${t("Was that {name}?", { name })}</strong><div class="evaluationButtons">
+        <button data-evaluation-user="${this._escape(userId)}">${t("Yes")} · ${this._escape(name)}</button>
+        <button data-evaluation-user="__unknown__" class="secondary">${t("No — someone not enrolled")}</button>
+        <button id="evaluationDiscardBtn" class="secondary">${t("Discard trial")}</button>
       </div></div>`;
     } else {
-      groundTruth = `<div class="groundTruth"><strong>Who actually spoke?</strong><div class="evaluationButtons">
-        <select id="evaluationGroundTruthSelect" aria-label="Who actually spoke?">
-          <option value="" ${!this._evaluationGroundTruth ? "selected" : ""}>Choose who spoke</option>
+      groundTruth = `<div class="groundTruth"><strong>${t("Who actually spoke?")}</strong><div class="evaluationButtons">
+        <select id="evaluationGroundTruthSelect" aria-label="${t("Who actually spoke?")}">
+          <option value="" ${!this._evaluationGroundTruth ? "selected" : ""}>${t("Choose who spoke")}</option>
           ${configured.map(userId => `<option value="${this._escape(userId)}" ${this._evaluationGroundTruth === userId ? "selected" : ""}>${this._escape(this._evaluationUserName(userId))}</option>`).join("")}
-          <option value="__unknown__" ${this._evaluationGroundTruth === "__unknown__" ? "selected" : ""}>Someone not enrolled</option>
+          <option value="__unknown__" ${this._evaluationGroundTruth === "__unknown__" ? "selected" : ""}>${t("Someone not enrolled")}</option>
         </select>
-        <button id="evaluationSaveGroundTruthBtn" ${this._evaluationGroundTruth ? "" : "disabled"}>Save ground truth</button>
-        <button id="evaluationDiscardBtn" class="secondary">Discard trial</button>
+        <button id="evaluationSaveGroundTruthBtn" ${this._evaluationGroundTruth ? "" : "disabled"}>${t("Save ground truth")}</button>
+        <button id="evaluationDiscardBtn" class="secondary">${t("Discard trial")}</button>
       </div></div>`;
     }
 
     return `<div class="evaluationPending">
-      <div class="pendingHeading"><div><h3>Utterance scored</h3><p class="muted">Both engines heard the exact same buffered Assist audio.</p></div>${stt}</div>
+      <div class="pendingHeading"><div><h3>${t("Utterance scored")}</h3><p class="muted">${t("Both engines heard the exact same buffered Assist audio.")}</p></div>${stt}</div>
       <div class="comparisonTableWrap"><table class="comparisonTable pendingTable">
-        <thead><tr><th>Diagnostic</th><th>${this._escape(this._formatEngineName(auth.engine_id))}</th><th>${this._escape(this._formatEngineName(shadow.engine_id))}</th></tr></thead>
-        <tbody>${diagnostics.map(row => `<tr><th>${this._escape(row[0])}</th><td>${this._escape(row[1])}</td><td>${this._escape(row[2])}</td></tr>`).join("")}</tbody>
+        <thead><tr><th>${t("Diagnostic")}</th><th>${this._escape(pair.primary)}</th><th>${this._escape(pair.shadow)}</th></tr></thead>
+        <tbody>${diagnostics.map(row => `<tr><th>${t(row[0])}</th><td>${this._escape(row[1])}</td><td>${this._escape(row[2])}</td></tr>`).join("")}</tbody>
       </table></div>
-      ${this._renderPendingPrefixDiagnostics(pending)}
-      <p class="muted latencyNote">Effective Assist latency accounts for STT and recognition running in parallel. A ≤ value is a conservative upper bound on turns where STT was still running after the current analysis finished.</p>
+      ${this._renderPendingPrefixDiagnostics(pending, pair)}
+      <p class="muted latencyNote">${t("Effective Assist latency accounts for parallel transcription and voice matching. A ≤ value marks an upper bound when transcription was still running.")}</p>
       ${groundTruth}
     </div>`;
   }
 
   _evaluationState(data) {
     const status = data && data.shadow_status ? data.shadow_status : {};
-    if (!status.enabled) return { label: "Disabled", className: "comparison-disabled", text: "ECAPA shadow evaluation is not enabled." };
+    if (!status.enabled) return { label: "Disabled", className: "comparison-disabled", text: "No comparison model is enabled." };
     if (!status.ready) return { label: "Preparing profiles", className: "comparison-preparing", text: "Wait for the shadow profile to finish preparing before starting a test." };
     if (data.pending) return { label: "Ground truth needed", className: "comparison-preparing", text: "Review the paired diagnostics below and tell the evaluator who actually spoke." };
-    if (data.scoring) return { label: "Scoring utterance", className: "comparison-preparing", text: "The same Assist audio is being scored by both engines and the ECAPA prefix experiment." };
+    if (data.scoring) return { label: "Scoring utterance", className: "comparison-preparing", text: "Both models are scoring the same Assist audio. The audio-length experiment uses {shadow}." };
     if (data.running) return { label: "Waiting for utterance", className: "comparison-ready", text: "Use Assist normally. The next Speaker Recognition utterance will become a test trial." };
     return { label: "Ready", className: "comparison-ready", text: "Start testing when you are ready to collect explicitly labelled A/B trials." };
   }
 
   _renderComparisonCard() {
+    const t = this._label.bind(this);
     const data = this._comparison;
     if (!data) {
-      return `<section class="card" id="modelComparisonCard"><h2>Model evaluation</h2>
+      return `<section class="card" id="modelComparisonCard"><h2>${t("Model evaluation")}</h2>
         ${this._comparisonMessage
-          ? `${this._notice(this._comparisonMessage, "warning")}<button id="refreshComparisonBtn">Retry</button>`
-          : `<p>Loading live model evaluation…</p>`}
+          ? `${this._notice(this._comparisonMessage, "warning")}<button id="refreshComparisonBtn">${t("Retry")}</button>`
+          : `<p>${t("Loading live model evaluation…")}</p>`}
       </section>`;
     }
     const status = data.shadow_status || {};
+    const pair = this._modelPair(data);
     const state = this._evaluationState(data);
     const configuredCount = Array.isArray(status.configured_users) ? status.configured_users.length : 0;
     const enrolledCount = Array.isArray(status.enrolled_users) ? status.enrolled_users.length : 0;
@@ -251,16 +276,31 @@ class SpeakerRecognitionEvaluationPanel extends BasePanel {
     const controlsDisabled = this._evaluationBusy ? "disabled" : "";
 
     return `<div class="card" id="modelComparisonCard">
-      <div class="comparisonHeading"><div><h2>Model evaluation</h2><p class="muted">Run Resemblyzer and ECAPA-TDNN against the exact same real Assist utterances, then supply independent ground truth.</p></div><div class="evaluationTopButtons"><button id="refreshComparisonBtn" class="secondary" ${controlsDisabled}>Refresh</button><button id="evaluationStartStopBtn" ${(!data.running && !status.ready) || this._evaluationBusy ? "disabled" : ""}>${data.running ? "Stop testing" : "Start testing"}</button></div></div>
-      <div class="comparisonNotice"><strong>Resemblyzer remains authoritative.</strong> ECAPA runs beside it only for measurement and never changes the identity Home Assistant uses.</div>
+      <div class="comparisonHeading"><div><h2>${t("Model evaluation")}</h2>
+        <p class="muted">${t("Compare two models on the same Assist requests, then identify the actual speaker.")}</p></div>
+        <div class="evaluationTopButtons"><button id="refreshComparisonBtn" class="secondary" ${controlsDisabled}>${t("Refresh")}</button>
+          <button id="evaluationStartStopBtn" ${(!data.running && (!status.enabled || !status.ready)) || this._evaluationBusy ? "disabled" : ""}>${t(data.running ? "Stop testing" : "Start testing")}</button>
+        </div></div>
+      <div class="comparisonNotice"><strong>${t("{primary} remains authoritative.", pair)}</strong>
+        ${status.enabled ? t("{shadow} runs beside it only for measurement and never changes the identity Home Assistant uses.", pair) : ""}
+      </div>
       ${this._comparisonMessage ? `<div class="message">${this._escape(this._comparisonMessage)}</div>` : ""}
-      <div class="comparisonStatusRow"><span class="comparisonBadge ${state.className}">${this._escape(state.label)}</span><span>${this._escape(state.text)}</span></div>
-      ${status.enabled ? `<p class="muted">Shadow profiles: ${enrolledCount} of ${configuredCount || enrolledCount} configured users ready.</p>` : `<p class="muted">Set <code>shadow_engine: ecapa_tdnn</code> in the Speaker Recognition app options and restart the app.</p>`}
+      <div class="comparisonStatusRow"><span class="comparisonBadge ${state.className}">${t(state.label)}</span><span>${t(state.text, pair)}</span></div>
+      ${status.enabled ? `<p class="muted">${t("Comparison profiles ready · {ready} of {total}", { ready: enrolledCount, total: configuredCount || enrolledCount })}</p>`
+        : `<p class="muted">${t("Set this option in the Speaker Recognition app and restart the app.")} <code>shadow_engine: ${pair.option}</code></p>`}
       ${this._renderPendingDiagnostics(data)}
-      <div class="savedTrialsHeading"><div><h3>Saved results</h3><p class="muted">${trials} labelled A/B trial${trials === 1 ? "" : "s"}${trials ? ` · ${known} enrolled speaker · ${unknown} not enrolled` : ""}. ${Number(data.excluded_trial_count || 0)} saved trials excluded because timing, labels or profile versions do not match.</p></div><button id="evaluationClearBtn" class="secondary" ${!(data.saved_trial_count ?? trials) || this._evaluationBusy ? "disabled" : ""}>Clear results</button></div>
+      <div class="savedTrialsHeading"><div><h3>${t("Saved results")}</h3>
+        <p class="muted">${t("There is no trial limit. Results stay on this server until you clear them.")}</p>
+        <p class="muted">${t("Labelled comparisons · {trials} total · {known} enrolled · {unknown} not enrolled", { trials, known, unknown })}
+          ${data.excluded_trial_count ? t("{n} excluded because timing, labels or profile versions differ.", { n: Number(data.excluded_trial_count) }) : ""}</p></div>
+        <button id="evaluationClearBtn" class="secondary" ${!(data.saved_trial_count ?? trials) || this._evaluationBusy ? "disabled" : ""}>${t("Clear results")}</button></div>
       ${this._renderComparisonTable(data)}
       ${this._renderPrefixComparisonTable(data)}
-      <p class="muted comparisonFootnote">False identifications are weighted ${Number(data.false_identification_weight || 5)}× versus ${Number(data.false_unknown_weight || 1)}× for false unknowns. Raw similarity values are not comparable between models. Thresholds are in-sample estimates for exploration. Test on independent recordings before making a decision. Active delay is measured. Shadow delay is projected. ${data.authoritative && data.authoritative.effective_latency_contains_upper_bounds || data.shadow && data.shadow.effective_latency_contains_upper_bounds ? "*The latency median includes one or more conservative upper-bound estimates." : ""}</p>
+      <p class="muted comparisonFootnote">${t("False identifications count {wrong}× and false unknowns {missed}×.", {
+        wrong: Number(data.false_identification_weight || 5), missed: Number(data.false_unknown_weight || 1),
+      })} ${t("Raw similarity values are not comparable between models. Verify estimated thresholds on independent recordings. Active delay is measured. Shadow delay is projected.")}
+        ${data.authoritative?.effective_latency_contains_upper_bounds || data.shadow?.effective_latency_contains_upper_bounds
+          ? t("* The median includes conservative upper bounds.") : ""}</p>
     </div>`;
   }
 
@@ -315,7 +355,7 @@ class SpeakerRecognitionEvaluationPanel extends BasePanel {
     if ($("refreshComparisonBtn")) $("refreshComparisonBtn").onclick = () => this._refreshComparison();
     if ($("evaluationStartStopBtn")) $("evaluationStartStopBtn").onclick = () => this._evaluationAction(this._comparison && this._comparison.running ? "evaluation_stop" : "evaluation_start");
     if ($("evaluationClearBtn")) $("evaluationClearBtn").onclick = () => {
-      if (window.confirm("Clear all saved model evaluation results?")) this._evaluationAction("evaluation_clear");
+      if (window.confirm(this._t("Clear all saved model evaluation results?"))) this._evaluationAction("evaluation_clear");
     };
     const trial_id = this._comparison?.pending?.trial_id;
     if (!trial_id) return;

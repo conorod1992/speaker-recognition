@@ -463,8 +463,10 @@ def _best_engine_operating_point(
     return best
 
 
-def analyze_engine_comparison(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
-    """Compare authoritative and shadow engines on identical labelled turns."""
+def _paired_trials(records: Iterable[dict[str, Any]]) -> tuple[
+    int, list[tuple[_EngineTrial, _EngineTrial, dict[str, Any]]]
+]:
+    """Keep the live panel and optional threshold search on the same evidence."""
     labelled = [
         dict(record)
         for record in records
@@ -491,6 +493,33 @@ def analyze_engine_comparison(records: Iterable[dict[str, Any]]) -> dict[str, An
             latency_key="shadow_processing_seconds",
         )
         paired.append((authoritative, shadow, record))
+    return len(labelled), paired
+
+
+def compare_saved_policies(
+    records: Iterable[dict[str, Any]],
+    primary: tuple[float, float],
+    campplus: tuple[float, float],
+    users: frozenset[str],
+) -> dict[str, Any]:
+    """Replay two fixed policies without fitting either one to these labels."""
+    _, pairs = _paired_trials(
+        row for row in records
+        if row.get("engine_id", "resemblyzer") == "resemblyzer"
+        and row.get("shadow_engine_id") == "campplus"
+        and isinstance(row.get("all_scores"), dict) and row["all_scores"].keys() == users
+    )
+    return {
+        "residents": sum(active.actual_user_id is not None for active, _, _ in pairs),
+        "guests": sum(active.actual_user_id is None for active, _, _ in pairs),
+        "primary": asdict(_evaluate_engine("resemblyzer", [p[0] for p in pairs], *primary)),
+        "shadow": asdict(_evaluate_engine("campplus", [p[1] for p in pairs], *campplus)),
+    }
+
+
+def analyze_engine_comparison(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    """Compare authoritative and shadow engines on identical labelled turns."""
+    labelled_count, paired = _paired_trials(records)
 
     shadow_ids = {
         str(record.get("shadow_engine_id"))
@@ -503,13 +532,13 @@ def analyze_engine_comparison(records: Iterable[dict[str, Any]]) -> dict[str, An
         if isinstance(record.get("engine_id", "resemblyzer"), str)
     }
     result: dict[str, Any] = {
-        "labelled_count": len(labelled),
+        "labelled_count": labelled_count,
         "paired_count": len(paired),
         "in_sample": True,
-        "unpaired_count": len(labelled) - len(paired),
+        "unpaired_count": labelled_count - len(paired),
         "minimum_labelled": MIN_LABELLED_DECISIONS,
         "ready": len(paired) >= MIN_LABELLED_DECISIONS,
-        "coverage": (len(paired) / len(labelled) if labelled else 0.0),
+        "coverage": (len(paired) / labelled_count if labelled_count else 0.0),
         "false_identification_weight": FALSE_ACCEPT_WEIGHT,
         "false_unknown_weight": MISSED_SPEAKER_WEIGHT,
         "authoritative": None,

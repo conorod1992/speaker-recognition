@@ -9,7 +9,8 @@ services:
       # Server configuration
       - HOST=0.0.0.0
       - PORT=8099
-      - CPU_THREADS=${CPU_THREADS:-0}
+      - CPU_THREADS=${CPU_THREADS:-1}
+      - RECOGNITION_GRACE_MS=${RECOGNITION_GRACE_MS:-180}
 
       # Logging configuration
       - LOG_LEVEL=INFO
@@ -19,13 +20,14 @@ services:
       - EMBEDDINGS_DIR=/data/embeddings
       - MODEL_CACHE_DIR=/data/models
 
-      # Experimental model comparison. Keep disabled for normal operation.
+      - PRIMARY_ENGINE=${PRIMARY_ENGINE:-resemblyzer}
+      # Use "campplus" or "ecapa_tdnn" for optional model comparison.
       - SHADOW_ENGINE=${SHADOW_ENGINE:-none}
 
       # Remote API security. Compose fails fast if API_TOKEN is not set.
       - API_TOKEN=${API_TOKEN:?Set API_TOKEN before starting Speaker Recognition}
       - ALLOW_INSECURE_REMOTE=false
     volumes:
-      # Persist embeddings and optional downloaded shadow models.
+      # Persist embeddings and optional downloaded models.
       - ./embeddings:/data/embeddings
       - ./models:/data/models

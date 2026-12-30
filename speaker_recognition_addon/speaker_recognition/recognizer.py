@@ -19,13 +19,14 @@ import numpy as np
 from numpy.typing import NDArray
 
 from speaker_recognition import profile_storage
-from speaker_recognition.const import DEFAULT_ENGINE_ID
+from speaker_recognition.const import CAMPPLUS_ENGINE_ID, DEFAULT_ENGINE_ID
 from speaker_recognition.engines import (
     EngineLoadError, InsufficientSpeechError, SpeakerEmbeddingEngine, create_engine,
 )
 from speaker_recognition.model_access import PreviewBusy
 from speaker_recognition.models import (
     AudioInput,
+    CAMPPLUS_DEFAULTS,
     Config,
     EnrollmentQualityResult,
     EnrollmentSampleQuality,
@@ -72,9 +73,16 @@ class SpeakerRecognizer:
         self,
         config: Config,
         engine: Optional[SpeakerEmbeddingEngine] = None,
+        *,
+        strict_recovery: bool = False,
     ) -> None:
         """Initialize the speaker recognizer."""
-        self._engine = engine or create_engine()
+        self._engine = engine or create_engine(
+            config.primary_engine,
+            model_cache_directory=config.model_cache_directory,
+            cpu_threads=config.cpu_threads,
+        )
+        self._strict_recovery = strict_recovery
         self._reference_embeddings: dict[str, NDArray[np.float32]] = {}
         self._sample_embeddings: dict[str, NDArray[np.float32]] = {}
         self._preview_embeddings: OrderedDict[str, tuple[float, NDArray[np.float32]]] = OrderedDict()
@@ -82,7 +90,7 @@ class SpeakerRecognizer:
         self._sync_epoch = 0
         self._is_trained = False
         self._config = config
-        self._embeddings_directory = Path(config.embeddings_directory)
+        self._embeddings_directory = config.profile_directory
         self._load_embeddings()
 
     @property
@@ -133,7 +141,7 @@ class SpeakerRecognizer:
     def embeddings_directory(self, value: str) -> None:
         """Set the embeddings directory."""
         self._config.embeddings_directory = value
-        self._embeddings_directory = Path(value)
+        self._embeddings_directory = self._config.profile_directory
         self._load_embeddings()
 
     def _profile_engine_id(self, profile: Any, schema_version: int) -> str:
@@ -211,11 +219,19 @@ class SpeakerRecognizer:
         self._revisions: dict[str, str] = {}
         self._receipts: dict[str, tuple[str, TrainingResult]] = {}
         self.invalid_profile_count = 0
+        self.recovery: Optional[profile_storage.Recovery] = None
         self._is_trained = False
         directory = self._embeddings_directory
         if not directory.is_dir():
             return
-        profile_storage.recover(directory)
+        try:
+            profile_storage.recover(directory)
+        except (OSError, ValueError, RecursionError) as error:
+            if self._strict_recovery:
+                raise
+            self.recovery = profile_storage.Recovery.inspect(directory, self.engine_id == DEFAULT_ENGINE_ID)
+            _LOGGER.error("Profile journal recovery failed (%s). Recognition is paused.", type(error).__name__)
+            return
         profile_storage.discard_staging(directory)
         dimension = getattr(self._engine, "embedding_dimension", None)
         targets = set(directory.glob("*_profile.npz"))
@@ -256,6 +272,26 @@ class SpeakerRecognizer:
                 len(self._reference_embeddings),
                 self._embeddings_directory,
             )
+
+    def recover_profiles(self, token: str) -> int:
+        """Quarantine the confirmed damaged snapshot, leaving an empty active roster."""
+        recovery = self.recovery
+        if not recovery or token != recovery.token:
+            raise profile_storage.RecoveryChanged
+        directory = self._embeddings_directory
+        legacy = self.engine_id == DEFAULT_ENGINE_ID
+        try:
+            count = recovery.quarantine(directory, legacy, token)
+        except (OSError, profile_storage.RecoveryChanged):
+            self.recovery = profile_storage.Recovery.inspect(directory, legacy)
+            raise
+        self._sync_epoch += 1
+        self._load_embeddings()
+        return count
+
+    def _ensure_profiles_available(self) -> None:
+        if self.recovery:
+            raise RuntimeError("Profile journal recovery required")
 
     @staticmethod
     def _validate_embedding(embedding: NDArray[np.generic]) -> NDArray[np.float32]:
@@ -338,13 +374,23 @@ class SpeakerRecognizer:
             {user: self._sample_numbers[user] for user in users if user in self._sample_numbers},
         )
 
+    @classmethod
+    def _peer_score(cls, samples: NDArray[np.float32], index: int) -> float:
+        """Score one normalized take without letting it match itself."""
+        peers = np.delete(samples, index, axis=0)
+        try:
+            centroid = cls._normalize_embedding(peers.mean(axis=0))
+        except ValueError:
+            return -1.0  # Opposing vectors cannot form a usable profile.
+        return cls._profile_score(centroid, peers, samples[index])
+
     def profile_health(
         self, snapshot: tuple[dict[str, NDArray[np.float32]], dict[str, NDArray[np.float32]], dict[str, tuple[int, ...]]]
     ) -> ProfileHealthResult:
         """Compute cross-profile diagnostics without inference or derived persistence.
 
-        Distance <0.10 and sample competitor similarity >=0.80 with an own-vs-other
-        gap <=0.05 are conservative review heuristics, never recognition gates.
+        CAM++ uses held-out samples and the model's default operating point.
+        All warnings are advisory. No recognition policy or profile is changed.
         """
         references, samples, sample_numbers = snapshot
         normalized: dict[str, NDArray[np.float32]] = {}
@@ -363,8 +409,11 @@ class SpeakerRecognizer:
             return ProfileHealthResult(engine_id=self.engine_id, profiles=[])
         centers = np.stack(list(normalized.values()))
         similarities = np.clip(centers @ centers.T, -1.0, 1.0)
+        campplus = self.engine_id == CAMPPLUS_ENGINE_ID
+        comparison_samples: dict[str, NDArray[np.float32]] = {}
+        positions_by_user: dict[str, list[int]] = {}
         profiles: list[ProfileHealth] = []
-        for position, user in enumerate(users):
+        for user in users:
             valid: list[NDArray[np.float32]] = []
             indexes: list[int] = []
             raw = samples.get(user)
@@ -377,12 +426,20 @@ class SpeakerRecognizer:
                         indexes.append(positions[index - 1] if index <= len(positions) else index)
                     except ValueError:
                         incomplete = True
-            consistency = self._profile_diagnostics(np.stack(valid))[0] if len(valid) >= 2 else None
-            health = ProfileHealth(
+            consistency = None
+            if valid:
+                matrix = np.stack(valid)
+                comparison_samples[user] = matrix
+                positions_by_user[user] = indexes
+                if len(valid) >= 2:
+                    consistency = self._profile_diagnostics(matrix)[0]
+            profiles.append(ProfileHealth(
                 user_id=user, sample_count=len(valid), internal_consistency=consistency,
                 sample_data_incomplete=incomplete or not valid,
                 original_sample_numbers=user in sample_numbers,
-            )
+            ))
+        for position, health in enumerate(profiles):
+            user = health.user_id
             if len(users) > 1:
                 competitor = min(
                     (index for index in range(len(users)) if index != position),
@@ -392,20 +449,35 @@ class SpeakerRecognizer:
                 health.nearest_user_id = users[competitor]
                 health.nearest_similarity = similarity
                 health.separation = 1.0 - similarity
-                health.low_separation = health.separation < 0.10
-                for index, sample in zip(indexes, valid):
+                if campplus:
+                    health.low_separation = health.separation <= CAMPPLUS_DEFAULTS.min_margin
+                    minimum, lead = CAMPPLUS_DEFAULTS.min_similarity, CAMPPLUS_DEFAULTS.min_margin
+                else:
+                    health.low_separation = health.separation < 0.10
+                    minimum, lead = 0.80, 0.05
+                own = comparison_samples.get(user)
+                if own is None or (campplus and len(own) < 2):
+                    continue
+                for offset, sample in enumerate(own):
+                    index = positions_by_user[user][offset]
                     scores = np.clip(centers @ sample, -1.0, 1.0)
+                    if campplus:
+                        scores[position] = self._peer_score(own, offset)
+                        for i, name in enumerate(users):
+                            if i != position and name in comparison_samples:
+                                scores[i] = self._profile_score(centers[i], comparison_samples[name], sample)
                     other = min(
                         (i for i in range(len(users)) if i != position),
                         key=lambda i: (-float(scores[i]), users[i]),
                     )
                     gap = float(scores[position] - scores[other])
-                    if float(scores[other]) >= 0.80 and gap <= 0.05:
+                    if float(scores[other]) >= minimum and gap <= lead:
+                        if campplus and other == competitor:
+                            health.low_separation = True
                         health.sample_warnings.append(ProfileSampleSeparation(
                             sample_index=index, competing_user_id=users[other],
                             competing_similarity=float(scores[other]), separation=gap,
                         ))
-            profiles.append(health)
         return ProfileHealthResult(engine_id=self.engine_id, profiles=profiles)
 
     def _profile_path(self, user_id: str) -> Path:
@@ -467,6 +539,7 @@ class SpeakerRecognizer:
         self, desired_users: set[str], remove_revisions: Optional[dict[str, str]] = None
     ) -> list[str]:
         """Optionally scope deletion to explicitly named, unchanged revisions."""
+        self._ensure_profiles_available()
         obsolete = set(self._reference_embeddings) - desired_users
         if remove_revisions is not None:
             obsolete.intersection_update(remove_revisions)
@@ -556,6 +629,7 @@ class SpeakerRecognizer:
         submitted_sync_epoch: Optional[int] = None,
     ) -> EnrollmentQualityResult:
         """Assess each take separately without changing any committed profile."""
+        self._ensure_profiles_available()
         user_id = self.preview_target(request)
         with access:
             if submitted_sync_epoch is not None and submitted_sync_epoch != self._sync_epoch:
@@ -598,9 +672,21 @@ class SpeakerRecognizer:
                 raise ValueError("Sample embedding dimensions do not match profiles")
             if len(embeddings) >= MIN_PROFILE_SAMPLES:
                 consistency, outliers = self._profile_diagnostics(embeddings)
+                weak_takes: set[int] = set()
+                if self.engine_id == CAMPPLUS_ENGINE_ID:
+                    # A known outlier must not drag down the other takes.
+                    retained = [i for i in range(len(embeddings)) if i + 1 not in outliers]
+                    if len(retained) >= 2:
+                        peers = embeddings[retained]
+                        weak_takes = {
+                            original + 1 for local, original in enumerate(retained)
+                            if self._peer_score(peers, local) < CAMPPLUS_DEFAULTS.min_similarity
+                        }
+                elif consistency < 0.5:
+                    weak_takes = set(range(1, len(embedded) + 1))
                 for index, (assessment, _) in enumerate(embedded, 1):
                     assessment.outlier = index in outliers
-                    assessment.assessment = "inconsistent" if assessment.outlier or consistency < 0.5 else "good"
+                    assessment.assessment = "inconsistent" if assessment.outlier or index in weak_takes else "good"
             if reference is not None:
                 for assessment, embedding in embedded:
                     assessment.profile_similarity = float(np.dot(embedding, reference))
@@ -617,6 +703,7 @@ class SpeakerRecognizer:
         submitted_sync_epoch: Optional[int] = None,
     ) -> TrainingResult:
         """Build all requested profiles first, then commit them as one transaction."""
+        self._ensure_profiles_available()
         if not request.voice_samples:
             raise ValueError("No voice samples provided")
         self._embeddings_directory.mkdir(parents=True, exist_ok=True)
@@ -766,6 +853,7 @@ class SpeakerRecognizer:
 
     def score(self, request: RecognitionRequest) -> RecognitionScores:
         """Return raw speaker scores before applying acceptance thresholds."""
+        self._ensure_profiles_available()
         # A scoped caller needs a specific signal even when a service
         # restart lost every profile. HA can then reconcile in the background.
         scope = request.profile_revisions

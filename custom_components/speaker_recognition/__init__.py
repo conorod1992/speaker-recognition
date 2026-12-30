@@ -28,7 +28,9 @@ from .const import (
     ENTRY_TYPE_STT,
     effective_backend_token,
     effective_backend_url,
+    explicit_identity_policy,
     save_backend_connection,
+    threshold_option,
 )
 from .enrollment import (
     async_check_pending_recordings,
@@ -55,7 +57,7 @@ from .proxy import (
     validate_proxy_source,
 )
 from .profile_state import TrainingPending
-from .recognition import RecognitionBackendUnavailable, SpeakerRecognition
+from .recognition import ProfileRecoveryRequired, RecognitionBackendUnavailable, SpeakerRecognition
 from .runtime import LiveEvaluationSpeakerRecognition
 from .shadow_evaluation import async_setup_shadow_evaluation
 from .shadow_websocket import async_register_shadow_websocket
@@ -68,6 +70,19 @@ _LOGGER = logging.getLogger(__name__)
 SpeakerRecognitionConfigEntry = ConfigEntry[SpeakerRecognition]
 
 
+def _voice_permissions_issue(hass, entry, required):
+    """Keep the upgrade notice scoped to the proxy awaiting a decision."""
+    issue_id = f"voice_permissions_{entry.entry_id}"
+    if required:
+        ir.async_create_issue(
+            hass, DOMAIN, issue_id, is_fixable=False, severity=ir.IssueSeverity.WARNING,
+            translation_key="voice_permissions",
+            translation_placeholders={"proxy": entry.title, "entry_id": entry.entry_id},
+        )
+    else:
+        ir.async_delete_issue(hass, DOMAIN, issue_id)
+
+
 def _backend_issue(hass, entry, unavailable):
     """Report a sustained outage without recording addresses or user identities."""
     issue_id = f"backend_unavailable_{entry.entry_id}"
@@ -75,6 +90,19 @@ def _backend_issue(hass, entry, unavailable):
         ir.async_create_issue(
             hass, DOMAIN, issue_id, is_fixable=False, severity=ir.IssueSeverity.WARNING,
             translation_key="backend_unavailable",
+        )
+    else:
+        hass.data.get(DOMAIN, {}).get("startup_failures", {}).pop(entry.entry_id, None)
+        ir.async_delete_issue(hass, DOMAIN, issue_id)
+
+
+def _recovery_issue(hass, entry, required):
+    """A journal failure requires explicit consent, not connectivity retries."""
+    issue_id = f"profile_recovery_{entry.entry_id}"
+    if required:
+        ir.async_create_issue(
+            hass, DOMAIN, issue_id, is_fixable=True, severity=ir.IssueSeverity.ERROR,
+            translation_key="profile_recovery", data={"entry_id": entry.entry_id},
         )
     else:
         ir.async_delete_issue(hass, DOMAIN, issue_id)
@@ -91,6 +119,14 @@ def _monitor_backend(hass, entry, runtime):
         error = await runtime.async_backend_setup_error()
         if entry.state is not ConfigEntryState.LOADED or getattr(entry, "runtime_data", None) is not runtime:
             return
+        if not error:
+            recovery = getattr(runtime, "recovery_required", False)
+            _recovery_issue(hass, entry, recovery)
+            if recovery:
+                runtime.backend_unavailable = True
+                failures = 0
+                _backend_issue(hass, entry, False)
+                return
         failures = failures + 1 if error else 0
         if failures == 1:
             return
@@ -99,6 +135,7 @@ def _monitor_backend(hass, entry, runtime):
             _backend_issue(hass, entry, bool(error))
 
     _backend_issue(hass, entry, False)
+    _recovery_issue(hass, entry, False)
     entry.async_on_unload(async_track_time_interval(hass, check, timedelta(minutes=1)))
 
 
@@ -275,7 +312,6 @@ async def async_setup_main_entry(
         hass, voice_samples, backend_url, backend_token
     )
 
-    recognition.acceptance_thresholds = entry.options.get("acceptance_thresholds")
     domain = hass.data.setdefault(DOMAIN, {})
     journal = Store(hass, 1, f"{DOMAIN}.profiles.{entry.entry_id}", private=True, atomic_writes=True)
     voice_samples = await recognition.profiles.open(
@@ -293,9 +329,30 @@ async def async_setup_main_entry(
         recognition.profiles.change = {"user": pending_user}
     try:
         pending_succeeded = await async_initialize_recognition(recognition, pending_user)
+        recognition.acceptance_thresholds = entry.options.get(threshold_option(recognition.engine_id))
+    except ProfileRecoveryRequired as error:
+        _backend_issue(hass, entry, False)
+        _recovery_issue(hass, entry, True)
+        domain["training_status"] = _training_status(
+            {}, "failed", "Voice profiles are paused. Open Home Assistant Repairs to recover them."
+        )
+        domain["training_status"]["restore_entry_id"] = entry.entry_id
+        raise ConfigEntryNotReady("Speaker Recognition needs profile recovery") from error
     except (RecognitionBackendUnavailable, ProfileReconciliationFailed, TrainingPending, OSError) as error:
         if isinstance(error, RecognitionBackendUnavailable):
-            _backend_issue(hass, entry, True)
+            # Setup retries create new runtime objects. Debounce in HA memory,
+            # scoped to this entry and destination, just like the live monitor.
+            failures = domain.setdefault("startup_failures", {})
+            previous, count = failures.get(entry.entry_id, (None, 0))
+            destination = recognition.profiles.backend
+            if previous is not None and previous != destination:
+                _backend_issue(hass, entry, False)
+            count = count + 1 if previous == destination else 1
+            failures[entry.entry_id] = (destination, count)
+            if count >= 2:
+                _backend_issue(hass, entry, True)
+        else:
+            _backend_issue(hass, entry, False)
         domain["training_status"] = _training_status(
             recognition.profiles.change, "retrying", recognition.training_error or
             "Waiting for profile reconciliation. Home Assistant will retry automatically.",
@@ -390,6 +447,7 @@ async def async_setup_main_entry(
 
     recognition.on_revision_conflict = schedule_reconciliation
     _monitor_backend(hass, entry, recognition)
+    await hass.config_entries.async_forward_entry_setups(entry, [Platform.SENSOR])
     if recognition.shadow_cleanup_pending:
         _schedule_shadow_cleanup(hass, entry, recognition)
     entry.async_on_unload(entry.add_update_listener(async_update_main_listener))
@@ -435,13 +493,16 @@ async def async_setup_conversation_entry(
     if not _prepare_proxy_entry(hass, entry, ENTRY_TYPE_CONVERSATION):
         return False
     await hass.config_entries.async_forward_entry_setups(entry, [Platform.CONVERSATION])
+    _voice_permissions_issue(hass, entry, explicit_identity_policy(entry.data, entry.options) is None)
     entry.async_on_unload(entry.add_update_listener(async_update_conversation_listener))
     return True
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Remove a pending repair even when initial setup never completed."""
+    _voice_permissions_issue(hass, entry, False)
     _backend_issue(hass, entry, False)
+    _recovery_issue(hass, entry, False)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -451,10 +512,14 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         from .enrollment_quality import async_cancel_quality_analysis
 
         _backend_issue(hass, entry, False)
+        _recovery_issue(hass, entry, False)
         await async_cancel_quality_analysis(hass)
-        return True
+        return await hass.config_entries.async_unload_platforms(entry, [Platform.SENSOR])
     platforms = [Platform.STT] if entry_type == ENTRY_TYPE_STT else [Platform.CONVERSATION]
-    return await hass.config_entries.async_unload_platforms(entry, platforms)
+    unloaded = await hass.config_entries.async_unload_platforms(entry, platforms)
+    if unloaded and entry_type == ENTRY_TYPE_CONVERSATION:
+        _voice_permissions_issue(hass, entry, False)
+    return unloaded
 
 
 async def async_update_main_listener(

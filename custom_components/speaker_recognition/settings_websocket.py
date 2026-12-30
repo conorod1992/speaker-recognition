@@ -15,22 +15,29 @@ from .const import (
     CONF_BACKEND_URL,
     CONF_CONVERSATION_ENTITY,
     CONF_ENTRY_TYPE,
+    CONF_IDENTITY_POLICY,
     CONF_MIN_CONFIDENCE,
+    CONF_SPEAKER_NOTE_ENABLED,
     CONF_STT_ENTITY,
     CONF_SPEAKER_WAIT_MS,
     CONF_USE_BASIC_DSP,
     DEFAULT_MIN_CONFIDENCE,
+    DEFAULT_SPEAKER_NOTE_ENABLED,
     DOMAIN,
     ENTRY_TYPE_CONVERSATION,
     ENTRY_TYPE_MAIN,
     ENTRY_TYPE_STT,
+    IDENTITY_POLICIES,
     MAX_SPEAKER_WAIT_MS,
     backend_options,
     backend_origin,
     effective_backend_url,
+    effective_identity_policy,
+    explicit_identity_policy,
     save_backend_connection,
     effective_speaker_wait_ms,
     effective_use_basic_dsp,
+    threshold_option,
 )
 from .profile_state import profile_update_busy
 from .local_cleanup import cleanup_preview
@@ -90,6 +97,10 @@ def _conversation_threshold(entry: ConfigEntry) -> float:
     return float(value)
 
 
+def _primary_engine(entry: ConfigEntry) -> str:
+    return getattr(getattr(entry, "runtime_data", None), "engine_id", "resemblyzer")
+
+
 def _editable_settings(entry: ConfigEntry) -> dict[str, Any]:
     """Return only the public fields that may be edited on a single form."""
     kind = entry.data.get(CONF_ENTRY_TYPE, ENTRY_TYPE_MAIN)
@@ -98,7 +109,8 @@ def _editable_settings(entry: ConfigEntry) -> dict[str, Any]:
         return {
             CONF_BACKEND_URL: effective_backend_url(entry.data, entry.options),
             "acceptance_thresholds": entry.options.get(
-                "acceptance_thresholds", defaults or {"min_similarity": 0.55, "min_margin": 0.05}
+                threshold_option(_primary_engine(entry)),
+                defaults or {"min_similarity": 0.55, "min_margin": 0.05},
             ),
         }
     if kind == ENTRY_TYPE_STT:
@@ -113,6 +125,12 @@ def _editable_settings(entry: ConfigEntry) -> dict[str, Any]:
                 CONF_CONVERSATION_ENTITY, entry.data.get(CONF_CONVERSATION_ENTITY)
             ),
             CONF_MIN_CONFIDENCE: _conversation_threshold(entry),
+            CONF_IDENTITY_POLICY: effective_identity_policy(entry.data, entry.options),
+            CONF_SPEAKER_NOTE_ENABLED: bool(entry.options.get(
+                CONF_SPEAKER_NOTE_ENABLED,
+                entry.data.get(CONF_SPEAKER_NOTE_ENABLED, DEFAULT_SPEAKER_NOTE_ENABLED),
+            )),
+            "identity_policy_needs_review": explicit_identity_policy(entry.data, entry.options) is None,
         }
     return {}
 
@@ -174,7 +192,7 @@ def websocket_settings(
         fields = _editable_settings(entry)
         row = {"entry_id": entry.entry_id, "title": entry.title, **fields}
         if entry_type == ENTRY_TYPE_MAIN:
-            main = row
+            main = {**row, "engine_id": _primary_engine(entry)}
         elif entry_type == ENTRY_TYPE_STT:
             stt_entity = fields[CONF_STT_ENTITY]
             stt_entries.append(
@@ -227,6 +245,7 @@ def websocket_settings(
         vol.Required("entry_id"): str,
         vol.Optional("expected"): {str: object},
         vol.Optional("backend_url"): str,
+        vol.Optional("engine_id"): str,
         vol.Optional("acceptance_thresholds"): {
             vol.Required("min_similarity"): vol.All(vol.Coerce(float), vol.Range(min=0.0, max=1.0)),
             vol.Required("min_margin"): vol.All(vol.Coerce(float), vol.Range(min=0.0, max=1.0)),
@@ -235,6 +254,8 @@ def websocket_settings(
         vol.Optional("use_basic_dsp"): bool,
         vol.Optional(CONF_SPEAKER_WAIT_MS): vol.All(int, vol.Range(min=0, max=MAX_SPEAKER_WAIT_MS)),
         vol.Optional("conversation_entity"): str,
+        vol.Optional(CONF_IDENTITY_POLICY): vol.In(IDENTITY_POLICIES),
+        vol.Optional(CONF_SPEAKER_NOTE_ENABLED): bool,
         vol.Optional("min_confidence"): vol.All(
             vol.Coerce(float), vol.Range(min=0.0, max=1.0)
         ),
@@ -254,6 +275,11 @@ def websocket_update_settings(
         return
 
     entry_type = entry.data.get(CONF_ENTRY_TYPE, ENTRY_TYPE_MAIN)
+    if entry_type != ENTRY_TYPE_CONVERSATION and (
+        CONF_IDENTITY_POLICY in msg or CONF_SPEAKER_NOTE_ENABLED in msg
+    ):
+        connection.send_error(msg["id"], "invalid_entry", "Voice permissions and notes require a Conversation proxy.")
+        return
     options = dict(entry.options)
     fields = _editable_settings(entry)
     # Native options and calibration can change while a browser has an open
@@ -283,10 +309,16 @@ def websocket_update_settings(
             options = backend_options(entry.data, options, backend_url.strip())
         policy = msg.get("acceptance_thresholds")
         if policy is not None:
+            engine = _primary_engine(entry)
+            if msg.get("engine_id", "resemblyzer") != engine:
+                connection.send_error(
+                    msg["id"], "settings_changed", "Model changed. Review the current thresholds."
+                )
+                return
             if not all(math.isfinite(value) for value in policy.values()):
                 connection.send_error(msg["id"], "invalid_threshold", "Thresholds must be finite")
                 return
-            options["acceptance_thresholds"] = dict(policy)
+            options[threshold_option(engine)] = dict(policy)
 
     elif entry_type == ENTRY_TYPE_STT:
         stt_entity = _validate_proxy_setting(
@@ -319,6 +351,10 @@ def websocket_update_settings(
             return
         if CONF_CONVERSATION_ENTITY in msg:
             options[CONF_CONVERSATION_ENTITY] = conversation_entity
+        if CONF_IDENTITY_POLICY in msg:
+            options[CONF_IDENTITY_POLICY] = msg[CONF_IDENTITY_POLICY]
+        if CONF_SPEAKER_NOTE_ENABLED in msg:
+            options[CONF_SPEAKER_NOTE_ENABLED] = msg[CONF_SPEAKER_NOTE_ENABLED]
         if CONF_MIN_CONFIDENCE in msg:
             threshold = msg[CONF_MIN_CONFIDENCE]
             if not math.isfinite(threshold):

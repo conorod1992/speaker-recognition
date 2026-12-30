@@ -321,6 +321,46 @@ def test_quality_preview_bounds(recognizer_module, tmp_path):
         recognizer.enrollment_quality(_preview_request(13))
 
 
+def test_cam_preview_scores_each_take_against_peers_without_rejecting_the_set(
+    recognizer_module, tmp_path, monkeypatch,
+):
+    model = recognizer_module.SpeakerRecognizer(Config(
+        primary_engine="campplus", embeddings_directory=str(tmp_path),
+    ))
+    # Each pair has cosine .46. This set passes CAM++ despite averaging below .5.
+    vectors = iter(np.linalg.cholesky(.54 * np.eye(3) + .46).astype(np.float32))
+    monkeypatch.setattr(model, "_embed_audio", lambda audio: next(vectors))
+    result = model.enrollment_quality(_preview_request(3))
+    assert result.consistency == pytest.approx(.46)
+    assert [row.assessment for row in result.samples] == ["good"] * 3
+    # A fourth independent voice should cause only that recording to be flagged.
+    monkeypatch.setattr(model, "_embed_audio", lambda audio: -np.ones(3, dtype=np.float32))
+    rows = model.enrollment_quality(_preview_request(4)).samples
+    assert [row.assessment for row in rows] == ["good"] * 3 + ["inconsistent"]
+    assert not model.is_trained
+
+
+def test_cam_profile_health_excludes_self_and_reports_original_position(recognizer_module, tmp_path):
+    model = recognizer_module.SpeakerRecognizer(Config(
+        primary_engine="campplus", embeddings_directory=str(tmp_path),
+    ))
+    # Take 7 scores .50 against its two peers and .52 against Bob. Including
+    # it in its own profile or requiring .80 from Bob would mask the conflict.
+    takes = np.array([[1., 0., 0.], [1., 0., 0.], [.5, .52, np.sqrt(1 - .25 - .52**2)]])
+    refs = {"alice": takes.mean(axis=0), "bob": np.array([0., 1., 0.])}
+    samples = {"alice": takes, "bob": np.tile(refs["bob"], (3, 1))}
+    result = model.profile_health((refs, samples, {"alice": (1, 4, 7)}))
+    alice, bob = result.profiles
+    assert alice.low_separation and not bob.low_separation
+    assert [item.sample_index for item in alice.sample_warnings] == [7]
+    assert alice.sample_warnings[0].separation == pytest.approx(-.02)
+    assert alice.sample_warnings[0].competing_user_id == "bob"
+    # No match to a competitor, even though a take matches its own peers poorly.
+    refs["bob"] = -refs["bob"]
+    separated = model.profile_health((refs, {"alice": takes}, {})).profiles[0]
+    assert not separated.low_separation and not separated.sample_warnings
+
+
 def test_profile_health_single_separated_and_similar(recognizer_module, tmp_path, monkeypatch):
     recognizer = _recognizer(recognizer_module, tmp_path)
     def no_inference(audio):

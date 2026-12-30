@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import replace
 import logging
 from typing import Any
 
+from homeassistant.auth.models import User
 from homeassistant.components import conversation
 from homeassistant.components.conversation import (
     AbstractConversationAgent,
@@ -20,7 +22,7 @@ from homeassistant.components.conversation.chat_log import (
     current_chat_log,
 )
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
-from homeassistant.const import STATE_UNAVAILABLE
+from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import (
     Context,
     Event,
@@ -35,6 +37,7 @@ from homeassistant.helpers import (
     entity_registry as er,
 )
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.intent import IntentResponse, IntentResponseErrorCode
 from homeassistant.helpers.template import Template
@@ -52,15 +55,39 @@ from .const import (
     DEFAULT_SPEAKER_NOTE_TEMPLATE,
     DOMAIN,
     ENTRY_TYPE_MAIN,
+    IDENTITY_ALL_USERS,
+    IDENTITY_NON_ADMINS,
+    IDENTITY_PERSONALIZATION_ONLY,
+    SIGNAL_SATELLITE_TURN,
+    effective_identity_policy,
 )
-from .correlation import take_correlated_recognition
+from .correlation import CorrelatedRecognition, take_correlated_recognition
 from .diagnostics import record_live_test_result
 from .audio import DuplicateSampleError
-from .enrollment import async_capture_satellite_sample
+from .enrollment import _satellite_pipeline_task, async_capture_satellite_sample
 from .recognition import SpeakerRecognition
 from .telemetry import get_decision_history
 
 _LOGGER = logging.getLogger(__name__)
+
+
+@callback
+def _publish_satellite_turn(
+    hass: HomeAssistant, satellite_id: str | None, sequence: int, speaker: User | None
+) -> None:
+    """Notify opt-in sensors after exact STT correlation and Conversation validation."""
+    if not satellite_id or not satellite_id.startswith("assist_satellite."):
+        return
+    state = hass.states.get(satellite_id)
+    if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+        return
+    owner = _satellite_pipeline_task(hass, satellite_id)
+    if owner is not None and owner is not asyncio.current_task():
+        return
+    # Never substitute a signed-in context, a raw account ID or a runner-up.
+    async_dispatcher_send(
+        hass, SIGNAL_SATELLITE_TURN, satellite_id, sequence, speaker.name if speaker else None
+    )
 
 
 @contextmanager
@@ -271,6 +298,28 @@ class SpeakerRecognitionConversationEntity(
         if prepare is not None:
             await prepare(language)
 
+    async def _async_resolve_speaker(
+        self, decision: CorrelatedRecognition
+    ) -> tuple[User | None, str | None]:
+        """Check the account and current profile before sharing any identity."""
+        if not decision.accepted or not decision.user_id or decision.confidence < self.min_confidence:
+            return None, None
+        user = await self.hass.auth.async_get_user(decision.user_id)
+        if not user or user.system_generated or not user.is_active:
+            return None, "inactive_user"
+        if decision.profile_signature:
+            main = self._main_entry
+            runtime = getattr(main, "runtime_data", None)
+            if (main is None or main.state is not ConfigEntryState.LOADED
+                    or not isinstance(runtime, SpeakerRecognition)):
+                return None, "stale_profile"
+            active = await runtime._eligible_users()
+            if (runtime is not self.recognition or user.id not in active
+                    or runtime.profile_signature(active & runtime.enrolled_users)
+                    != decision.profile_signature):
+                return None, "stale_profile"
+        return user, None
+
     async def async_process(self, user_input: ConversationInput) -> ConversationResult:
         """Process a conversation turn."""
         speaker_data = take_correlated_recognition()
@@ -311,42 +360,26 @@ class SpeakerRecognitionConversationEntity(
             return ConversationResult(response=response, conversation_id=None)
 
         enriched_user_id: str | None = None
+        note_user: User | None = None
         if speaker_data is not None:
             signed_in = user_input.context.user_id is not None
+            speaker, blocked = await self._async_resolve_speaker(speaker_data)
+            # Read the proxy permissions after all account/profile lookups.
+            # No await may change a voice-derived identity before dispatch.
+            policy = effective_identity_policy(self._config_entry.data, self._config_entry.options)
             min_confidence = self.min_confidence
-            identity_eligible = bool(
-                speaker_data.accepted
-                and speaker_data.confidence >= min_confidence
-                and speaker_data.user_id
-            )
-            if identity_eligible and speaker_data.user_id is not None:
-                recognized_user = await self.hass.auth.async_get_user(
-                    speaker_data.user_id
-                )
-                if recognized_user is None:
-                    identity_eligible = False
-                    _LOGGER.debug("Ignoring speaker recognition for deleted user")
-                elif recognized_user.system_generated:
-                    identity_eligible = False
-                    _LOGGER.debug("Ignoring speaker recognition for system-generated user")
-                elif not recognized_user.is_active:
-                    identity_eligible = False
-                    _LOGGER.debug("Ignoring speaker recognition for inactive user")
-
-            if identity_eligible and speaker_data.profile_signature:
-                main = self._main_entry
-                runtime = getattr(main, "runtime_data", None)
-                if (main is None or main.state is not ConfigEntryState.LOADED
-                        or not isinstance(runtime, SpeakerRecognition)):
-                    identity_eligible = False
+            if speaker and speaker_data.confidence >= min_confidence:
+                admin = speaker.is_admin or speaker.is_owner
+                if policy == IDENTITY_NON_ADMINS and admin:
+                    blocked = "admin"
                 else:
-                    active = await runtime._eligible_users()
-                    identity_eligible = (
-                        runtime is self.recognition
-                        and speaker_data.user_id in active
-                        and runtime.profile_signature(active & runtime.enrolled_users)
-                        == speaker_data.profile_signature
-                    )
+                    note_user = speaker
+                    if policy == IDENTITY_PERSONALIZATION_ONLY or (admin and policy != IDENTITY_ALL_USERS):
+                        blocked = "personalization_only"
+            identity_eligible = note_user is not None and blocked is None
+            # An intentional restriction is not a missed recognition and
+            # cannot be fixed by tuning the Conversation threshold.
+            applicable = not signed_in and not blocked and policy != IDENTITY_PERSONALIZATION_ONLY
 
             history = get_decision_history(self.hass)
             if history is not None:
@@ -356,7 +389,9 @@ class SpeakerRecognitionConversationEntity(
                     threshold=min_confidence,
                     identity_eligible=identity_eligible,
                     conversation_entry_id=self._config_entry.entry_id,
-                    identity_applied=None if signed_in else identity_eligible,
+                    identity_applied=identity_eligible if applicable else None,
+                    identity_policy=policy,
+                    identity_blocked_reason=blocked,
                     signed_in_context=signed_in,
                 )
             self.hass.data.setdefault(DOMAIN, {}).get("utterance_audio", {}).pop(
@@ -392,26 +427,33 @@ class SpeakerRecognitionConversationEntity(
                 threshold=min_confidence,
                 identity_eligible=identity_eligible,
                 conversation_checked=True,
+                conversation_entry_id=self._config_entry.entry_id,
                 identity_applied=enriched_user_id is not None,
+                identity_policy=policy,
+                identity_blocked_reason=blocked,
                 signed_in_context=signed_in,
+            )
+            _publish_satellite_turn(
+                self.hass, user_input.satellite_id, speaker_data.utterance_sequence, note_user
             )
 
         if self._proxy_setting(CONF_SPEAKER_NOTE_ENABLED, DEFAULT_SPEAKER_NOTE_ENABLED):
-            user_input = await self._async_add_speaker_note(user_input)
+            if user_input.context.user_id and not enriched_user_id:
+                # The signed-in account takes precedence in notes too.
+                note_user = await self.hass.auth.async_get_user(user_input.context.user_id)
+            user_input = self._add_speaker_note(user_input, note_user)
 
         with _scoped_session_owner(user_input.conversation_id, enriched_user_id):
             return await source_agent.async_process(user_input)
 
-    async def _async_add_speaker_note(
-        self, user_input: ConversationInput
+    def _add_speaker_note(
+        self, user_input: ConversationInput, user: User | None
     ) -> ConversationInput:
         """Put a note about the speaker in front of this turn's message.
 
         This lets users move speaker details out of the system prompt. It does not
         freeze other prompt content or remove stale provider thinking blocks.
         """
-        user_id = user_input.context.user_id
-        user = await self.hass.auth.async_get_user(user_id) if user_id else None
         try:
             note = Template(
                 self._proxy_setting(
@@ -421,7 +463,7 @@ class SpeakerRecognitionConversationEntity(
             ).async_render(
                 {
                     "user_name": user.name if user else None,
-                    "user_id": user_id,
+                    "user_id": user.id if user else None,
                     "device_id": user_input.device_id,
                     "satellite_id": user_input.satellite_id,
                 },

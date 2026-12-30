@@ -47,6 +47,13 @@ export function appliedOutcome(p, item) {
       ? "Waiting for the Conversation proxy" : "No Conversation result");
   }
   if (item.identity_applied === true) return p._label("Assist used {name}", { name: p._userName(item.user_id) });
+  const blocked = {
+    admin: "Voice permissions exclude administrators",
+    personalization_only: "Personalization only · No account applied",
+    inactive_user: "Account inactive",
+    stale_profile: "Voice profile changed · No account applied",
+  };
+  if (Object.hasOwn(blocked, item.identity_blocked_reason)) return p._label(blocked[item.identity_blocked_reason]);
   if (item.identity_applied === false) return p._label("Assist did not use a voice identity");
   return p._label(item.conversation_entry_id ? "Assist identity unconfirmed" : "No Conversation result");
 }
@@ -60,7 +67,7 @@ export function renderDetails(p, item) {
   if (!reasonFor(item) && item.similarity != null) {
     gates.push(["Similarity", item.similarity, thresholds?.min_similarity]);
     if (hasLead) gates.push(["Lead over runner-up", item.margin, thresholds?.min_margin, item.margin === 0]);
-    if (!item.signed_in_context && (item.conversation_checked || item.conversation_entry_id)) {
+    if (!item.signed_in_context && !item.identity_blocked_reason && (item.conversation_checked || item.conversation_entry_id)) {
       gates.push(["Assist identity", item.confidence, item.threshold]);
     }
   }
@@ -101,7 +108,8 @@ function feedback(p, item) {
   const valid = choices.some(choice => choice.id === selected);
   const ignore = !item.feedback ? `<button class="link" data-review-ignore="${id}" ${disabled}>${t("Ignore")}</button>` : "";
   if (reasonFor(item)) return `<div class="row"><p class="grow">${reasonLabel(p, reasonFor(item), true)}</p>${ignore}</div>`;
-  const actions = `<div class="feedback-actions row" data-feedback-card="${id}" data-key="actions">
+  const question = accepted ? t("Was this {name}?", { name: p._userName(accepted) }) : t("Was this an unenrolled guest?");
+  const actions = `<div class="feedback-actions row" data-feedback-card="${id}" data-key="actions" role="group" aria-label="${question}">
     ${correcting ? `<label>${t("Who actually spoke?")}
         <select data-feedback-speaker ${disabled}>
           <option value="" ${!valid ? "selected" : ""}>${t("Choose who spoke")}</option>
@@ -110,8 +118,9 @@ function feedback(p, item) {
       </label>
       <button class="primary" data-feedback="${accepted ? "wrong_speaker" : "missed_speaker"}" ${valid ? disabled : "disabled"}>${t("Save")}</button>
       <button class="link" data-cancel-correction>${t("Cancel")}</button>`
-    : `<button data-feedback="correct" ${disabled}>${icon("tick")}${t(accepted ? "Correct" : "Unenrolled guest")}</button>
-      ${choices.length ? `<button data-correct-person ${disabled}>${t(accepted ? "Wrong person" : "Missed speaker")}</button>` : ""}
+    : `${item.feedback ? `<strong>${question}</strong>` : ""}
+      <button data-feedback="correct" ${disabled}>${icon("tick")}${t("Yes")}</button>
+      ${choices.length ? `<button data-correct-person ${disabled}>${t("No")}</button>` : ""}
       ${ignore}`}
   </div>`;
   if (!item.feedback) return actions;
@@ -136,7 +145,8 @@ export function renderDecision(p, item) {
   return `<article class="review reviewDecision" data-key="row-${id}" data-decision-id="${id}">
     <div class="row between" data-key="header">
       <div class="grow">
-        <h3>${recognitionOutcome(p, item)}</h3>
+        <h3>${item.feedback || reasonFor(item) ? recognitionOutcome(p, item) : matched(item)
+          ? t("Was this {name}?", { name: p._userName(item.user_id) }) : t("Was this an unenrolled guest?")}</h3>
         <div>${appliedOutcome(p, item)}</div>
         <small>${p._escape(meta)}</small>
       </div>

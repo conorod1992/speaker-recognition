@@ -127,10 +127,119 @@ test("wrong-person feedback requires an explicit per-decision speaker", async t 
   const sent = [];
   p._call = async message => { sent.push(message); return {}; };
   p._refreshHistory = async () => {};
+  w.confirm = () => false;
   card().querySelector('[data-feedback="wrong_speaker"]').click();
+  assert.equal(sent.length, 1);
   assert.equal(sent[0].type, "speaker_recognition/review_feedback");
   assert.equal(sent[0].decision_id, "first");
   assert.equal(sent[0].actual_user_id, null);
+});
+
+test("live review updates coalesce, preserve edits on a full page and revoke expired audio", async t => {
+  const { p, w } = setup(t);
+  const old = { decision_id: "a", accepted: true, user_id: "alice", utterance_sequence: 4, has_audio: true };
+  const fresh = { decision_id: "b", accepted: false };
+  const newest = { decision_id: "c", accepted: false };
+  let calls = 0, closed = 0, event;
+  const page = { pending_ids: ["a"], reviewed_ids: [], decisions: [old], pending_count: 1, retained_turns: [4] };
+  p._history = page;
+  p._panelSection = "calibration";
+  p._render();
+  p.hass = { connection: {
+    subscribeMessage(fn, msg) {
+      assert.equal(msg.type, "speaker_recognition/subscribe_reviews");
+      event = fn;
+      return Promise.resolve(() => { closed++; });
+    },
+  }};
+  const tick = () => new Promise(resolve => w.setTimeout(resolve, 210));
+  const q = selector => p.shadowRoot.querySelector(selector);
+  q("[data-correct-person]").click();
+  const select = q("[data-feedback-speaker]");
+  select.value = "bob";
+  select.dispatchEvent(new w.Event("change"));
+  p._reviewAudioUrls.set("a", "blob:old");
+  p._render();
+  const player = q("audio");
+  let reply = { ...page, pending_ids: ["c", "b", "a"], decisions: [newest, fresh], pending_count: 3 };
+  p._call = async msg => { calls++; return reply; };
+  event({}); event({});
+  await tick();
+  assert.equal(calls, 1);
+  assert.match(q("#showNewRequests").textContent, /2 new requests/);
+  assert.equal(q("[data-feedback-speaker]"), select);
+  assert.equal(select.value, "bob");
+  assert.equal(q("audio"), player);
+  assert.equal(q("[data-decision-id=b]"), null);
+  // A different retained decision can share a turn number after a restart.
+  reply = { ...reply, retained_ids: ["c"], retained_turns: [4] };
+  event({});
+  await tick();
+  assert.equal(q("audio"), null);
+  assert.equal(p._reviewAudioUrls.size, 0);
+  q("#showNewRequests").click();
+  await tick();
+  assert.equal(q("#showNewRequests"), null);
+  assert.equal(q("[data-decision-id]").dataset.decisionId, "c");
+  reply = { ...reply, pending_ids: ["d","c","b"], decisions: [{ ...fresh, decision_id: "d" }, newest] };
+  event({});
+  await tick();
+  assert.equal(q("[data-decision-id]").dataset.decisionId, "d");
+  assert.equal(p._feedbackSelections.size, 0);
+  p.remove();
+  assert.equal(closed, 1);
+  const before = calls;
+  event({});
+  await tick();
+  assert.equal(calls, before);
+});
+
+test("Yes labels an unenrolled guest in one click without a dialog", t => {
+  const { p, w } = setup(t);
+  p._history = { decisions: [{ decision_id: "guest", accepted: false, candidate_user_id: "alice" }] };
+  p._panelSection = "calibration";
+  p._render();
+  let saved;
+  p._submitFeedback = (...args) => { saved = args; };
+  const yes = p.shadowRoot.querySelector('[data-feedback="correct"]');
+  assert.match(p.shadowRoot.querySelector(".review h3").textContent, /unenrolled guest/);
+  w.confirm = () => false;
+  yes.click();
+  assert.deepEqual(saved, ["guest", "correct", undefined]);
+});
+
+test("the HA menu works before setup, with native and fallback controls", t => {
+  const { p, w } = setup(t);
+  let event;
+  w.document.addEventListener("hass-toggle-menu", e => { event = e; });
+  p.narrow = true;
+  p.hass = { language: "en" };
+  const menu = p.shadowRoot.querySelector("ha-menu-button");
+  assert.equal(menu.hass.language, "en");
+  assert.equal(menu.narrow, true);
+  p.shadowRoot.getElementById("fallbackMenu").click();
+  assert.ok(event.composed && event.bubbles);
+  const setupCard = p.shadowRoot.getElementById("setupReadiness");
+  assert.ok(setupCard.compareDocumentPosition(p.shadowRoot.getElementById("voiceTask")) & 4);
+});
+
+test("satellite enrollment prefers an available source and remembers explicit browser choices", async t => {
+  const { p } = setup(t);
+  p._status.enrollment_satellites = [{ entity_id: "offline" }, { entity_id: "office", available: true }];
+  p._hass = {};
+  p._onStatus = () => {};
+  p._call = async () => p._status;
+  await p._refresh(true);
+  assert.equal(p._source, "sat");
+  assert.equal(p.shadowRoot.getElementById("satelliteSelect").value, "office");
+  p.shadowRoot.querySelector('[data-source="file"]').click();
+  p._enrollmentSource = null;
+  await p._refresh(true);
+  assert.equal(p._source, "file");
+  p._recordingTest(true);
+  p.shadowRoot.querySelector('[data-source="mic"]').click();
+  p._recordingTest(false);
+  assert.equal(p._source, "file");
 });
 
 test("setup requires evidence from the conversation proxy", t => {
@@ -166,6 +275,38 @@ test("setup requires evidence from the conversation proxy", t => {
   p._status.live_test_result.expected_user_id = "bob";
   p._render();
   assert.match(setupStatus(), /expected person selected/);
+});
+
+test("personalization completes setup only for an expected anonymous match on the current proxy", t => {
+  const { p } = setup(t);
+  p._settings.stt_entries = [{ entry_id: "stt" }];
+  const proxy = p._settings.conversation_entries[0];
+  proxy.identity_policy = "personalization_only";
+  p._status.backend_loaded = true;
+  p._status.backend_profiles = ["alice"];
+  p._status.satellites = [{ entity_id: "assist_satellite.study", available: true }];
+  const result = p._status.live_test_result = {
+    user_id: "alice", expected_user_id: "alice", accepted: true, source_confirmed: true,
+    satellite_id: "assist_satellite.study", conversation_checked: true, identity_applied: false,
+    identity_policy: proxy.identity_policy, identity_blocked_reason: "personalization_only",
+    signed_in_context: false, conversation_entry_id: proxy.entry_id, threshold: proxy.min_confidence,
+  };
+  const status = () => p._setupHint("settings");
+  assert.match(status(), /Verified voice only · Alice/);
+  for (const [field, value] of Object.entries({
+    accepted: false, expected_user_id: "bob", identity_blocked_reason: "admin",
+    source_confirmed: false, conversation_checked: false, signed_in_context: true,
+    conversation_entry_id: "deleted", threshold: .12,
+  })) {
+    const before = result[field];
+    result[field] = value;
+    assert.doesNotMatch(status(), /Verified voice only/, field);
+    result[field] = before;
+  }
+  proxy.identity_policy = result.identity_policy = "personalize_all";
+  assert.match(status(), /Verified voice only · Alice/);
+  proxy.identity_policy = "non_admins";
+  assert.match(status(), /Test the satellite again/);
 });
 
 test("a WAV can be imported for one profile recording", async t => {
@@ -955,7 +1096,7 @@ test("STT-only reviews confirm a speaker separately from Assist identity", async
   p._history = { decisions: [row] };
   p._panelSection = "calibration";
   p._render();
-  assert.match(p.shadowRoot.textContent, /Matched Alice[\s\S]*No Conversation result/);
+  assert.match(p.shadowRoot.textContent, /Was this Alice\?[\s\S]*No Conversation result/);
   const sent = [];
   p._call = async msg => { sent.push(msg); return {}; };
   p._refreshHistory = async () => {};
@@ -1298,6 +1439,141 @@ test("backend recommendations clear only confirmed competing edits and refresh t
   assert.equal(root.getElementById("backendMargin").value, "0.06");
   assert.equal(root.getElementById("backendSimilarity").value, "0.6");
   assert.equal(root.getElementById("backendUrl").value, "http://other:8099");
+});
+
+test("strictness saves only engine-specific thresholds, keeping independent proxy edits", async t => {
+  const { p, w } = setup(t);
+  const root = p.shadowRoot;
+  const q = selector => root.querySelector(selector);
+  p._settings.main.engine_id = "campplus";
+  p._activate("settings");
+  assert.match(q('[data-settings-entry="main"]').textContent, /CAM\+\+/);
+  assert.equal(q("#strictnessRange").closest("details"), null);
+  const override = q('[data-confidence="conversation"]');
+  assert.equal(override.closest("details").open, false);
+  changeField(w, override, "0.86", "input");
+  changeField(w, q("#strictnessRange"), "0.68", "input");
+  assert.equal(q("#backendSimilarity").value, "0.68");
+  const calls = [];
+  p._call = async msg => { calls.push(msg); return {}; };
+  p._refreshCalibration = async () => {};
+  const refresh = p._refreshSettings.bind(p);
+  p._refreshSettings = async () => {};
+  await q("#saveMainSettings").onclick();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].engine_id, "campplus");
+  assert.equal(calls[0].min_confidence, undefined);
+  assert.equal(calls[0].acceptance_thresholds.min_similarity, .68);
+  assert.equal(calls[0].acceptance_thresholds.min_margin, .05);
+  assert.equal(calls[0].expected.acceptance_thresholds.min_similarity, .55);
+  assert.equal(override.value, "0.86");
+  changeField(w, q("#backendSimilarity"), "0.64", "input");
+  assert.equal(q("#strictnessRange").value, "0.64");
+  p._hass = {};
+  p._call = async () => ({ ...p._settings, main: { ...p._settings.main, engine_id: "resemblyzer" } });
+  await refresh(true);
+  assert.equal(p._hasDraft("main", "acceptance_thresholds"), false);
+  assert.match(q("#settingsNotice").textContent, /engine changed/);
+  assert.equal(override.value, "0.86");
+});
+
+test("a Repairs link selects the relevant proxy once and offers names without admin access", t => {
+  const { p, w } = setup(t);
+  w.history.replaceState({}, "", "/speaker-recognition?voice_permissions=second");
+  const linked = w.document.createElement("speaker-recognition-settings-panel");
+  w.document.body.append(linked);
+  linked._status = p._status;
+  linked._settings = p._settings;
+  const proxy = linked._settings.conversation_entries[0];
+  Object.assign(proxy, { identity_policy: "non_admins", speaker_note_enabled: false });
+  linked._settings.conversation_entries.push({ ...proxy, entry_id: "second", identity_policy_needs_review: true });
+  linked._render();
+  const root = linked.shadowRoot;
+  const target = root.querySelector('[data-settings-entry="second"] [data-field="identity_policy"]');
+  assert.ok(target);
+  assert.equal(root.activeElement, target);
+  changeField(w, target, "personalize_all");
+  assert.match(target.closest(".policy").textContent, /without granting account access/);
+  assert.equal(target.closest(".policy").querySelector('[role="switch"]').checked, false);
+  assert.equal(proxy.identity_policy, "non_admins");
+  const other = root.querySelector('[data-settings-entry="conversation"] [data-field="identity_policy"]');
+  other.focus();
+  linked._render();
+  assert.equal(root.activeElement, other);
+  linked.remove();
+});
+
+test("speaker notes save independently, survive redraw and stay scoped to the edited proxy", async t => {
+  const { p } = setup(t);
+  const proxy = p._settings.conversation_entries[0];
+  Object.assign(proxy, { identity_policy: "personalize_all", speaker_note_enabled: false });
+  p._settings.conversation_entries.push({ ...proxy, entry_id: "other" });
+  const calls = [];
+  p._call = async msg => { calls.push(msg); return {}; };
+  p._refreshSettings = p._refreshCalibration = async () => {};
+  p._activate("settings");
+  const toggle = id => p.shadowRoot.querySelector(`[data-settings-entry="${id}"] [role="switch"]`);
+  const save = () => p.shadowRoot.querySelector('[data-save-conversation="conversation"]').onclick();
+  for (const enabled of [true, false]) {
+    toggle("conversation").click();
+    p._render();
+    assert.equal(toggle("conversation").checked, enabled);
+    assert.equal(toggle("other").checked, false);
+    assert.equal(proxy.speaker_note_enabled, !enabled);
+    await save();
+    assert.deepEqual(JSON.parse(JSON.stringify(calls.at(-1))), {
+      type: "speaker_recognition/update_settings", entry_id: "conversation",
+      expected: { speaker_note_enabled: !enabled }, speaker_note_enabled: enabled,
+    });
+    assert.equal(proxy.speaker_note_enabled, enabled);
+  }
+});
+
+test("voice account permissions require explicit decisions and warn about admin access", async t => {
+  const { p, w } = setup(t);
+  const proxy = p._settings.conversation_entries[0];
+  Object.assign(proxy, { identity_policy: "non_admins", identity_policy_needs_review: true, speaker_note_enabled: false });
+  p._activate("settings");
+  const q = selector => p.shadowRoot.querySelector(selector);
+  const select = q('[data-field="identity_policy"]');
+  const save = () => q('[data-save-conversation="conversation"]').onclick();
+  const calls = [];
+  p._call = async msg => { calls.push(msg); return {}; };
+  p._refreshSettings = p._refreshCalibration = async () => {};
+  assert.equal(select.value, "");
+  changeField(w, select, "non_admins");
+  await save();
+  assert.equal(calls[0].expected.identity_policy, "non_admins");
+  assert.equal(calls[0].identity_policy, "non_admins");
+  assert.equal(proxy.identity_policy_needs_review, false);
+  changeField(w, select, "personalization_only");
+  assert.match(q(".policy").textContent, /speaker note/);
+  await save();
+  assert.equal(calls[1].identity_policy, "personalization_only");
+  assert.equal(calls[1].speaker_note_enabled, undefined);
+  changeField(w, select, "all_users");
+  assert.match(q(".policy .warning").textContent, /administrator permissions/);
+  w.confirm = () => false;
+  await save();
+  assert.equal(calls.length, 2);
+  w.confirm = () => true;
+  await save();
+  assert.equal(calls[2].expected.identity_policy, "personalization_only");
+  assert.equal(calls[2].identity_policy, "all_users");
+  assert.equal(calls[2].min_confidence, undefined);
+});
+
+test("signed-in requests take precedence over a blocked voice match", t => {
+  const { p } = setup(t);
+  const row = { accepted: true, user_id: "alice", decision_id: "id", identity_blocked_reason: "admin" };
+  p._history = { decisions: [row] };
+  p._activate("calibration");
+  const content = () => p.shadowRoot.querySelector(".reviewDecision").textContent;
+  assert.match(content(), /exclude administrators/);
+  row.signed_in_context = true;
+  p._render();
+  assert.match(content(), /signed-in user/);
+  assert.doesNotMatch(content(), /exclude administrators/);
 });
 
 test("manual threshold changes keep the edit baseline and invalidate cached guidance", async t => {
@@ -1682,6 +1958,59 @@ test("late audio polling cannot end a newer test while its first request is in f
   await pending;
   assert.equal(p._liveTestSessionId, "new");
   assert.equal(p._liveBusy, true);
+});
+
+test("disabled evaluation recommends a distinct model and never starts a disabled trial", t => {
+  const { p } = setup(t, true);
+  const status = { primary_engine_id: "resemblyzer", enabled: false, engine_id: null, ready: true };
+  p._comparison = { running: false, shadow_status: status };
+  p._activate("evaluation");
+  const q = selector => p.shadowRoot.querySelector(selector);
+  assert.equal(q("#evaluationStartStopBtn").disabled, true);
+  assert.doesNotMatch(q(".comparisonEmpty").textContent, /Start testing/);
+  assert.equal(q("#modelComparisonCard code").textContent, "shadow_engine: campplus");
+  assert.match(q(".comparisonNotice").textContent, /Resemblyzer remains authoritative/);
+  status.primary_engine_id = "campplus";
+  p._render();
+  assert.match(q(".comparisonNotice").textContent, /CAM\+\+ remains authoritative/);
+  assert.equal(q("#modelComparisonCard code").textContent, "shadow_engine: ecapa_tdnn");
+  assert.doesNotMatch(q("#modelComparisonCard").textContent, /Resemblyzer/);
+  p._comparison.running = true;
+  p._render();
+  assert.equal(q("#evaluationStartStopBtn").disabled, false);
+});
+
+test("comparison, projection and pending trial use the reported engine pair in both languages", t => {
+  const { p } = setup(t, true);
+  const status = { enabled: true, ready: true, primary_engine_id: "resemblyzer", engine_id: "campplus" };
+  const auth = { engine_id: "resemblyzer", similarity: .62 };
+  const shadow = { engine_id: "campplus", similarity: .71 };
+  const data = p._comparison = {
+    shadow_status: status, authoritative: auth, shadow, scoring: true,
+    shadow_prefixes: { "1.5": { ...shadow, paired_authoritative: auth, paired_full: shadow } },
+  };
+  p._activate("evaluation");
+  const read = selector => p.shadowRoot.querySelector(selector).textContent;
+  assert.match(read(".comparisonStatusRow"), /uses CAM\+\+/);
+  assert.match(read(".prefixTable thead"), /CAM\+\+ 1.5 s.*CAM\+\+ full.*Resemblyzer \(measured\)/s);
+  data.pending = { trial_id: "one", authoritative: auth, shadow, shadow_prefixes: { "1.0": shadow } };
+  data.scoring = false;
+  p._render();
+  assert.match(read(".prefixPending h4"), /CAM\+\+ early-audio/);
+  assert.doesNotMatch(read("#modelComparisonCard"), /ECAPA/);
+  auth.engine_id = status.primary_engine_id = "campplus";
+  shadow.engine_id = status.engine_id = "ecapa_tdnn";
+  p._hass = { language: "de-DE" };
+  p._render();
+  assert.match(read(".comparisonNotice"), /CAM\+\+ bleibt maßgeblich.*ECAPA-TDNN dient nur dem Vergleich/s);
+  assert.match(read(".prefixExperiment h3"), /ECAPA-TDNN · Test der Aufnahmedauer/);
+  assert.match(read(".prefixPending h4"), /ECAPA-TDNN · Diagnose/);
+  assert.doesNotMatch(read("#modelComparisonCard"), /Resemblyzer/);
+  auth.engine_id = status.primary_engine_id = "<img src=x>";
+  shadow.engine_id = status.engine_id = "<svg onload=alert()>";
+  p._render();
+  assert.equal(p.shadowRoot.querySelector("#modelComparisonCard img, #modelComparisonCard svg"), null);
+  assert.match(read(".comparisonNotice"), /<img src=x>/);
 });
 
 test("optional evaluation can recover an initial failure and stop a degraded session", async t => {

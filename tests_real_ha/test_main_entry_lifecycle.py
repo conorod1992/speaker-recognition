@@ -291,3 +291,54 @@ async def test_acceptance_thresholds_persist_across_reload(hass: HomeAssistant, 
         assert (await client.receive_json())["result"]["main"]["acceptance_thresholds"] == policy
     finally:
         await backend.stop()
+
+
+@pytest.mark.asyncio
+async def test_switching_model_isolates_settings_and_rejects_stale_browser_edits(hass, hass_ws_client):
+    """Keep the original policy for rollback and never reuse it on a different scale."""
+    backend = BackendStub()
+    await backend.start()
+    try:
+        entry = _main_entry(backend.url)
+        entry.add_to_hass(hass)
+        legacy = {"min_similarity": 0.72, "min_margin": 0.02}
+        hass.config_entries.async_update_entry(entry, options={"acceptance_thresholds": legacy})
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        assert entry.runtime_data.acceptance_thresholds == legacy
+        signature = entry.runtime_data.profile_signature(set())
+        client = await hass_ws_client(hass)
+        defaults = {"min_similarity": 0.45, "min_margin": 0.05}
+        backend.health_payload.update(profile_protocol=1, engine_id="campplus",
+                                      acceptance_thresholds=defaults)
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        assert entry.runtime_data.profile_signature(set()) != signature
+        assert entry.runtime_data.acceptance_thresholds is None
+        await client.send_json_auto_id({"type": f"{DOMAIN}/settings"})
+        main = (await client.receive_json())["result"]["main"]
+        assert main["engine_id"] == "campplus" and main["acceptance_thresholds"] == defaults
+        await client.send_json_auto_id({"type": f"{DOMAIN}/evaluation_status"})
+        assert (await client.receive_json())["result"]["shadow_status"]["primary_engine_id"] == "campplus"
+        edited = {"min_similarity": 0.52, "min_margin": 0.03}
+        update = {
+            "type": f"{DOMAIN}/update_settings", "entry_id": entry.entry_id,
+            "acceptance_thresholds": edited, "expected": {"acceptance_thresholds": defaults},
+        }
+        for stale in ({}, {"engine_id": "resemblyzer"}):
+            await client.send_json_auto_id({**update, **stale})
+            assert (await client.receive_json())["error"]["code"] == "settings_changed"
+        await client.send_json_auto_id({**update, "engine_id": "campplus"})
+        assert (await client.receive_json())["success"]
+        await hass.async_block_till_done()
+        assert entry.runtime_data.acceptance_thresholds == edited
+        assert entry.options["acceptance_thresholds"] == legacy
+        backend.health_payload.update(engine_id="resemblyzer", acceptance_thresholds={
+            "min_similarity": 0.55, "min_margin": 0.05,
+        })
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        assert entry.runtime_data.acceptance_thresholds == legacy
+        assert entry.runtime_data.profile_signature(set()) == signature
+    finally:
+        await backend.stop()

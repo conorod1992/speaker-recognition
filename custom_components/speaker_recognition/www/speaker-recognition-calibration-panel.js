@@ -55,11 +55,74 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
   }
 
   disconnectedCallback() {
+    this._unsubscribeReviews();
     this._clearReviewPlayback();
     super.disconnectedCallback();
   }
 
-  async _refreshHistory(silent = false) {
+  _unsubscribeReviews() {
+    clearTimeout(this._reviewRefreshTimer);
+    this._reviewSubscription = null;
+    this._stopReviews?.();
+    this._stopReviews = null;
+  }
+
+  async _subscribeReviews() {
+    this._unsubscribeReviews();
+    const connection = this._hass?.connection;
+    if (!connection?.subscribeMessage) return;
+    const token = this._reviewSubscription = {};
+    try {
+      const unsubscribe = await connection.subscribeMessage(() => {
+        if (this._reviewSubscription !== token) return;
+        // The STT decision and its Conversation result often arrive together.
+        clearTimeout(this._reviewRefreshTimer);
+        this._reviewRefreshTimer = setTimeout(() => {
+          if (!this._status?.configured) return;
+          this._refreshHistory(true, true);
+          if (this._panelSection === "calibration" && !this._calibrationBusy &&
+              this.shadowRoot.querySelector("#modelReplay[open], #observedAssist[open]")) {
+            this._refreshCalibration(true);
+          }
+        }, 150);
+      }, { type: "speaker_recognition/subscribe_reviews" });
+      const stop = async () => {
+        try { await unsubscribe(); } catch { /* The old connection may already be closed. */ }
+      };
+      if (this._reviewSubscription === token) this._stopReviews = stop;
+      else stop();
+    } catch {
+      // Older HA installations still support the manual refresh button.
+    }
+  }
+
+  _mergeLiveReviews(page) {
+    const old = this._history;
+    if (!old || !page.pending_ids) return page;
+    const baseline = this._pendingBefore || old.pending_ids || old.decisions.map(item => item.decision_id);
+    const known = new Set(baseline);
+    const count = page.pending_ids.filter(id => !known.has(id)).length;
+    const editing = old.decisions.some(item => this._feedbackSelections.has(item.decision_id));
+    const reading = this.shadowRoot.querySelector("#reviewRows details[open]") ||
+      this.shadowRoot.activeElement?.closest("#reviewRows");
+    const defer = count && (this._pendingBefore || editing || reading || this._reviewBusy ||
+      this._reviewAudioUrls.size || this._audioRequests.size || this._showReviewed || this._cursors.length);
+    this._pendingBefore = defer ? baseline : null;
+    this._newRequests = defer ? count : 0;
+    if (!defer || this._showReviewed || this._cursors.length) return page;
+    // Keep the reader's place, including the last row of a full page.
+    // Removed records and expired audio always disappear immediately.
+    const ids = new Set(page.pending_ids);
+    const retained = new Set(page.retained_ids || page.retained_turns || []);
+    const updated = new Map(page.decisions.map(row => [row.decision_id, row]));
+    const decisions = old.decisions.filter(row => ids.has(row.decision_id)).map(row =>
+      updated.get(row.decision_id) || {
+        ...row, has_audio: row.has_audio && retained.has(page.retained_ids ? row.decision_id : row.utterance_sequence),
+      });
+    return { ...page, decisions, next_cursor: old.next_cursor };
+  }
+
+  async _refreshHistory(silent = false, live = false) {
     const after = this._cursors.at(-1);
     const scope = this._showReviewed ? "reviewed" : "pending";
     await this._query("reviews", {
@@ -70,6 +133,18 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
         else this._cursors.pop();
         this._refreshHistory(silent);
         return;
+      }
+      if (live) page = this._mergeLiveReviews(page);
+      else {
+        this._pendingBefore = null;
+        this._newRequests = 0;
+      }
+      if (page.pending_ids && page.reviewed_ids) {
+        const present = new Set([...page.pending_ids, ...page.reviewed_ids]);
+        for (const id of this._feedbackSelections.keys()) {
+          if (!present.has(id)) this._feedbackSelections.delete(id);
+        }
+        if (!present.has(this._lastEdit?.decision_id)) this._lastEdit = null;
       }
       this._history = page;
       this._syncRetention(page.retention);
@@ -89,6 +164,8 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
   }
 
   _reviewPage(cursors, reviewed = this._showReviewed) {
+    this._pendingBefore = null;
+    this._newRequests = 0;
     this._showReviewed = reviewed;
     this._cursors = cursors;
     this._playbackGeneration++;
@@ -350,6 +427,9 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
           ${this._notice(this._historyMessage, this._historyTone, "feedbackNotice")}
           ${this._lastEdit ? `<button id="undoFeedback" ${busy}>${icon("undo")}${t("Undo")}</button>` : ""}
         </div>
+        <div id="reviewUpdates" aria-live="polite">${this._newRequests
+          ? `<button id="showNewRequests" ${busy}>${t(this._newRequests === 1 ? "1 new request" : "{n} new requests", { n: this._newRequests })}</button>`
+          : ""}</div>
         <div id="reviewRows" aria-busy="${loading}">
           ${count ? rows.map(item => renderDecision(this, item)).join("") :
             `<p>${t(loading ? "Loading…" : this._showReviewed ? "No reviewed requests yet." : "No requests waiting for review.")}</p>`}
@@ -366,6 +446,7 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
           <p>${t("Ignoring a request permanently removes its review audio. Queued training copies stay in Voices.")}</p>
         </section>
         ${this._renderCalibrationCard()}
+        ${this._renderModelReplay()}
         ${this._renderObservedResults()}
       </aside>
     </div>`;
@@ -501,6 +582,32 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     }
   }
 
+  _renderModelReplay() {
+    const data = this._calibration?.comparison;
+    if (!data) return "";
+    const t = this._label.bind(this);
+    const count = (value, total) => total ? t("{n} of {total}", { n: Number(value), total: Number(total) }) : t("No examples");
+    const time = v => v == null ? "—" : Math.round(1000 * Number(v)) + " ms";
+    const models = [data.primary, data.shadow];
+    const row = (title, format) => `<tr><th scope="row">${t(title)}</th>${models.map(model =>
+      `<td>${format(model)}</td>`).join("")}</tr>`;
+    return `<details class="card" id="modelReplay">
+      <summary>${t("Compare with CAM++")}</summary>
+      <p>${t("Both models score the same reviewed requests using their own settings. CAM++ has no effect on Assist.")}</p>
+      ${data.residents || data.guests ? `<table aria-label="${t("Compare with CAM++")}">
+        <thead><tr><th scope="col">${t("Model")}</th><th scope="col" title="Resemblyzer">${t("Active")}</th><th scope="col">CAM++</th></tr></thead>
+        <tbody>
+          ${row("Correct resident", m => count(m.correct_identity, data.residents))}
+          ${row("Wrong resident", m => count(m.wrong_speaker, data.residents))}
+          ${row("Guests accepted", m => count(m.false_accepts, data.guests))}
+          ${row("Median backend time", m => time(m.median_latency_seconds))}
+          ${row("Minimum similarity", m => Number(m.similarity_threshold))}
+          ${row("Minimum lead", m => Number(m.margin_threshold))}
+        </tbody></table>` : ""}
+      <p class="muted">${t("Only paired results for the current voices count. Review guests and residents on different days before switching models.")}</p>
+    </details>`;
+  }
+
   _renderObservedResults() {
     const data = this._calibration?.observed;
     if (!data?.turns) return "";
@@ -551,6 +658,8 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
     const $ = id => this.shadowRoot.getElementById(id);
     const on = (id, handler) => { if ($(id)) $(id).onclick = handler; };
     on("refreshHistoryBtn", () => this._refreshHistory());
+    on("showNewRequests", () => this._showReviewed || this._cursors.length
+      ? this._reviewPage([], false) : this._refreshHistory(true));
     on("refreshCalibrationBtn", () => this._refreshCalibration());
     on("applyBackendCalibrationBtn", () => this._applyBackendCalibration());
     on("applyCalibrationBtn", () => this._applyCalibration());
@@ -593,6 +702,8 @@ class SpeakerRecognitionCalibrationPanel extends BasePanel {
         button.onclick = () => {
           const feedback = button.dataset.feedback;
           if (feedback !== "correct" && !select?.value) return;
+          const item = this._history?.decisions.find(value => value.decision_id === id);
+          if (!item) return;
           this._submitFeedback(id, feedback, select?.value === "__unknown__" ? null : select?.value);
         };
       }

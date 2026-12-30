@@ -81,6 +81,7 @@ function profileWarnings(p, canRebuild) {
     [s.changed_remote_count, "A backend profile changed during removal. Its newer copy was kept outside this installation."],
     [s.media_cleanup_pending, "Some old recordings could not be removed. Check media access. Cleanup will retry on reload."],
     [s.shadow_cleanup_deferred, "Re-enable the experimental engine to finish removing its voice profile copies."],
+    [s.primary_cleanup_deferred, "Switch back to the previous primary model and reload the integration to finish removing its voice profiles."],
     [s.shadow_cleanup_pending, "Home Assistant will retry removing experimental profile copies."],
   ];
   const updating = progress?.state === "training" || progress?.state === "retrying";
@@ -183,7 +184,7 @@ function recorder(p, prompt, replacing) {
       </select>
       <button class="primary" id="satelliteBtn" ${!selected?.available || p._liveBusy ? "disabled" : disabled}>${icon("sat")}${t("Prompt satellite")}</button>
     </div>
-    <p class="help">${t("Repeat the phrase after the prompt. Only a verified reply is saved. Check the Conversation proxy if the source cannot be confirmed.")}</p>`
+    <p class="help">${selected?.available ? t("Recommended · Use the satellite you normally speak to. Repeat the phrase after the prompt.") : t("Choose an available satellite or another recording source.")}</p>`
       : `<p class="help">${t("No compatible satellite. You can finish enrollment with this device or a WAV file.")}</p>`;
   } else if (p._source === "file") {
     controls = `<div class="row action">
@@ -337,7 +338,7 @@ export function renderVoices(p) {
   if (staged.length) labels.push("Draft saved");
   const pending = p._pendingCount();
   const summary = p._trainingSummary(s.training_details?.[user]);
-  return `<div class="grid">
+  return `${p._setupHint?.("enrollment") || ""}<div class="grid" data-key="voices">
     <div class="stack" id="voiceMain">
       <section class="card" id="voiceTask">
         <div class="row between heading">
@@ -365,7 +366,6 @@ export function renderVoices(p) {
     </div>
     <aside class="stack" id="voiceSide">
       ${roster(p)}
-      ${p._setupHint?.("enrollment") || ""}
       ${pending ? `<section class="card" id="recentRequests">
         <h3>${t("Recent requests")}</h3>
         <p>${t("{n} waiting for review. Your feedback helps tune recognition.", { n: pending })}</p>

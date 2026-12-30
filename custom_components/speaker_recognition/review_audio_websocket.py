@@ -16,6 +16,30 @@ from .telemetry import ReviewRetention, get_decision_history
 _FEEDBACK_VALUES = ("correct", "wrong_speaker", "missed_speaker")
 
 
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/subscribe_reviews"})
+@websocket_api.require_admin
+@callback
+def websocket_subscribe_reviews(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Notify subscribers to refresh via the normal admin-only page command."""
+    history = get_decision_history(hass)
+    if history is None:
+        connection.send_error(msg["id"], "history_unavailable", "History is unavailable")
+        return
+    subscription = msg["id"]
+
+    @callback
+    def changed() -> None:
+        if connection.user and connection.user.is_admin and connection.user.is_active:
+            connection.send_message(websocket_api.event_message(subscription, {}))
+
+    connection.subscriptions[subscription] = history.async_subscribe_reviews(changed)
+    connection.send_result(subscription)
+
+
 @websocket_api.websocket_command({
     vol.Required("type"): f"{DOMAIN}/review_decisions",
     vol.Optional("scope", default="all"): vol.In(("pending", "reviewed", "all")),
@@ -312,6 +336,7 @@ def async_register_review_audio_websocket(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_delete_local_data)
     websocket_api.async_register_command(hass, websocket_configure_review_audio)
     websocket_api.async_register_command(hass, websocket_clear_review_audio)
+    websocket_api.async_register_command(hass, websocket_subscribe_reviews)
     websocket_api.async_register_command(hass, websocket_review_decisions)
     websocket_api.async_register_command(hass, websocket_decision_audio)
     websocket_api.async_register_command(hass, websocket_review_feedback)

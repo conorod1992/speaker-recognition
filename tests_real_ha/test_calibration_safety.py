@@ -137,6 +137,32 @@ async def test_proxy_roster_and_engine_do_not_mix():
         assert proxy["analysis"]["excluded_count"] == 4
 
 
+async def test_model_replay_excludes_old_profiles_mixed_models_and_unpaired_guests():
+    from dataclasses import replace
+
+    inputs = runtime.CalibrationInputs(
+        1, "main", "resemblyzer", "current", .55, .05, (), frozenset({"alice"}),
+        campplus_policy=(.45, .05),
+    )
+    guest = dict(candidate_user_id="alice", user_id="alice", accepted=True, similarity=.65,
+                 identity_eligible=True, feedback="wrong_speaker", actual_user_id=None,
+                 all_scores={"alice": .65}, shadow_all_scores={"alice": .39},
+                 shadow_candidate_user_id="alice", shadow_engine_id="campplus",
+                 profile_signature="current", shadow_profile_signature="current")
+    resident = dict(guest, feedback="correct", shadow_all_scores={"alice": .51})
+    rows = [guest, resident, dict(guest, shadow_engine_id="ecapa_tdnn"),
+            dict(guest, profile_signature="old"), dict(guest, shadow_profile_signature="old"),
+            dict(guest, feedback=None), dict(guest, shadow_all_scores={"bob": .79})]
+    replay = runtime._calculate(inputs, rows)["comparison"]
+    assert replay["residents"] == replay["guests"] == 1
+    assert replay["primary"]["false_accepts"] == 1
+    assert replay["shadow"]["false_accepts"] == 0
+    assert replay["shadow"]["correct_identity"] == 1
+    stricter = replace(inputs, campplus_policy=(.60, .05))
+    assert runtime._calculate(stricter, rows)["comparison"]["shadow"]["correct_identity"] == 0
+    assert runtime._calculate(replace(inputs, campplus_policy=None), rows)["comparison"] is None
+
+
 async def test_missing_signatures_are_excluded_even_when_both_are_unknown():
     inputs = runtime.CalibrationInputs(1, "main", "resemblyzer", None, .55, .05, ())
     row = dict(candidate_user_id="alice", user_id="alice", similarity=.8, margin=None,

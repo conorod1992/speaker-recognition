@@ -23,11 +23,14 @@ from custom_components.speaker_recognition.const import (
     CONF_VOICE_SAMPLES,
     DOMAIN,
     ENTRY_TYPE_MAIN,
+    threshold_option,
 )
 
 REAL_ADDON_URL = os.environ.get("SPEAKER_RECOGNITION_REAL_ADDON_URL")
 REAL_ADDON_TOKEN = os.environ.get("SPEAKER_RECOGNITION_REAL_ADDON_TOKEN", "")
 REAL_ADDON_AUDIO_DIR = os.environ.get("SPEAKER_RECOGNITION_REAL_ADDON_AUDIO_DIR")
+REAL_ADDON_ENGINE = os.environ.get("SPEAKER_RECOGNITION_REAL_ADDON_ENGINE", "resemblyzer")
+REAL_ADDON_SHADOW = os.environ.get("SPEAKER_RECOGNITION_REAL_ADDON_SHADOW")
 
 pytestmark = pytest.mark.skipif(
     not REAL_ADDON_URL or not REAL_ADDON_AUDIO_DIR,
@@ -123,14 +126,21 @@ async def test_real_ha_main_entry_trains_recognizes_and_reconciles_real_addon(
     assert result.accepted is True
     assert result.user_id == user.id
     assert result.candidate_user_id == user.id
-    assert result.engine_id == "resemblyzer"
+    assert result.engine_id == REAL_ADDON_ENGINE
     assert result.confidence > 0.0
+    if REAL_ADDON_SHADOW:
+        assert await entry.runtime_data.async_evaluation_users() == {user.id}
+        shadow = await entry.runtime_data.async_shadow_recognize(pcm, sample_rate=sample_rate)
+        assert shadow and shadow.engine_id == REAL_ADDON_SHADOW
+        assert shadow.candidate_user_id == user.id
+        assert shadow.profile_signature == result.profile_signature
+        assert not hasattr(shadow, "accepted")
     preview = await entry.runtime_data._async_post("/enrollment/quality", {
         "voice_samples": [{"user": user.id, "audio": {
             "audio_data": base64.b64encode(pcm).decode("ascii"), "sample_rate": sample_rate,
         }}],
     })
-    assert preview["engine_id"] == "resemblyzer"
+    assert preview["engine_id"] == REAL_ADDON_ENGINE
     assert preview["samples"][0]["assessment"] == "insufficient_evidence"
     assert preview["samples"][0]["profile_similarity"] is not None
     assert (await entry.runtime_data._async_get("/health"))["enrolled_users"] == [user.id]
@@ -163,7 +173,7 @@ async def test_real_ha_main_entry_trains_recognizes_and_reconciles_real_addon(
     # including after the HA runtime is replaced. No extra inference is needed.
     policy = {"min_similarity": 1.0, "min_margin": 0.0}
     hass.config_entries.async_update_entry(
-        entry, options={**entry.options, "acceptance_thresholds": policy}
+        entry, options={**entry.options, threshold_option(REAL_ADDON_ENGINE): policy}
     )
     await hass.async_block_till_done(wait_background_tasks=True)
     strict = await entry.runtime_data.async_recognize(pcm, sample_rate=sample_rate)
@@ -172,7 +182,8 @@ async def test_real_ha_main_entry_trains_recognizes_and_reconciles_real_addon(
     assert entry.runtime_data.acceptance_thresholds == policy
     health = await entry.runtime_data._async_get("/health")
     assert health["supports_acceptance_thresholds"] is True
-    assert health["acceptance_thresholds"] == {"min_similarity": 0.55, "min_margin": 0.05}
+    minimum = {"resemblyzer": 0.55, "campplus": 0.45}[REAL_ADDON_ENGINE]
+    assert health["acceptance_thresholds"] == {"min_similarity": minimum, "min_margin": 0.05}
 
     # Exercise HA's real update-listener path against the real add-on: removing the
     # configured user must delete the backend profile and reload a clean runtime.
@@ -182,6 +193,8 @@ async def test_real_ha_main_entry_trains_recognizes_and_reconciles_real_addon(
     assert entry.state is ConfigEntryState.LOADED
     assert entry.runtime_data.enrolled_users == set()
     assert entry.runtime_data.configured_users == set()
+    if REAL_ADDON_SHADOW:
+        assert not (await entry.runtime_data._async_get("/health"))["shadow_enrolled_users"]
 
 
 @pytest.mark.asyncio

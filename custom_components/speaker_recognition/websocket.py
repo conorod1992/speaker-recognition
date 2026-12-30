@@ -29,6 +29,7 @@ from .const import (
     ENTRY_TYPE_MAIN,
     effective_backend_token,
     effective_backend_url,
+    threshold_option,
 )
 from .correlation import RecognitionDiagnostics
 from .diagnostics import live_test_status, start_live_test
@@ -288,10 +289,16 @@ async def websocket_status(
             "training_details": getattr(runtime, "training_details", {}),
             "restore_failures": sorted(getattr(runtime, "restore_failures", set())),
             "training_errors": getattr(runtime, "restore_errors", {}),
-            "shadow_cleanup_deferred": bool(
-                runtime and not getattr(runtime, "shadow_engine_id", None)
-                and any(not item.get("complete") and item.get("shadow_owned")
-                        for item in getattr(getattr(runtime, "profiles", None), "removing", {}).values())
+            "shadow_cleanup_deferred": any(
+                item.get("other_shadows") or (
+                    not getattr(runtime, "shadow_engine_id", None)
+                    and not item.get("complete") and item.get("shadow_owned")
+                )
+                for item in getattr(getattr(runtime, "profiles", None), "removing", {}).values()
+            ),
+            "primary_cleanup_deferred": any(
+                item.get("other_primaries")
+                for item in getattr(getattr(runtime, "profiles", None), "removing", {}).values()
             ),
             "inactive_profiles": inactive,
             "inactive_drafts": [
@@ -575,8 +582,9 @@ async def websocket_apply_recommended_backend_thresholds(
     if not analysis["ready"] or recommendation is None:
         connection.send_error(msg["id"], "insufficient_evidence", "There is no validated threshold recommendation to apply")
         return
+    engine = getattr(getattr(entry, "runtime_data", None), "engine_id", "resemblyzer")
     hass.config_entries.async_update_entry(
-        entry, options={**entry.options, "acceptance_thresholds": recommendation}
+        entry, options={**entry.options, threshold_option(engine): recommendation}
     )
     connection.send_result(msg["id"], {"applied": True, "previous_policy": policy, "new_policy": recommendation})
 

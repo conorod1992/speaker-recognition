@@ -60,7 +60,7 @@ def recognizer_module(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(
         engine_module,
         "create_engine",
-        lambda engine_id="resemblyzer": _FixedEngine([1.0, 0.0]),
+        lambda engine_id="resemblyzer", **kwargs: _FixedEngine([1.0, 0.0]),
     )
     module_path = Path(__file__).parents[1] / "speaker_recognition" / "recognizer.py"
     spec = importlib.util.spec_from_file_location("engine_eval_recognizer", module_path)
