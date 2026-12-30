@@ -254,8 +254,10 @@ class SpeakerRecognition:
             if (path == "/recognize" and response.status == 503
                     and getattr(response, "content_type", None) == "application/json"):
                 body = await response.json()
-                if isinstance(body, dict) and body.get("detail") == {"code": "profile_recovery_required"}:
-                    raise OSError("Profile recovery required")
+                if isinstance(body, dict) and body.get("detail") in (
+                    {"code": "profile_recovery_required"}, {"code": "primary_model_unavailable"},
+                ):
+                    raise OSError("Primary recognition unavailable")
             if path == "/recognize" and response.status == 422:
                 body = await response.json()
                 detail = body.get("detail") if isinstance(body, dict) else None
@@ -459,6 +461,7 @@ class SpeakerRecognition:
         confirmed = self.profiles.confirmed
         return fingerprint({
             "backend": self.profiles.backend,
+            **({"engine": self.engine_id} if self.engine_id != DEFAULT_ENGINE_ID else {}),
             "versions": {
                 user: self._revisions.get(user) or confirmed.get(user, {}).get("id")
                 or fingerprint(confirmed.get(user, {}).get("row"))
@@ -572,6 +575,8 @@ class SpeakerRecognition:
                 raise ProfileRecoveryRequired
             if response.get("profiles_busy"):
                 raise ValueError("Profile update is in progress")
+            if response.get("encoder_ready") is False:
+                raise ValueError("Primary speaker model is unavailable")
             protocol = response.get("profile_protocol")
             if "profile_protocol" in response and (type(protocol) is not int or protocol != 1):
                 raise ValueError("Unsupported profile transaction protocol")
@@ -579,7 +584,7 @@ class SpeakerRecognition:
             self.scoped_diagnostics = self.versioned and response.get("scoped_diagnostics") is True
             self.supports_required_samples = self.versioned and response.get("supports_required_samples") is True
             self.engine_id = response.get("engine_id", DEFAULT_ENGINE_ID)
-            defaults = response.get("acceptance_thresholds", self.backend_policy)
+            defaults = response.get("acceptance_thresholds", {"min_similarity": 0.55, "min_margin": 0.05})
             if (not isinstance(self.engine_id, str) or not self.engine_id
                     or not isinstance(defaults, dict)
                     or not _number(defaults.get("min_similarity"), 0, 1)

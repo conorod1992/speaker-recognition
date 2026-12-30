@@ -153,6 +153,7 @@ async def test_settings_websocket_returns_effective_entries_without_secret(
     assert response["success"] is True
     result = response["result"]
     assert result["main"] == {
+        "engine_id": "resemblyzer",
         "entry_id": main.entry_id,
         "title": "Speaker Recognition",
         "backend_url": "http://127.0.0.1:8099",

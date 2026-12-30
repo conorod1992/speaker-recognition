@@ -5,10 +5,17 @@ from __future__ import annotations
 from pathlib import Path
 
 
-def test_shadow_profiles_are_isolated_from_authoritative_profiles() -> None:
-    shadow_source = Path("speaker_recognition/shadow.py").read_text(encoding="utf-8")
-    assert 'Path(config.embeddings_directory) / "shadow" / engine.info.engine_id' in shadow_source
-    assert "SpeakerRecognizer(config=shadow_config, engine=engine)" in shadow_source
+def test_shadow_profiles_are_isolated_from_authoritative_profiles(tmp_path) -> None:
+    from speaker_recognition.models import Config
+    from speaker_recognition.shadow import ShadowRecognitionService
+
+    for engine in ("ecapa_tdnn", "campplus"):
+        service = ShadowRecognitionService()
+        config = Config(embeddings_directory=str(tmp_path), shadow_engine=engine)
+        service.configure(config)
+        assert service.engine_id == engine
+        assert service.recognizer.embeddings_directory == tmp_path / "shadow" / engine
+        assert config.profile_directory == tmp_path
 
 
 def test_health_does_not_take_shadow_lock() -> None:

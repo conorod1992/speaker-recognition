@@ -28,6 +28,7 @@ def _shadow_status(hass: HomeAssistant) -> dict[str, Any]:
             return {
                 "configured": True,
                 "enabled": False,
+                "primary_engine_id": None,
                 "engine_id": None,
                 "ready": False,
                 "configured_users": [],
@@ -36,6 +37,7 @@ def _shadow_status(hass: HomeAssistant) -> dict[str, Any]:
         return {
             "configured": True,
             "enabled": recognition.shadow_engine_id is not None,
+            "primary_engine_id": recognition.engine_id,
             "engine_id": recognition.shadow_engine_id,
             "ready": recognition.shadow_ready,
             "configured_users": sorted(recognition.configured_users),
@@ -44,6 +46,7 @@ def _shadow_status(hass: HomeAssistant) -> dict[str, Any]:
     return {
         "configured": False,
         "enabled": False,
+        "primary_engine_id": None,
         "engine_id": None,
         "ready": False,
         "configured_users": [],

@@ -36,6 +36,7 @@ from .const import (
     save_backend_connection,
     effective_speaker_wait_ms,
     effective_use_basic_dsp,
+    threshold_option,
 )
 from .profile_state import profile_update_busy
 from .local_cleanup import cleanup_preview
@@ -95,6 +96,10 @@ def _conversation_threshold(entry: ConfigEntry) -> float:
     return float(value)
 
 
+def _primary_engine(entry: ConfigEntry) -> str:
+    return getattr(getattr(entry, "runtime_data", None), "engine_id", "resemblyzer")
+
+
 def _editable_settings(entry: ConfigEntry) -> dict[str, Any]:
     """Return only the public fields that may be edited on a single form."""
     kind = entry.data.get(CONF_ENTRY_TYPE, ENTRY_TYPE_MAIN)
@@ -103,7 +108,8 @@ def _editable_settings(entry: ConfigEntry) -> dict[str, Any]:
         return {
             CONF_BACKEND_URL: effective_backend_url(entry.data, entry.options),
             "acceptance_thresholds": entry.options.get(
-                "acceptance_thresholds", defaults or {"min_similarity": 0.55, "min_margin": 0.05}
+                threshold_option(_primary_engine(entry)),
+                defaults or {"min_similarity": 0.55, "min_margin": 0.05},
             ),
         }
     if kind == ENTRY_TYPE_STT:
@@ -187,7 +193,7 @@ def websocket_settings(
         fields = _editable_settings(entry)
         row = {"entry_id": entry.entry_id, "title": entry.title, **fields}
         if entry_type == ENTRY_TYPE_MAIN:
-            main = row
+            main = {**row, "engine_id": _primary_engine(entry)}
         elif entry_type == ENTRY_TYPE_STT:
             stt_entity = fields[CONF_STT_ENTITY]
             stt_entries.append(
@@ -240,6 +246,7 @@ def websocket_settings(
         vol.Required("entry_id"): str,
         vol.Optional("expected"): {str: object},
         vol.Optional("backend_url"): str,
+        vol.Optional("engine_id"): str,
         vol.Optional("acceptance_thresholds"): {
             vol.Required("min_similarity"): vol.All(vol.Coerce(float), vol.Range(min=0.0, max=1.0)),
             vol.Required("min_margin"): vol.All(vol.Coerce(float), vol.Range(min=0.0, max=1.0)),
@@ -300,10 +307,16 @@ def websocket_update_settings(
             options = backend_options(entry.data, options, backend_url.strip())
         policy = msg.get("acceptance_thresholds")
         if policy is not None:
+            engine = _primary_engine(entry)
+            if msg.get("engine_id", "resemblyzer") != engine:
+                connection.send_error(
+                    msg["id"], "settings_changed", "Model changed. Review the current thresholds."
+                )
+                return
             if not all(math.isfinite(value) for value in policy.values()):
                 connection.send_error(msg["id"], "invalid_threshold", "Thresholds must be finite")
                 return
-            options["acceptance_thresholds"] = dict(policy)
+            options[threshold_option(engine)] = dict(policy)
 
     elif entry_type == ENTRY_TYPE_STT:
         stt_entity = _validate_proxy_setting(

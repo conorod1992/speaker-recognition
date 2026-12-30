@@ -8,6 +8,13 @@ from urllib.parse import urlsplit
 DOMAIN = "speaker_recognition"
 SIGNAL_SATELLITE_TURN = f"{DOMAIN}_satellite_turn"
 
+
+def threshold_option(engine_id: str) -> str:
+    """Keep the original Resemblyzer key, including on upgrade and rollback."""
+    if engine_id == "resemblyzer":
+        return "acceptance_thresholds"
+    return f"{engine_id}_acceptance_thresholds"
+
 # Configuration keys
 CONF_BACKEND_URL = "backend_url"
 CONF_BACKEND_TOKEN = "backend_token"

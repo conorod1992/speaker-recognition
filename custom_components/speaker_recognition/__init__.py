@@ -29,6 +29,7 @@ from .const import (
     effective_backend_token,
     effective_backend_url,
     save_backend_connection,
+    threshold_option,
 )
 from .enrollment import (
     async_check_pending_recordings,
@@ -297,7 +298,6 @@ async def async_setup_main_entry(
         hass, voice_samples, backend_url, backend_token
     )
 
-    recognition.acceptance_thresholds = entry.options.get("acceptance_thresholds")
     domain = hass.data.setdefault(DOMAIN, {})
     journal = Store(hass, 1, f"{DOMAIN}.profiles.{entry.entry_id}", private=True, atomic_writes=True)
     voice_samples = await recognition.profiles.open(
@@ -315,6 +315,7 @@ async def async_setup_main_entry(
         recognition.profiles.change = {"user": pending_user}
     try:
         pending_succeeded = await async_initialize_recognition(recognition, pending_user)
+        recognition.acceptance_thresholds = entry.options.get(threshold_option(recognition.engine_id))
     except ProfileRecoveryRequired as error:
         _backend_issue(hass, entry, False)
         _recovery_issue(hass, entry, True)

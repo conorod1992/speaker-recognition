@@ -11,6 +11,7 @@ from .const import (
     CONF_CONVERSATION_ENTITY, CONF_ENTRY_TYPE, CONF_MIN_CONFIDENCE, CONF_VOICE_SAMPLES,
     DEFAULT_MIN_CONFIDENCE, DOMAIN, ENTRY_TYPE_CONVERSATION, ENTRY_TYPE_MAIN,
     IDENTITY_NON_ADMINS, IDENTITY_PERSONALIZATION_ONLY, effective_identity_policy,
+    threshold_option,
 )
 from .recognition import SpeakerRecognition
 from .telemetry import get_decision_history
@@ -64,7 +65,7 @@ async def _inputs(hass, history) -> CalibrationInputs:
     elif main is not None and main.options.get(CONF_VOICE_SAMPLES):
         profiles = "unavailable"
     if main is not None:
-        policy = main.options.get("acceptance_thresholds", policy)
+        policy = main.options.get(threshold_option(engine), policy)
     admins = frozenset(
         user.id for user in await hass.auth.async_get_users()
         if user.id in active_users and (user.is_admin or user.is_owner)

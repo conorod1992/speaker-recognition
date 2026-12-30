@@ -29,6 +29,7 @@ from .const import (
     ENTRY_TYPE_MAIN,
     effective_backend_token,
     effective_backend_url,
+    threshold_option,
 )
 from .correlation import RecognitionDiagnostics
 from .diagnostics import live_test_status, start_live_test
@@ -575,8 +576,9 @@ async def websocket_apply_recommended_backend_thresholds(
     if not analysis["ready"] or recommendation is None:
         connection.send_error(msg["id"], "insufficient_evidence", "There is no validated threshold recommendation to apply")
         return
+    engine = getattr(getattr(entry, "runtime_data", None), "engine_id", "resemblyzer")
     hass.config_entries.async_update_entry(
-        entry, options={**entry.options, "acceptance_thresholds": recommendation}
+        entry, options={**entry.options, threshold_option(engine): recommendation}
     )
     connection.send_result(msg["id"], {"applied": True, "previous_policy": policy, "new_policy": recommendation})
 
