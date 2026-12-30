@@ -88,12 +88,12 @@ def test_damaged_shadow_journal_is_isolated_and_preserved(tmp_path, monkeypatch,
     assert shadow.enabled and shadow.last_error is None
 
 
-def test_damaged_primary_journal_still_fails_startup(tmp_path):
+def test_damaged_primary_journal_pauses_recognition_until_confirmed(tmp_path):
     from speaker_recognition.recognizer import SpeakerRecognizer, recognizer
 
     (tmp_path / ".speaker-transaction.json").write_bytes(b"{")
-    with pytest.raises(ValueError):
-        SpeakerRecognizer(Config(embeddings_directory=str(tmp_path)), engine=recognizer.engine)
+    model = SpeakerRecognizer(Config(embeddings_directory=str(tmp_path)), engine=recognizer.engine)
+    assert model.recovery and model.recovery.token and not model.is_trained
 
 
 @pytest.mark.parametrize("failure", [RuntimeError, OSError])

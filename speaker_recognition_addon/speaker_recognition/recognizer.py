@@ -72,6 +72,8 @@ class SpeakerRecognizer:
         self,
         config: Config,
         engine: Optional[SpeakerEmbeddingEngine] = None,
+        *,
+        strict_recovery: bool = False,
     ) -> None:
         """Initialize the speaker recognizer."""
         self._engine = engine or create_engine(
@@ -79,6 +81,7 @@ class SpeakerRecognizer:
             model_cache_directory=config.model_cache_directory,
             cpu_threads=config.cpu_threads,
         )
+        self._strict_recovery = strict_recovery
         self._reference_embeddings: dict[str, NDArray[np.float32]] = {}
         self._sample_embeddings: dict[str, NDArray[np.float32]] = {}
         self._preview_embeddings: OrderedDict[str, tuple[float, NDArray[np.float32]]] = OrderedDict()
@@ -215,11 +218,19 @@ class SpeakerRecognizer:
         self._revisions: dict[str, str] = {}
         self._receipts: dict[str, tuple[str, TrainingResult]] = {}
         self.invalid_profile_count = 0
+        self.recovery: Optional[profile_storage.Recovery] = None
         self._is_trained = False
         directory = self._embeddings_directory
         if not directory.is_dir():
             return
-        profile_storage.recover(directory)
+        try:
+            profile_storage.recover(directory)
+        except (OSError, ValueError, RecursionError) as error:
+            if self._strict_recovery:
+                raise
+            self.recovery = profile_storage.Recovery.inspect(directory, self.engine_id == DEFAULT_ENGINE_ID)
+            _LOGGER.error("Profile journal recovery failed (%s). Recognition is paused.", type(error).__name__)
+            return
         profile_storage.discard_staging(directory)
         dimension = getattr(self._engine, "embedding_dimension", None)
         targets = set(directory.glob("*_profile.npz"))
@@ -260,6 +271,26 @@ class SpeakerRecognizer:
                 len(self._reference_embeddings),
                 self._embeddings_directory,
             )
+
+    def recover_profiles(self, token: str) -> int:
+        """Quarantine the confirmed damaged snapshot, leaving an empty active roster."""
+        recovery = self.recovery
+        if not recovery or token != recovery.token:
+            raise profile_storage.RecoveryChanged
+        directory = self._embeddings_directory
+        legacy = self.engine_id == DEFAULT_ENGINE_ID
+        try:
+            count = recovery.quarantine(directory, legacy, token)
+        except (OSError, profile_storage.RecoveryChanged):
+            self.recovery = profile_storage.Recovery.inspect(directory, legacy)
+            raise
+        self._sync_epoch += 1
+        self._load_embeddings()
+        return count
+
+    def _ensure_profiles_available(self) -> None:
+        if self.recovery:
+            raise RuntimeError("Profile journal recovery required")
 
     @staticmethod
     def _validate_embedding(embedding: NDArray[np.generic]) -> NDArray[np.float32]:
@@ -471,6 +502,7 @@ class SpeakerRecognizer:
         self, desired_users: set[str], remove_revisions: Optional[dict[str, str]] = None
     ) -> list[str]:
         """Optionally scope deletion to explicitly named, unchanged revisions."""
+        self._ensure_profiles_available()
         obsolete = set(self._reference_embeddings) - desired_users
         if remove_revisions is not None:
             obsolete.intersection_update(remove_revisions)
@@ -560,6 +592,7 @@ class SpeakerRecognizer:
         submitted_sync_epoch: Optional[int] = None,
     ) -> EnrollmentQualityResult:
         """Assess each take separately without changing any committed profile."""
+        self._ensure_profiles_available()
         user_id = self.preview_target(request)
         with access:
             if submitted_sync_epoch is not None and submitted_sync_epoch != self._sync_epoch:
@@ -621,6 +654,7 @@ class SpeakerRecognizer:
         submitted_sync_epoch: Optional[int] = None,
     ) -> TrainingResult:
         """Build all requested profiles first, then commit them as one transaction."""
+        self._ensure_profiles_available()
         if not request.voice_samples:
             raise ValueError("No voice samples provided")
         self._embeddings_directory.mkdir(parents=True, exist_ok=True)
@@ -770,6 +804,7 @@ class SpeakerRecognizer:
 
     def score(self, request: RecognitionRequest) -> RecognitionScores:
         """Return raw speaker scores before applying acceptance thresholds."""
+        self._ensure_profiles_available()
         # A scoped caller needs a specific signal even when a service
         # restart lost every profile. HA can then reconcile in the background.
         scope = request.profile_revisions

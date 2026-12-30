@@ -24,6 +24,7 @@ from speaker_recognition.models import (
     EnrollmentQualityResult,
     ProfileHealthRequest,
     ProfileHealthResult,
+    ProfileRecoveryRequest,
     HealthResponse,
     ProfileSyncRequest,
     ProfileSyncResult,
@@ -35,6 +36,7 @@ from speaker_recognition.models import (
     TrainingResult,
     config,
 )
+from speaker_recognition.profile_storage import RecoveryChanged
 from speaker_recognition.recognizer import RevisionConflict, recognizer
 from speaker_recognition.shadow import shadow_service
 from speaker_recognition.warmup import WarmupStatus, warm_encoder
@@ -226,9 +228,14 @@ def health_check() -> HealthResponse:
         shadow_enrolled_users = []
     shadow_error = shadow_service.last_error
     attempts, busy = _RECOGNIZER_LOCK.live_counts()
+    recovery = recognizer.recovery
 
     return HealthResponse(
-        status="healthy" if _WARMUP_STATUS.ready else "degraded",
+        status="healthy" if _WARMUP_STATUS.ready and not recovery else "degraded",
+        profile_recovery_required=recovery is not None,
+        profile_recovery_error=recovery.error if recovery else None,
+        profile_recovery_token=recovery.token if recovery else None,
+        profile_recovery_files=len(recovery.files) if recovery and recovery.files else 0,
         profile_protocol=1,
         scoped_diagnostics=True,
         supports_required_samples=True,
@@ -256,6 +263,29 @@ def health_check() -> HealthResponse:
     )
 
 
+def _require_profiles() -> None:
+    if getattr(recognizer, "recovery", None):
+        raise HTTPException(status_code=503, detail={"code": "profile_recovery_required"})
+
+
+@app.post("/profiles/recover", tags=["Training"])
+def recover_profiles(request: ProfileRecoveryRequest) -> dict[str, int]:
+    """Preserve the exact confirmed damaged snapshot before an explicit rebuild."""
+    if not request.confirm:
+        raise HTTPException(status_code=400, detail="Explicit recovery confirmation required")
+    if not _RECOGNIZER_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=503, detail="Service is busy")
+    try:
+        count = recognizer.recover_profiles(request.recovery_token)
+        return {"preserved_files": count}
+    except RecoveryChanged as error:
+        raise HTTPException(status_code=409, detail="Recovery snapshot changed") from error
+    except OSError as error:
+        raise HTTPException(status_code=503, detail="Could not preserve profile storage") from error
+    finally:
+        _RECOGNIZER_LOCK.release()
+
+
 @app.get("/profiles/diagnostics", response_model=ProfileHealthResult, tags=["Training"])
 def profile_diagnostics() -> ProfileHealthResult:
     """Keep the original whole-backend view available to legacy clients."""
@@ -270,6 +300,7 @@ def scoped_profile_diagnostics(request: ProfileHealthRequest) -> ProfileHealthRe
 
 def _diagnostics(scope: Optional[dict[str, str]]) -> ProfileHealthResult:
     """Snapshot briefly under lock; do all diagnostic computation after releasing it."""
+    _require_profiles()
     if not _RECOGNIZER_LOCK.acquire(blocking=False):
         raise HTTPException(status_code=503, detail="Profile diagnostics are temporarily busy")
     try:
@@ -287,6 +318,7 @@ def _diagnostics(scope: Optional[dict[str, str]]) -> ProfileHealthResult:
 @app.post("/enrollment/quality", response_model=EnrollmentQualityResult, tags=["Training"])
 def enrollment_quality(request: TrainingRequest) -> EnrollmentQualityResult:
     """Bounded, on-demand advisory analysis using the authoritative engine."""
+    _require_profiles()
     try:
         epoch = recognizer.sync_epoch
         with _PREVIEWS.claim(recognizer.preview_target(request)) as cancelled:
@@ -311,6 +343,7 @@ def enrollment_quality(request: TrainingRequest) -> EnrollmentQualityResult:
 )
 def train(request: TrainingRequest) -> TrainingResult:
     """Train the authoritative speaker recognition model."""
+    _require_profiles()
     if not _TRAINING_SLOTS.acquire(blocking=False):
         raise HTTPException(status_code=503, detail="Speaker training is temporarily busy")
     try:
@@ -349,6 +382,7 @@ def _shadow_load_failure(error: EngineLoadError) -> HTTPException:
 )
 def train_shadow(request: ShadowTrainingRequest) -> TrainingResult:
     """Train the optional shadow engine without touching authoritative profiles."""
+    _require_profiles()
     if not shadow_service.enabled:
         raise HTTPException(status_code=409, detail="No shadow engine is configured")
     if not _SHADOW_LOCK.acquire(blocking=False):
@@ -387,6 +421,7 @@ def train_shadow(request: ShadowTrainingRequest) -> TrainingResult:
 )
 def sync_profiles(request: ProfileSyncRequest) -> ProfileSyncResult:
     """Remove authoritative profiles no longer present in HA configuration."""
+    _require_profiles()
     try:
         with _RECOGNIZER_LOCK:
             removed_users = recognizer.sync_profiles(set(request.desired_users), request.remove_revisions)
@@ -412,6 +447,7 @@ def sync_profiles(request: ProfileSyncRequest) -> ProfileSyncResult:
 )
 def sync_shadow_profiles(request: ProfileSyncRequest) -> ProfileSyncResult:
     """Synchronize shadow profiles independently of authoritative profiles."""
+    _require_profiles()
     if not shadow_service.enabled:
         raise HTTPException(status_code=409, detail="No shadow engine is configured")
     if not _SHADOW_LOCK.acquire(blocking=False):
@@ -447,6 +483,7 @@ def sync_shadow_profiles(request: ProfileSyncRequest) -> ProfileSyncResult:
 )
 def recognize(request: RecognitionRequest) -> RecognitionResult:
     """Give one overlapping turn a brief chance to finish within Assist's budget."""
+    _require_profiles()
     started = perf_counter()
     if not _RECOGNIZER_LOCK.acquire_live(_RECOGNITION_GRACE_SECONDS):
         raise HTTPException(
@@ -492,6 +529,7 @@ def recognize(request: RecognitionRequest) -> RecognitionResult:
 )
 def recognize_shadow(request: RecognitionRequest) -> ShadowRecognitionScores:
     """Score audio with the shadow engine without applying an identity decision."""
+    _require_profiles()
     if not shadow_service.enabled:
         raise HTTPException(status_code=409, detail="No shadow engine is configured")
     if not _SHADOW_LOCK.acquire(blocking=False):

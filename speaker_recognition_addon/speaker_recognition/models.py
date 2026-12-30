@@ -335,6 +335,14 @@ class DenoiseResult(BaseModel):
     engine: str = "rnnoise"
 
 
+class ProfileRecoveryRequest(BaseModel):
+    """Explicit consent for one exact damaged primary storage snapshot."""
+
+    model_config = ConfigDict(extra="forbid")
+    confirm: bool = Field(strict=True)
+    recovery_token: str = Field(pattern=r"^[a-f0-9]{32}$")
+
+
 class HealthResponse(BaseModel):
     """Health check response data model."""
 
@@ -350,6 +358,10 @@ class HealthResponse(BaseModel):
     profile_revisions: dict[str, str] = Field(default_factory=dict)
     shadow_profile_revisions: dict[str, str] = Field(default_factory=dict)
     invalid_profile_count: int = 0
+    profile_recovery_required: bool = False
+    profile_recovery_error: Optional[str] = None
+    profile_recovery_token: Optional[str] = None
+    profile_recovery_files: int = 0
     trained: bool = False
     enrolled_users: list[str] = Field(default_factory=list)
     encoder_ready: bool = False
