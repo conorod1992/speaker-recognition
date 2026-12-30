@@ -5,6 +5,7 @@ import base64
 import importlib
 from io import BytesIO
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
 import wave
 
 import numpy as np
@@ -486,6 +487,41 @@ async def test_shadow_media_read_cannot_cross_a_replacement_or_removal(ha, backe
     client._async_read_media = replace
     assert not await client.async_train_shadow({"A"})
     assert not calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("scenario", "attempts"), [
+    ("retry", 2), ("always_busy", 3), ("removed", 1), ("load_error", 1),
+])
+async def test_only_retry_refused_shadow_writes_while_still_eligible(
+    ha, backend, monkeypatch, scenario, attempts,
+):
+    module = importlib.import_module(ha[0].__module__)
+    client = bridge(ha, backend, media("A"))
+    del client._async_post  # exercise real HTTP error classification
+    client._shadow_engine_id = "experiment"
+    session = MagicMock()
+    monkeypatch.setattr(module, "async_get_clientsession", lambda hass: session)
+    refused = MagicMock(status=503, content_type="application/json")
+    refused.json = AsyncMock(return_value={
+        "detail": "Experimental shadow model unavailable" if scenario == "load_error"
+        else {"code": "shadow_busy"},
+    })
+    refused.raise_for_status.side_effect = OSError("unavailable")
+    ready = MagicMock(status=200)
+    ready.json = AsyncMock(return_value={"trained_users": ["A"], "accepted_samples": {"A": 6}})
+    session.post.return_value.__aenter__.side_effect = (
+        [refused, ready] if scenario == "retry" else [refused] * 3
+    )
+
+    async def pause(delay):
+        if scenario == "removed":
+            client.update_voice_samples([])
+
+    monkeypatch.setattr(module.asyncio, "sleep", pause)
+    assert await client.async_train_shadow({"A"}) == (scenario == "retry")
+    assert session.post.call_count == attempts
+    assert client.shadow_enrolled_users == ({"A"} if scenario == "retry" else set())
 
 
 @pytest.mark.asyncio

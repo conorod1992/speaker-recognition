@@ -96,6 +96,10 @@ class ProfileTooLarge(ValueError):
     """An individual profile cannot be split without losing recordings."""
 
 
+class _ShadowBusy(OSError):
+    """The backend declined a shadow training request before it started."""
+
+
 class InsufficientSpeechError(RuntimeError):
     """The backend found no usable speech in this recording."""
 
@@ -251,10 +255,15 @@ class SpeakerRecognition:
             allow_redirects=False,
             timeout=ClientTimeout(total=timeout_seconds),
         ) as response:
-            if (path == "/recognize" and response.status == 503
+            if (path in ("/recognize", "/shadow/train") and response.status == 503
                     and getattr(response, "content_type", None) == "application/json"):
                 body = await response.json()
-                if isinstance(body, dict) and body.get("detail") in (
+                detail = body.get("detail") if isinstance(body, dict) else None
+                if path == "/shadow/train" and detail in (
+                    {"code": "shadow_busy"}, "Shadow engine is temporarily busy",
+                ):
+                    raise _ShadowBusy
+                if detail in (
                     {"code": "profile_recovery_required"}, {"code": "primary_model_unavailable"},
                 ):
                     raise OSError("Primary recognition unavailable")
@@ -843,7 +852,8 @@ class SpeakerRecognition:
 
     async def async_train_shadow(self, user_ids: set[str]) -> bool:
         """Best-effort training for the experimental engine only."""
-        if not self._shadow_engine_id or len(user_ids) != 1:
+        engine = self._shadow_engine_id
+        if not engine or len(user_ids) != 1:
             return False
         user = next(iter(user_ids))
         source = self._revisions.get(user)
@@ -863,10 +873,7 @@ class SpeakerRecognition:
                 return False
         try:
             samples, expected_users = await self._async_training_payload(user_ids)
-            if (not samples or expected_users != user_ids
-                    or row != index_profiles(self.voice_samples).get(user)
-                    or source != self._revisions.get(user)
-                    or user not in await self._eligible_users()):
+            if not samples or expected_users != user_ids:
                 return False
             payload: dict[str, Any] = {"voice_samples": samples}
             if self.versioned:
@@ -875,7 +882,27 @@ class SpeakerRecognition:
                     "expected_revision": expected,
                 }
                 payload["source_revision"] = source
-            response = await self._async_post("/shadow/train", payload, timeout_seconds=300)
+            # A previous score can still hold the backend's shadow lock.
+            # Only retry explicit refusals, never an ambiguous write or a
+            # model failure. Revalidate consent after each asynchronous wait.
+            for delay in (0, 0.25, 0.75):
+                if delay:
+                    await asyncio.sleep(delay)
+                if (user not in await self._eligible_users()
+                        or row != index_profiles(self.voice_samples).get(user)
+                        or engine != self._shadow_engine_id
+                        or source != self._revisions.get(user)
+                        or expected != self._shadow_revisions.get(user)
+                        or user in self.conflicts or user in self.shadow_conflicts):
+                    return False
+                try:
+                    response = await self._async_post("/shadow/train", payload, timeout_seconds=300)
+                    break
+                except _ShadowBusy:
+                    continue
+            else:
+                _LOGGER.warning("Experimental shadow profile training is still busy")
+                return False
             trained_users = self._validate_training_response(response, expected_users)
             if response.get("engine_id", self._shadow_engine_id) != self._shadow_engine_id:
                 raise ValueError("Unexpected shadow model in training response")

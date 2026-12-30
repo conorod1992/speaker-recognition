@@ -386,7 +386,7 @@ def train_shadow(request: ShadowTrainingRequest) -> TrainingResult:
     if not shadow_service.enabled:
         raise HTTPException(status_code=409, detail="No shadow engine is configured")
     if not _SHADOW_LOCK.acquire(blocking=False):
-        raise HTTPException(status_code=503, detail="Shadow engine is temporarily busy")
+        raise HTTPException(status_code=503, detail={"code": "shadow_busy"})
     try:
         # Recheck under the shadow lock. A removal that races this request
         # either comes first (the source no longer exists) or retries sync

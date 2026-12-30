@@ -27,6 +27,8 @@ async def test_shadow_burst_fails_fast_and_health_remains_responsive(monkeypatch
         try:
             responses = await asyncio.wait_for(asyncio.gather(*tasks), timeout=3)
             assert {response.status_code for response in responses} == {503}
+            assert all(response.json()["detail"] == {"code": "shadow_busy"}
+                       for response in responses if response.url.path == "/shadow/train")
             assert (await asyncio.wait_for(client.get("/health"), 1)).status_code == 200
             # Authoritative work is still dispatched while the shadow lock is held.
             response = await asyncio.wait_for(client.post("/recognize", json=payloads[0][1]), 1)
