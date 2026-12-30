@@ -290,6 +290,7 @@ class SpeakerRecognitionEvaluationPanel extends BasePanel {
         : `<p class="muted">${t("Set this option in the Speaker Recognition app and restart the app.")} <code>shadow_engine: ${pair.option}</code></p>`}
       ${this._renderPendingDiagnostics(data)}
       <div class="savedTrialsHeading"><div><h3>${t("Saved results")}</h3>
+        <p class="muted">${t("There is no trial limit. Results stay on this server until you clear them.")}</p>
         <p class="muted">${t("Labelled comparisons · {trials} total · {known} enrolled · {unknown} not enrolled", { trials, known, unknown })}
           ${data.excluded_trial_count ? t("{n} excluded because timing, labels or profile versions differ.", { n: Number(data.excluded_trial_count) }) : ""}</p></div>
         <button id="evaluationClearBtn" class="secondary" ${!(data.saved_trial_count ?? trials) || this._evaluationBusy ? "disabled" : ""}>${t("Clear results")}</button></div>

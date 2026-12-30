@@ -159,7 +159,7 @@ def test_live_evaluation_reports_parallel_latency_not_just_backend_time() -> Non
     assert "recognition_seconds - preparation_seconds" in source
     assert "effective_added_latency_upper_bound" in source
     assert "Effective Assist latency" in frontend
-    assert "STT and recognition running in parallel" in frontend
+    assert "parallel transcription and voice matching" in frontend
 
 
 def test_live_evaluation_skips_excluded_turns_and_recovers_stale_trials() -> None:

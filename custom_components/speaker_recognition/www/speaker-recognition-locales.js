@@ -576,6 +576,7 @@ const de = {
   "Comparison profiles ready · {ready} of {total}": "Vergleichsprofile bereit · {ready} von {total}",
   "Set this option in the Speaker Recognition app and restart the app.": "Setze diese Option in der Speaker Recognition-App und starte die App neu.",
   "Saved results": "Gespeicherte Ergebnisse",
+  "There is no trial limit. Results stay on this server until you clear them.": "Die Anzahl der Tests ist unbegrenzt. Ergebnisse bleiben auf diesem Server, bis Sie sie löschen.",
   "Labelled comparisons · {trials} total · {known} enrolled · {unknown} not enrolled": "Vergleiche mit Sprecherangabe · {trials} insgesamt · {known} registriert · {unknown} nicht registriert",
   "{n} excluded because timing, labels or profile versions differ.": "{n} wegen abweichender Zeitmessungen, Sprecherangaben oder Profilversionen ausgeschlossen.",
   "Clear results": "Ergebnisse löschen",
