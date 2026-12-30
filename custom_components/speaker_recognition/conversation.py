@@ -425,6 +425,7 @@ class SpeakerRecognitionConversationEntity(
                 threshold=min_confidence,
                 identity_eligible=identity_eligible,
                 conversation_checked=True,
+                conversation_entry_id=self._config_entry.entry_id,
                 identity_applied=enriched_user_id is not None,
                 identity_policy=policy,
                 identity_blocked_reason=blocked,

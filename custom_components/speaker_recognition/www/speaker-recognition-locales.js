@@ -444,6 +444,8 @@ const de = {
   "Open satellite test": "Satellitentest öffnen",
   "Services ready": "Dienste bereit",
   "Last verified test · {name} · {when}": "Letzter bestätigter Test · {name} · {when}",
+  "Verified voice only · {name} · {when}": "Nur Stimme bestätigt · {name} · {when}",
+  "Voice permissions or the identity threshold changed. Test the satellite again.": "Die Sprachberechtigungen oder der Schwellenwert für die Identität haben sich geändert. Teste den Satelliten erneut.",
   "A satellite is optional. You can enroll and check voices on this device.": "Ein Satellit ist optional. Sie können Stimmen auf diesem Gerät einlernen und prüfen.",
   "Next setup step": "Nächster Einrichtungsschritt",
   "No changes to save.": "Keine Änderungen zu speichern.",

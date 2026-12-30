@@ -82,6 +82,7 @@ async def test_context_session_note_and_diagnostics(hass, monkeypatch, policy, r
     assert live["identity_applied"] is bool(assigned)
     for data in (row, live):
         assert data["accepted"] and data["user_id"] == speaker.id
+        assert data["conversation_entry_id"] == entry.entry_id
         assert data["identity_policy"] == ("non_admins" if policy in (None, "invalid") else policy)
         assert data["identity_blocked_reason"] == reason
         assert data["identity_eligible"] is bool(assigned)

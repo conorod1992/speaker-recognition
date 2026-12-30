@@ -113,7 +113,13 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     const reviewAccess = this._settings.conversation_entries?.some(entry => entry.identity_policy_needs_review);
     const satellite = s.satellites?.some(item => item.available);
     const test = s.live_test_result;
-    const checked = Boolean(test?.conversation_checked && test.source_confirmed && test.identity_applied &&
+    const proxy = this._settings.conversation_entries?.find(entry => entry.entry_id === test?.conversation_entry_id);
+    const currentPolicy = !test?.conversation_entry_id || (proxy && proxy.identity_policy === test.identity_policy &&
+      Number(proxy.min_confidence) === Number(test.threshold));
+    const personalized = test?.identity_policy === "personalization_only" && test.accepted &&
+      test.identity_blocked_reason === "personalization_only" && test.signed_in_context === false;
+    const checked = Boolean(test?.conversation_checked && test.source_confirmed && currentPolicy &&
+      (test.identity_applied || personalized) &&
       (!s.profile_signature || test.profile_signature === s.profile_signature) &&
       test.expected_user_id && test.user_id === test.expected_user_id && voices.includes(test.user_id) &&
       s.satellites?.some(item => item.available && item.entity_id === test.satellite_id));
@@ -133,9 +139,11 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     } else if (satellite && !checked) {
       message = test?.source_confirmed && test.profile_signature && s.profile_signature && test.profile_signature !== s.profile_signature
         ? t("Voice profiles have changed since the last test. Test the updated voices on the satellite.")
+        : !currentPolicy
+        ? t("Voice permissions or the identity threshold changed. Test the satellite again.")
         : test?.source_confirmed && test.conversation_checked && test.signed_in_context
         ? t("Both proxies responded. Assist kept the signed-in user. Test from a satellite without a signed-in user to verify voice identity.")
-        : test?.identity_blocked_reason === "personalization_only" || test?.identity_blocked_reason === "admin"
+        : test?.identity_blocked_reason === "admin"
         ? t("Voice permissions prevented account access. Test with an allowed user or review the Conversation proxy settings.")
         : t("Select both Speaker Recognition proxies in the satellite’s pipeline. Test with the expected person selected.");
       action = `<div class="row"><a href="/config/voice-assistants">${t("Voice assistants")}</a>
@@ -148,7 +156,7 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
       ...(satellite ? [[checked, "Test a satellite"]] : []),
     ];
     const next = steps.find(([done]) => !done);
-    const ready = checked ? t("Last verified test · {name} · {when}", {
+    const ready = checked ? t(personalized ? "Verified voice only · {name} · {when}" : "Last verified test · {name} · {when}", {
       name: this._userName(test.user_id), when: this._reviewWhen(test.created_at),
     }) : t("A satellite is optional. You can enroll and check voices on this device.");
     return `<details class="card setup" id="setupReadiness" data-key="setup-${next ? "pending" : "done"}"

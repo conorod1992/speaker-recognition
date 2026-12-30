@@ -282,6 +282,36 @@ test("setup requires evidence from the conversation proxy", t => {
   assert.match(setupStatus(), /expected person selected/);
 });
 
+test("personalization completes setup only for an expected anonymous match on the current proxy", t => {
+  const { p } = setup(t);
+  p._settings.stt_entries = [{ entry_id: "stt" }];
+  const proxy = p._settings.conversation_entries[0];
+  proxy.identity_policy = "personalization_only";
+  p._status.backend_loaded = true;
+  p._status.backend_profiles = ["alice"];
+  p._status.satellites = [{ entity_id: "assist_satellite.study", available: true }];
+  const result = p._status.live_test_result = {
+    user_id: "alice", expected_user_id: "alice", accepted: true, source_confirmed: true,
+    satellite_id: "assist_satellite.study", conversation_checked: true, identity_applied: false,
+    identity_policy: proxy.identity_policy, identity_blocked_reason: "personalization_only",
+    signed_in_context: false, conversation_entry_id: proxy.entry_id, threshold: proxy.min_confidence,
+  };
+  const status = () => p._setupHint("settings");
+  assert.match(status(), /Verified voice only · Alice/);
+  for (const [field, value] of Object.entries({
+    accepted: false, expected_user_id: "bob", identity_blocked_reason: "admin",
+    source_confirmed: false, conversation_checked: false, signed_in_context: true,
+    conversation_entry_id: "deleted", threshold: .12,
+  })) {
+    const before = result[field];
+    result[field] = value;
+    assert.doesNotMatch(status(), /Verified voice only/, field);
+    result[field] = before;
+  }
+  proxy.identity_policy = "non_admins";
+  assert.match(status(), /Test the satellite again/);
+});
+
 test("a WAV can be imported for one profile recording", async t => {
   const { p, w } = setup(t);
   p._status.staged.alice = [];
