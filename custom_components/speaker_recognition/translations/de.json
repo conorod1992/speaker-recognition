@@ -1,4 +1,5 @@
 {
+  "entity": {"sensor": {"last_speaker": {"name": "Letzter Sprecher auf {satellite}"}}},
   "issues": {
     "backend_unavailable": {"title": "Sprecherkennungsdienst nicht erreichbar", "description": "Prüfen Sie, ob die App läuft und ob Backend-URL und API-Token in den Integrationseinstellungen stimmen. Home Assistant prüft die Verbindung automatisch erneut."},
     "profile_recovery": {

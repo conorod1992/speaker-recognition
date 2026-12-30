@@ -266,6 +266,8 @@ async def test_real_assist_satellite_task_handoff(hass, tmp_path, monkeypatch, m
     """Run HA's actual satellite pipeline, with only the microphone and STT provider simulated."""
     from homeassistant.components import assist_pipeline, assist_satellite
     from homeassistant.setup import async_setup_component
+    from homeassistant.helpers.dispatcher import async_dispatcher_connect
+    from custom_components.speaker_recognition.const import SIGNAL_SATELLITE_TURN
 
     from custom_components.speaker_recognition.telemetry import get_decision_history
     from tests_real_ha import test_conversation_proxy_streaming as pipeline_test
@@ -322,10 +324,15 @@ async def test_real_assist_satellite_task_handoff(hass, tmp_path, monkeypatch, m
     if mode != "assist":
         ident = enrollment.start_satellite_session(hass, alice.id, satellite.entity_id, 0)
     stage = assist_pipeline.PipelineStage
-    await satellite.async_accept_pipeline_from_satellite(
-        assist._stream(1), end_stage=stage.STT if mode == "enroll_stt" else stage.INTENT
-    )
-    await hass.async_block_till_done()
+    turns = []
+    unsub = async_dispatcher_connect(hass, SIGNAL_SATELLITE_TURN, lambda *args: turns.append(args))
+    try:
+        await satellite.async_accept_pipeline_from_satellite(
+            assist._stream(1), end_stage=stage.STT if mode == "enroll_stt" else stage.INTENT
+        )
+        await hass.async_block_till_done()
+    finally:
+        unsub()
     assert not [event.data for event in events if event.type == "error"]
     assert any(event.type == "stt-end" for event in events)
     if mode == "assist":
@@ -334,7 +341,9 @@ async def test_real_assist_satellite_task_handoff(hass, tmp_path, monkeypatch, m
         assert len(decisions) == 1
         assert decisions[0]["identity_applied"] is True
         assert decisions[0]["satellite_id"] == satellite.entity_id
+        assert turns == [(satellite.entity_id, decisions[0]["utterance_sequence"], "Alice")]
     else:
+        assert not turns
         assert ident in enrollment.completed_satellite_capture_ids(hass)
         assert enrollment.staged_samples(hass, alice.id)[0]["media_content_id"]
         assert history.recent(10) == []

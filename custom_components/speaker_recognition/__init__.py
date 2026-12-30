@@ -432,6 +432,7 @@ async def async_setup_main_entry(
 
     recognition.on_revision_conflict = schedule_reconciliation
     _monitor_backend(hass, entry, recognition)
+    await hass.config_entries.async_forward_entry_setups(entry, [Platform.SENSOR])
     if recognition.shadow_cleanup_pending:
         _schedule_shadow_cleanup(hass, entry, recognition)
     entry.async_on_unload(entry.add_update_listener(async_update_main_listener))
@@ -496,7 +497,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         _backend_issue(hass, entry, False)
         _recovery_issue(hass, entry, False)
         await async_cancel_quality_analysis(hass)
-        return True
+        return await hass.config_entries.async_unload_platforms(entry, [Platform.SENSOR])
     platforms = [Platform.STT] if entry_type == ENTRY_TYPE_STT else [Platform.CONVERSATION]
     return await hass.config_entries.async_unload_platforms(entry, platforms)
 

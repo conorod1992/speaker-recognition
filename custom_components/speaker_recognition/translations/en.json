@@ -1,4 +1,5 @@
 {
+  "entity": {"sensor": {"last_speaker": {"name": "Last speaker on {satellite}"}}},
   "issues": {
     "backend_unavailable": {"title": "Speaker recognition service unavailable", "description": "Check that the app is running and verify the backend URL and API token in the integration settings. Home Assistant will check again automatically."},
     "profile_recovery": {

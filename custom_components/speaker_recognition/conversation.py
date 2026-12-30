@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -21,7 +22,7 @@ from homeassistant.components.conversation.chat_log import (
     current_chat_log,
 )
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
-from homeassistant.const import STATE_UNAVAILABLE
+from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import (
     Context,
     Event,
@@ -36,6 +37,7 @@ from homeassistant.helpers import (
     entity_registry as er,
 )
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.intent import IntentResponse, IntentResponseErrorCode
 from homeassistant.helpers.template import Template
@@ -55,16 +57,36 @@ from .const import (
     ENTRY_TYPE_MAIN,
     IDENTITY_NON_ADMINS,
     IDENTITY_PERSONALIZATION_ONLY,
+    SIGNAL_SATELLITE_TURN,
     effective_identity_policy,
 )
 from .correlation import CorrelatedRecognition, take_correlated_recognition
 from .diagnostics import record_live_test_result
 from .audio import DuplicateSampleError
-from .enrollment import async_capture_satellite_sample
+from .enrollment import _satellite_pipeline_task, async_capture_satellite_sample
 from .recognition import SpeakerRecognition
 from .telemetry import get_decision_history
 
 _LOGGER = logging.getLogger(__name__)
+
+
+@callback
+def _publish_satellite_turn(
+    hass: HomeAssistant, satellite_id: str | None, sequence: int, speaker: User | None
+) -> None:
+    """Notify opt-in sensors after exact STT correlation and Conversation validation."""
+    if not satellite_id or not satellite_id.startswith("assist_satellite."):
+        return
+    state = hass.states.get(satellite_id)
+    if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+        return
+    owner = _satellite_pipeline_task(hass, satellite_id)
+    if owner is not None and owner is not asyncio.current_task():
+        return
+    # Never substitute a signed-in context, a raw account ID or a runner-up.
+    async_dispatcher_send(
+        hass, SIGNAL_SATELLITE_TURN, satellite_id, sequence, speaker.name if speaker else None
+    )
 
 
 @contextmanager
@@ -407,6 +429,9 @@ class SpeakerRecognitionConversationEntity(
                 identity_policy=policy,
                 identity_blocked_reason=blocked,
                 signed_in_context=signed_in,
+            )
+            _publish_satellite_turn(
+                self.hass, user_input.satellite_id, speaker_data.utterance_sequence, note_user
             )
 
         if self._proxy_setting(CONF_SPEAKER_NOTE_ENABLED, DEFAULT_SPEAKER_NOTE_ENABLED):

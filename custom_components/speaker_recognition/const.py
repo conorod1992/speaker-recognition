@@ -6,6 +6,7 @@ from typing import Any, Mapping
 from urllib.parse import urlsplit
 
 DOMAIN = "speaker_recognition"
+SIGNAL_SATELLITE_TURN = f"{DOMAIN}_satellite_turn"
 
 # Configuration keys
 CONF_BACKEND_URL = "backend_url"
