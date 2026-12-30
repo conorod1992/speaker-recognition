@@ -20,5 +20,8 @@ def test_addon_defaults_shadow_engine_off() -> None:
         "speaker_recognition_addon/rootfs/etc/s6-overlay/s6-rc.d/speaker-recognition/run"
     ).read_text(encoding="utf-8")
     assert 'shadow_engine: "none"' in config
-    assert "list(none|ecapa_tdnn)" in config
+    assert 'primary_engine: "resemblyzer"' in config
+    assert "list(resemblyzer|campplus)" in config
+    assert "list(none|ecapa_tdnn|campplus)" in config
+    assert 'export PRIMARY_ENGINE="resemblyzer"' in run
     assert 'export SHADOW_ENGINE="none"' in run

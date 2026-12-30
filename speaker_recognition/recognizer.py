@@ -74,7 +74,11 @@ class SpeakerRecognizer:
         engine: Optional[SpeakerEmbeddingEngine] = None,
     ) -> None:
         """Initialize the speaker recognizer."""
-        self._engine = engine or create_engine()
+        self._engine = engine or create_engine(
+            config.primary_engine,
+            model_cache_directory=config.model_cache_directory,
+            cpu_threads=config.cpu_threads,
+        )
         self._reference_embeddings: dict[str, NDArray[np.float32]] = {}
         self._sample_embeddings: dict[str, NDArray[np.float32]] = {}
         self._preview_embeddings: OrderedDict[str, tuple[float, NDArray[np.float32]]] = OrderedDict()
@@ -82,7 +86,7 @@ class SpeakerRecognizer:
         self._sync_epoch = 0
         self._is_trained = False
         self._config = config
-        self._embeddings_directory = Path(config.embeddings_directory)
+        self._embeddings_directory = config.profile_directory
         self._load_embeddings()
 
     @property
@@ -133,7 +137,7 @@ class SpeakerRecognizer:
     def embeddings_directory(self, value: str) -> None:
         """Set the embeddings directory."""
         self._config.embeddings_directory = value
-        self._embeddings_directory = Path(value)
+        self._embeddings_directory = self._config.profile_directory
         self._load_embeddings()
 
     def _profile_engine_id(self, profile: Any, schema_version: int) -> str:

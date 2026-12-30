@@ -10,10 +10,11 @@ from typing import Any, Protocol
 
 import numpy as np
 from numpy.typing import NDArray
-import resemblyzer  # type: ignore[import-untyped]
 from scipy.signal import resample_poly  # type: ignore[import-untyped]
 
 from speaker_recognition.const import (
+    CAMPPLUS_ENGINE_ID,
+    DEFAULT_CPU_THREADS,
     DEFAULT_ENGINE_ID,
     DEFAULT_MODEL_CACHE_DIR,
     ECAPA_ENGINE_ID,
@@ -34,6 +35,9 @@ class EngineInfo:
     engine_id: str
     display_name: str
     experimental: bool = False
+
+
+CAMPPLUS_INFO = EngineInfo(CAMPPLUS_ENGINE_ID, "CAM++ (WeSpeaker)", experimental=True)
 
 
 class SpeakerEmbeddingEngine(Protocol):
@@ -65,6 +69,9 @@ class ResemblyzerEngine:
 
     def __init__(self) -> None:
         """Initialize the pretrained Resemblyzer encoder."""
+        import resemblyzer  # type: ignore[import-untyped]
+
+        self._resemblyzer: Any = resemblyzer
         self._encoder: Any = resemblyzer.VoiceEncoder()
 
     @property
@@ -91,7 +98,7 @@ class ResemblyzerEngine:
         audio_array_float32 = audio_array_int16.astype(np.float32) / 32768.0
         if float(np.max(np.abs(audio_array_float32))) < 1e-5:
             raise InsufficientSpeechError("Audio data contains no usable speech signal")
-        result: NDArray[np.float32] = resemblyzer.preprocess_wav(
+        result: NDArray[np.float32] = self._resemblyzer.preprocess_wav(
             audio_array_float32, source_sr=audio_input.sample_rate
         )
         if result.size == 0:
@@ -177,17 +184,22 @@ class EcapaTdnnEngine:
 
 def available_engines() -> tuple[EngineInfo, ...]:
     """Return metadata for engines known to this service build."""
-    return (ResemblyzerEngine.info, EcapaTdnnEngine.info)
+    return (ResemblyzerEngine.info, EcapaTdnnEngine.info, CAMPPLUS_INFO)
 
 
 def create_engine(
     engine_id: str = DEFAULT_ENGINE_ID,
     *,
     model_cache_directory: str = DEFAULT_MODEL_CACHE_DIR,
+    cpu_threads: int = DEFAULT_CPU_THREADS,
 ) -> SpeakerEmbeddingEngine:
     """Create a speaker embedding engine by stable ID."""
     if engine_id == DEFAULT_ENGINE_ID:
         return ResemblyzerEngine()
     if engine_id == ECAPA_ENGINE_ID:
         return EcapaTdnnEngine(model_cache_directory)
+    if engine_id == CAMPPLUS_ENGINE_ID:
+        from speaker_recognition.campplus import CampPlusEngine
+
+        return CampPlusEngine(model_cache_directory, cpu_threads)
     raise ValueError(f"Unknown speaker embedding engine: {engine_id}")

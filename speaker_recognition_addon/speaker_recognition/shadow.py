@@ -63,6 +63,7 @@ class ShadowRecognitionService:
         engine = create_engine(
             engine_id,
             model_cache_directory=config.model_cache_directory,
+            cpu_threads=config.cpu_threads,
         )
         shadow_directory = (
             Path(config.embeddings_directory) / "shadow" / engine.info.engine_id

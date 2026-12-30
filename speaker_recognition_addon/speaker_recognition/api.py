@@ -207,7 +207,7 @@ def health_check() -> HealthResponse:
     # Keep the health endpoint responsive while training holds the model lock.
     # The last snapshot is advisory; readiness still reflects encoder warm-up.
     trained, enrolled_users, engine_id, engine_name, revisions, invalid = _LAST_HEALTH_PROFILES
-    # Never wait for the experimental lock in /health. A first ECAPA model
+    # Never wait for the experimental lock in /health. A first shadow model
     # download or shadow training run may take much longer than the container
     # health-check timeout, but it must not make the authoritative service unhealthy.
     if shadow_service.enabled:
@@ -317,6 +317,8 @@ def train(request: TrainingRequest) -> TrainingResult:
         epoch = recognizer.sync_epoch
         with _TRAINING_LOCK:
             return recognizer.train(request, access=_RECOGNIZER_LOCK, submitted_sync_epoch=epoch)
+    except EngineLoadError as error:
+        raise HTTPException(status_code=503, detail={"code": "primary_model_unavailable"}) from error
     except ValueError as error:
         if isinstance(error, RevisionConflict):
             raise HTTPException(status_code=409, detail=str(error)) from error
@@ -456,6 +458,8 @@ def recognize(request: RecognitionRequest) -> RecognitionResult:
         acquired_at = perf_counter()
         try:
             result = recognizer.recognize(request)
+        except EngineLoadError as error:
+            raise HTTPException(status_code=503, detail={"code": "primary_model_unavailable"}) from error
         except RevisionConflict as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         except InsufficientSpeechError as error:

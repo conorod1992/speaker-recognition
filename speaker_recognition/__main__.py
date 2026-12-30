@@ -3,6 +3,7 @@
 import logging
 import os
 import warnings
+from typing import Literal
 
 import typer
 import uvicorn
@@ -16,6 +17,7 @@ from speaker_recognition.const import (  # noqa: E402
     DEFAULT_API_TOKEN,
     DEFAULT_CPU_THREADS,
     DEFAULT_EMBEDDINGS_DIR,
+    DEFAULT_ENGINE_ID,
     DEFAULT_HOST,
     DEFAULT_LOG_LEVEL,
     DEFAULT_MODEL_CACHE_DIR,
@@ -31,6 +33,7 @@ from speaker_recognition.const import (  # noqa: E402
     ENV_LOG_LEVEL,
     ENV_MODEL_CACHE_DIR,
     ENV_PORT,
+    ENV_PRIMARY_ENGINE,
     ENV_RECOGNITION_GRACE_MS,
     ENV_SHADOW_ENGINE,
     MAX_CPU_THREADS,
@@ -103,10 +106,16 @@ def serve(
         help="Directory used to persist optional downloaded model files",
         envvar=ENV_MODEL_CACHE_DIR,
     ),
-    shadow_engine: str = typer.Option(
+    primary_engine: Literal["resemblyzer", "campplus"] = typer.Option(
+        DEFAULT_ENGINE_ID,
+        "--primary-engine",
+        help="Authoritative model. Changing it requires separate profiles.",
+        envvar=ENV_PRIMARY_ENGINE,
+    ),
+    shadow_engine: Literal["none", "ecapa_tdnn", "campplus"] = typer.Option(
         DEFAULT_SHADOW_ENGINE,
         "--shadow-engine",
-        help="Optional experimental shadow engine (none or ecapa_tdnn)",
+        help="Optional experimental model for comparison only",
         envvar=ENV_SHADOW_ENGINE,
     ),
     api_token: str = typer.Option(
@@ -133,6 +142,9 @@ def serve(
     config.recognition_grace_ms = recognition_grace_ms
     config.embeddings_directory = embeddings_dir
     config.model_cache_directory = model_cache_dir
+    if primary_engine == shadow_engine:
+        raise typer.BadParameter("Select different primary and shadow engines")
+    config.primary_engine = primary_engine
     config.shadow_engine = shadow_engine
     config.api_token = api_token
     config.allow_insecure_remote = allow_insecure_remote
@@ -144,9 +156,10 @@ def serve(
     if config.cpu_threads:
         for variable in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
             os.environ[variable] = str(config.cpu_threads)
-        import torch
+        if config.primary_engine == DEFAULT_ENGINE_ID or config.shadow_engine == "ecapa_tdnn":
+            import torch
 
-        torch.set_num_threads(config.cpu_threads)
+            torch.set_num_threads(config.cpu_threads)
         _LOGGER.info("CPU threads per operation: %d", config.cpu_threads)
 
     # Importing the service initializes the engine and recovers its journal.
@@ -163,6 +176,7 @@ def serve(
     _LOGGER.info("Log Level: %s", config.log_level)
     _LOGGER.info("Embeddings Directory: %s", config.embeddings_directory)
     _LOGGER.info("Model Cache Directory: %s", config.model_cache_directory)
+    _LOGGER.info("Primary speaker engine: %s", config.primary_engine)
     _LOGGER.info(
         "Experimental shadow engine: %s",
         shadow_service.engine_name or "disabled",

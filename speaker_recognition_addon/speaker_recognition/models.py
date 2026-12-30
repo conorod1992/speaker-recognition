@@ -1,10 +1,12 @@
 """Data models for speaker recognition."""
 
-from typing import Annotated, Optional
+from pathlib import Path
+from typing import Annotated, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from speaker_recognition.const import (
+    CAMPPLUS_ENGINE_ID,
     DEFAULT_ACCESS_LOG,
     DEFAULT_ALLOW_INSECURE_REMOTE,
     DEFAULT_API_TOKEN,
@@ -16,7 +18,6 @@ from speaker_recognition.const import (
     DEFAULT_MODEL_CACHE_DIR,
     DEFAULT_PORT,
     DEFAULT_RECOGNITION_GRACE_MS,
-    DEFAULT_SHADOW_ENGINE,
     MAX_AUDIO_BASE64_CHARS,
     MAX_CPU_THREADS,
     MAX_RECOGNITION_GRACE_MS,
@@ -51,9 +52,29 @@ class Config(BaseModel):
     )
     embeddings_directory: str = DEFAULT_EMBEDDINGS_DIR
     model_cache_directory: str = DEFAULT_MODEL_CACHE_DIR
-    shadow_engine: str = DEFAULT_SHADOW_ENGINE
+    primary_engine: Literal["resemblyzer", "campplus"] = "resemblyzer"
+    shadow_engine: Literal["none", "ecapa_tdnn", "campplus"] = "none"
     api_token: str = DEFAULT_API_TOKEN
     allow_insecure_remote: bool = DEFAULT_ALLOW_INSECURE_REMOTE
+
+    @model_validator(mode="after")
+    def _engine_defaults(self) -> "Config":
+        if self.primary_engine == self.shadow_engine:
+            raise ValueError("Select different primary and shadow engines")
+        if "acceptance_thresholds" not in self.model_fields_set:
+            # Do not mark the engine default as an explicit user override.
+            threshold = 0.45 if self.primary_engine == CAMPPLUS_ENGINE_ID else 0.55
+            defaults = AcceptanceThresholds(min_similarity=threshold, min_margin=0.05)
+            object.__setattr__(self, "acceptance_thresholds", defaults)
+        return self
+
+    @property
+    def profile_directory(self) -> Path:
+        """Preserve the original directory layout for existing Resemblyzer profiles."""
+        root = Path(self.embeddings_directory)
+        if self.primary_engine != DEFAULT_ENGINE_ID:
+            return root / "primary" / self.primary_engine
+        return root
 
 
 class AudioInput(BaseModel):

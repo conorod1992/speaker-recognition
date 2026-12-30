@@ -1,8 +1,7 @@
 --extra-index-url https://download.pytorch.org/whl/cpu
 
 # Keep NumPy 1.x until Resemblyzer's older dependency chain officially supports 2.x.
-numpy>=1.26.0,<2.0.0
-scipy>=1.11.0,<2.0.0
+-r requirements-campplus.txt
 torch==2.8.0+cpu
 # PyTorch's aarch64 CPU wheel is published as torchaudio 2.8.0 without the
 # local "+cpu" version suffix used by amd64. The plain pin accepts the matching
@@ -12,11 +11,3 @@ resemblyzer==0.1.4
 # Optional ECAPA shadow engine runtime. It stays dormant unless shadow_engine is enabled.
 speechbrain==1.1.0
 huggingface-hub==1.5.0
-
-fastapi>=0.115.0,<1.0.0
-httpx>=0.28.0,<1.0.0
-pydantic>=2.0.0,<3.0.0
-python-dotenv>=1.0.0,<2.0.0
-setuptools>=70.0.0,<81.0.0
-typer>=0.15.0,<1.0.0
-uvicorn>=0.34.0,<1.0.0
