@@ -81,6 +81,7 @@ function profileWarnings(p, canRebuild) {
     [s.changed_remote_count, "A backend profile changed during removal. Its newer copy was kept outside this installation."],
     [s.media_cleanup_pending, "Some old recordings could not be removed. Check media access. Cleanup will retry on reload."],
     [s.shadow_cleanup_deferred, "Re-enable the experimental engine to finish removing its voice profile copies."],
+    [s.primary_cleanup_deferred, "Switch back to the previous primary model and reload the integration to finish removing its voice profiles."],
     [s.shadow_cleanup_pending, "Home Assistant will retry removing experimental profile copies."],
   ];
   const updating = progress?.state === "training" || progress?.state === "retrying";

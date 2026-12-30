@@ -289,10 +289,16 @@ async def websocket_status(
             "training_details": getattr(runtime, "training_details", {}),
             "restore_failures": sorted(getattr(runtime, "restore_failures", set())),
             "training_errors": getattr(runtime, "restore_errors", {}),
-            "shadow_cleanup_deferred": bool(
-                runtime and not getattr(runtime, "shadow_engine_id", None)
-                and any(not item.get("complete") and item.get("shadow_owned")
-                        for item in getattr(getattr(runtime, "profiles", None), "removing", {}).values())
+            "shadow_cleanup_deferred": any(
+                item.get("other_shadows") or (
+                    not getattr(runtime, "shadow_engine_id", None)
+                    and not item.get("complete") and item.get("shadow_owned")
+                )
+                for item in getattr(getattr(runtime, "profiles", None), "removing", {}).values()
+            ),
+            "primary_cleanup_deferred": any(
+                item.get("other_primaries")
+                for item in getattr(getattr(runtime, "profiles", None), "removing", {}).values()
             ),
             "inactive_profiles": inactive,
             "inactive_drafts": [

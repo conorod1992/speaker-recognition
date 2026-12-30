@@ -43,6 +43,7 @@ const de = {
   "A backend profile changed during removal. Its newer copy was kept outside this installation.": "Ein Backend-Profil hat sich während des Entfernens geändert. Die neuere Kopie blieb außerhalb dieser Installation erhalten.",
   "Some old recordings could not be removed. Check media access. Cleanup will retry on reload.": "Einige alte Aufnahmen konnten nicht entfernt werden. Prüfen Sie den Medienzugriff. Beim Neuladen wird es erneut versucht.",
   "Re-enable the experimental engine to finish removing its voice profile copies.": "Aktivieren Sie das Vergleichsmodell erneut, um seine Profilkopien vollständig zu entfernen.",
+  "Switch back to the previous primary model and reload the integration to finish removing its voice profiles.": "Wechseln Sie zum vorherigen Hauptmodell und laden Sie die Integration neu, um dessen Sprachprofile vollständig zu entfernen.",
   "Home Assistant will retry removing experimental profile copies.": "Home Assistant versucht erneut, die Profilkopien des Vergleichsmodells zu entfernen.",
   "Checking training status…": "Trainingsstatus wird geprüft…",
   "Check status": "Status prüfen",

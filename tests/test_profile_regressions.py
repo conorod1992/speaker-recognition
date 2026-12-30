@@ -670,3 +670,107 @@ def test_training_diagnostics_reject_malformed_positions_or_counts(ha, failure):
     response = {"trained_users": ["A"], "accepted_samples": {"A": 3}, **failure}
     with pytest.raises(ValueError):
         ha[0]._validate_training_response(response, {"A"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("return_state", ["owned", "changed", "failed", "remove"])
+async def test_switch_and_rollback_rebuild_only_unchanged_owned_profiles(ha, backend, return_state):
+    """Use one persisted HA journal and independent versioned model directories."""
+    class Store:
+        saved = None
+
+        async def async_load(self):
+            return self.saved
+
+        async def async_save(self, value):
+            self.saved = value
+
+    store = Store()
+    rows = media("A")
+    initial = "d" * 32
+    profiles = {"resemblyzer": {"A": initial}, "campplus": {}}
+    writes = []
+
+    async def activate(engine, rows):
+        client = bridge(ha, backend, rows)
+        client.update_voice_samples(await client.profiles.open(store, rows, None))
+        current = profiles[engine]
+
+        async def get(_):
+            return {"profile_protocol": 1, "engine_id": engine, "profile_revisions": dict(current),
+                    "trained": bool(current), "enrolled_users": list(current)}
+
+        async def post(path, payload, **kwargs):
+            writes.append((engine, path))
+            if path == "/profiles/sync":
+                assert payload["remove_revisions"] == current
+                current.clear()
+                return {"enrolled_users": [], "removed_users": ["A"]}
+            assert path == "/train"
+            assert payload["transaction"]["expected_revision"] == current.get("A")
+            if engine == "resemblyzer" and return_state == "failed":
+                error = importlib.import_module(client.__class__.__module__).ClientError()
+                error.status = 400
+                raise error
+            current["A"] = payload["transaction"]["operation_id"]
+            return {"engine_id": engine, "trained_users": ["A"], "accepted_samples": {"A": 6},
+                    "profile_revisions": dict(current)}
+
+        client._async_get, client._async_post = get, post
+        await ha[1].async_initialize_recognition(client)
+        return client
+
+    original = await activate("resemblyzer", rows)
+    # Journals from before model selection have no engine ID.
+    store.saved["confirmed"]["A"].pop("engine_id")
+    upgraded = await activate("campplus", rows)
+    assert upgraded.enrolled_users == {"A"}
+    assert upgraded.revision_token("A") != original.revision_token("A")
+    assert writes == [("campplus", "/train")]
+    assert profiles["resemblyzer"]["A"] == initial
+    await activate("campplus", rows)
+    assert len(writes) == 1
+    if return_state == "changed":
+        profiles["resemblyzer"]["A"] = "b" * 32
+    if return_state == "remove":
+        upgraded.profiles.change = {"user": "A", "id": "c" * 32, "remove": "yes"}
+        upgraded.update_voice_samples([])
+        assert await upgraded.async_sync_profiles()
+        assert profiles["campplus"] == {}
+        assert store.saved["removing"]["A"]["other_primaries"] == {"resemblyzer": initial}
+        await activate("resemblyzer", [])
+        assert profiles["resemblyzer"] == {}
+        assert not store.saved["removing"]["A"]["other_primaries"]
+        return
+    restored = await activate("resemblyzer", rows)
+    if return_state == "changed":
+        assert restored.conflicts == {"A"}
+        assert not await restored._eligible_users() and len(writes) == 1
+    elif return_state == "failed":
+        assert "A" in restored.restore_failures
+        assert not await restored._eligible_users() and restored.enrolled_users == set()
+    else:
+        assert restored.enrolled_users == {"A"} and not restored.conflicts
+        assert profiles["resemblyzer"]["A"] != initial
+        assert writes[-1] == ("resemblyzer", "/train")
+        assert restored.profiles.confirmed["A"]["other_primaries"] == {"campplus": profiles["campplus"]["A"]}
+
+
+def test_inactive_shadow_removal_retains_only_the_matching_engine_receipts(ha, backend):
+    client = bridge(ha, backend, media("A"))
+    state = client.profiles
+    state.select_engines("resemblyzer", "ecapa_tdnn")
+    state.confirmed["A"] = {"revision": "a" * 32, "row": media("A")[0],
+                             "shadow_enabled": True, "shadow_owned": ["b" * 32]}
+    state.select_engines("resemblyzer", "campplus")
+    voice = state.confirmed["A"]
+    assert voice["shadow_owned"] == []
+    assert voice["other_shadows"] == {"ecapa_tdnn": ["a" * 32, "b" * 32]}
+    voice["shadow_enabled"] = True
+    state.removal("A", "a" * 32)
+    removal = state.removing["A"]
+    removal.update(complete=True, primary_complete=True)
+    state.select_engines("resemblyzer", "ecapa_tdnn")
+    assert not removal["complete"] and removal["primary_complete"]
+    assert removal["shadow_owned"] == ["a" * 32, "b" * 32]
+    assert not removal["other_shadows"]
