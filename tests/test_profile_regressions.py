@@ -709,6 +709,39 @@ def test_training_diagnostics_reject_malformed_positions_or_counts(ha, failure):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["primary", "shadow"])
+async def test_missing_ha_journal_cannot_claim_an_unpaired_campplus_profile(ha, backend, role):
+    client = bridge(ha, backend, media("A"))
+    shadow = role == "shadow"
+
+    async def get(path):
+        return {
+            "profile_protocol": 1, "trained": True, "enrolled_users": ["A"],
+            "engine_id": "resemblyzer" if shadow else "campplus",
+            "profile_revisions": {"A": "a" * 32},
+            "shadow_engine_id": "campplus" if shadow else None,
+            "shadow_enrolled_users": ["A"] if shadow else [],
+            "shadow_profile_revisions": {"A": "b" * 32} if shadow else {},
+        }
+
+    client._async_get, client._async_post = get, AsyncMock()
+    await client.async_refresh_status()
+    if shadow:
+        # A legacy Resemblyzer profile can migrate, an unrelated CAM++ copy
+        # must neither influence comparisons nor be replaced during training.
+        assert await client._eligible_users() == {"A"}
+        assert client.shadow_conflicts == {"A"}
+        assert not client.profiles.confirmed["A"].get("shadow_owned")
+        assert not await client.async_train_shadow({"A"})
+        assert not await client.async_evaluation_users()
+    else:
+        assert client.conflicts == {"A"}
+        assert not await client._eligible_users()
+        assert not client.profiles.confirmed
+    client._async_post.assert_not_called()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("return_state", ["owned", "changed", "failed", "remove"])
 async def test_switch_and_rollback_rebuild_only_unchanged_owned_profiles(ha, backend, return_state):
     """Use one persisted HA journal and independent versioned model directories."""

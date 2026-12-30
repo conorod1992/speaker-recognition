@@ -545,13 +545,15 @@ class SpeakerRecognition:
                     pending["expected_revision"] = None
                 continue
             if prior is None and pending is None:
-                # Adopt only existing, configured profiles on an in-place
-                # upgrade. Never claim unknown profiles at a new destination.
-                if state.switched or state.initialized or state.change.get("user") == user:
+                # Only Resemblyzer predates the HA journal. Even a matching
+                # account ID cannot prove ownership of a newer model's copy
+                # when the local journal was lost or restored separately.
+                if (self.engine_id != DEFAULT_ENGINE_ID or state.switched
+                        or state.initialized or state.change.get("user") == user):
                     self.conflicts.add(user)
                     continue
                 prior = {"row": row, "revision": revision, **state.engine_receipt({})}
-                if user in self._shadow_revisions:
+                if state.shadow_id == "ecapa_tdnn" and user in self._shadow_revisions:
                     # An in-place upgrade can have two independent legacy hashes.
                     prior["shadow_owned"] = [self._shadow_revisions[user]]
                 state.confirmed[user] = prior
