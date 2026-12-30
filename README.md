@@ -583,9 +583,10 @@ internal consistency and, when available, similarity to the existing profile.
 If the backend cannot preview a take, it remains available for training.
 Preview never writes a trained profile.
 
-The preview reuses training's normalization and outlier diagnostics. An additional
-average-consistency cutoff of 0.5 is only a conservative advisory heuristic, not a
-universal speaker-quality boundary or a new training rejection rule. Final training
+The preview reuses training's normalization and outlier diagnostics.
+Resemblyzer also flags average consistency below 0.5. CAM++ checks each
+take against the remaining non-outliers using its default 0.45 similarity minimum.
+These warnings are advisory. Final training
 still performs its existing minimum-sample, outlier and transactional checks.
 Successful preview embeddings are cached only in backend memory, keyed by engine,
 sample rate and audio hash, for up to 15 minutes and at most 48 samples. Training
@@ -612,10 +613,17 @@ The panel identifies unavailable checks, including a paused voice or no other
 enrolled voice. A flagged recording can be replaced individually when its
 original position is known.
 
-A separation below 0.10 prompts a cautious review warning. Stored samples are
+For Resemblyzer, separation below 0.10 prompts a review warning. Stored samples are
 flagged when another profile's similarity is at least 0.80 and the sample's
-own-versus-other similarity gap is at most 0.05. These are conservative review
-heuristics, not scientifically universal cutoffs or additional recognition gates.
+own-versus-other similarity gap is at most 0.05.
+
+CAM++ leaves each take out of its own profile before comparing it with other
+voices. A competing score of at least 0.45 within 0.05 of the remaining
+profile's score or beating it triggers a warning. A warning against the nearest
+voice or centroid separation of 0.05 or less also flags the pair. These checks
+use model defaults independently of live overrides. They never alter training
+or matching decisions.
+
 For newly trained profiles, sample numbers identify the original one-based
 recording positions even when another recording was excluded. Older archives
 without stored numbers can only show positions in their retained set. A

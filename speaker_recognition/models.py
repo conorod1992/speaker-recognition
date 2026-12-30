@@ -36,12 +36,16 @@ class AcceptanceThresholds(BaseModel):
     min_margin: float = Field(0.05, ge=0.0, le=1.0, allow_inf_nan=False)
 
 
+CAMPPLUS_DEFAULTS = AcceptanceThresholds(min_similarity=0.45, min_margin=0.05)
+RESEMBLYZER_DEFAULTS = AcceptanceThresholds(min_similarity=0.55, min_margin=0.05)
+
+
 class Config(BaseModel):
     """Application configuration."""
 
     model_config = ConfigDict(validate_assignment=True)
 
-    acceptance_thresholds: AcceptanceThresholds = AcceptanceThresholds(min_similarity=0.55, min_margin=0.05)
+    acceptance_thresholds: AcceptanceThresholds = RESEMBLYZER_DEFAULTS
     host: str = DEFAULT_HOST
     port: int = DEFAULT_PORT
     log_level: str = DEFAULT_LOG_LEVEL
@@ -63,8 +67,7 @@ class Config(BaseModel):
             raise ValueError("Select different primary and shadow engines")
         if "acceptance_thresholds" not in self.model_fields_set:
             # Do not mark the engine default as an explicit user override.
-            threshold = 0.45 if self.primary_engine == CAMPPLUS_ENGINE_ID else 0.55
-            defaults = AcceptanceThresholds(min_similarity=threshold, min_margin=0.05)
+            defaults = CAMPPLUS_DEFAULTS if self.primary_engine == CAMPPLUS_ENGINE_ID else RESEMBLYZER_DEFAULTS
             object.__setattr__(self, "acceptance_thresholds", defaults)
         return self
 
