@@ -10,6 +10,30 @@ from tests_real_ha.test_review_retention import _call, _decision, _event_data, _
 pytestmark = pytest.mark.asyncio
 
 
+async def test_live_review_notifications_are_admin_only_empty_and_unsubscribable(
+    hass, hass_ws_client, hass_read_only_access_token,
+):
+    await _setup_integration(hass)
+    history = get_decision_history(hass)
+    reader = await hass_ws_client(hass, access_token=hass_read_only_access_token)
+    assert not (await _call(reader, "subscribe_reviews"))["success"]
+    client = await hass_ws_client(hass)
+    ack = await _call(client, "subscribe_reviews")
+    assert ack["success"]
+    expected = {"id": ack["id"], "type": "event", "event": {}}
+    ident = _decision(hass, history, 1)
+    assert await client.receive_json() == expected
+    history.add_feedback(ident, "correct", "alice")
+    assert await client.receive_json() == expected
+    await history.async_set_retention(clear=True)
+    assert await client.receive_json() == expected
+    await client.send_json_auto_id({"type": "unsubscribe_events", "subscription": ack["id"]})
+    assert (await client.receive_json())["success"]
+    assert not history._review_listeners
+    _decision(hass, history, 2)
+    assert (await _call(client, "review_decisions"))["result"]["pending_count"] == 1
+
+
 async def test_filter_precedes_limit_and_new_arrivals_never_shift_a_cursor(hass, hass_ws_client):
     await _setup_integration(hass)
     history = get_decision_history(hass)
@@ -19,6 +43,8 @@ async def test_filter_precedes_limit_and_new_arrivals_never_shift_a_cursor(hass,
         history.add_feedback(_decision(hass, history, seq), "correct", None)
     first = (await _call(client, "review_decisions", scope="pending"))["result"]
     assert first["pending_count"] == 12 and first["reviewed_count"] == 10
+    assert first["pending_ids"] == pending[::-1]
+    assert len(first["reviewed_ids"]) == 10
     assert [row["decision_id"] for row in first["decisions"]] == pending[2:][::-1]
     assert all(not row["has_audio"] for row in first["decisions"])
     assert "pcm_base64" not in repr(first)
@@ -31,6 +57,8 @@ async def test_filter_precedes_limit_and_new_arrivals_never_shift_a_cursor(hass,
     reviewed = (await _call(client, "review_decisions", scope="reviewed"))["result"]
     assert len(reviewed["decisions"]) == 10 and reviewed["feedback_count"] == 10
     assert reviewed["reviewed_count"] == 11
+    assert reviewed["pending_ids"] == [extra, *pending[3:][::-1], *pending[1::-1]]
+    assert reviewed["reviewed_ids"][-1] == pending[2]
     stale = (await _call(client, "review_decisions", scope="pending", after="evicted"))["result"]
     assert not stale["cursor_valid"]
     assert not (await _call(client, "review_dismiss_all", decision_ids=[]))["success"]

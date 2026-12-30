@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -113,6 +114,8 @@ class DecisionHistory:
     def __init__(self, hass: HomeAssistant) -> None:
         self._hass = hass
         self.revision = 0
+        self._review_listeners: set[Callable[[], None]] = set()
+        self._notify_pending = False
         self._store = Store[dict[str, Any]](
             hass, _STORAGE_VERSION, _STORAGE_KEY, private=True, atomic_writes=True,
             serialize_in_event_loop=False,
@@ -207,13 +210,32 @@ class DecisionHistory:
         """Detach mutable decision fields before off-loop serialization."""
         return {"records": [dict(row) for row in self._records[-_MAX_DECISIONS:]]}
 
+    @callback
+    def async_subscribe_reviews(self, listener: Callable[[], None]) -> Callable[[], None]:
+        """Invalidate open review pages without sending decision or audio data."""
+        self._review_listeners.add(listener)
+        return lambda: self._review_listeners.discard(listener)
+
+    def _reviews_changed(self) -> None:
+        if self._review_listeners and not self._notify_pending:
+            self._notify_pending = True
+            self._hass.loop.call_soon(self._notify_reviews)
+
+    @callback
+    def _notify_reviews(self) -> None:
+        self._notify_pending = False
+        for listener in tuple(self._review_listeners):
+            listener()
+
     def _schedule_save(self) -> None:
         """Coalesce persistence so ordinary Assist use does not write every turn."""
         self.revision += 1
+        self._reviews_changed()
         self._store.async_delay_save(self._history_payload, _SAVE_DELAY)
 
     def _schedule_audio_save(self) -> None:
         """Persist only the small rolling playable-audio queue."""
+        self._reviews_changed()
         snapshot = self._audio_payload()
         self._audio_store.async_delay_save(lambda: snapshot, _SAVE_DELAY)
         self._schedule_expiry()
@@ -277,6 +299,7 @@ class DecisionHistory:
         async with self._privacy_lock:
             self._cancel_expiry = None
             if self._prune_audio():
+                self._reviews_changed()
                 try:
                     await self._save_retention()
                 except OSError:
@@ -331,6 +354,7 @@ class DecisionHistory:
                     self._review_audio.clear()
                 self._schedule_audio_save()
                 raise
+            self._reviews_changed()
             return {**self.retention_settings(), "removed": removed}
 
     async def async_delete_local_history(self) -> None:
@@ -344,6 +368,7 @@ class DecisionHistory:
             self._feedback_edits.clear()
             self._records.clear()
             self.revision += 1
+            self._reviews_changed()
             await self._store.async_save({"records": []})
             saved = await Store(self._hass, _STORAGE_VERSION, _STORAGE_KEY).async_load()
             if saved != {"records": []}:
@@ -689,7 +714,8 @@ class DecisionHistory:
     def review_page(self, scope: str, after: str | None) -> dict[str, Any]:
         """Page by decision ID so a fresh Assist turn cannot shift an offset."""
         audio_ids = set(self.review_audio_ids())
-        pending = reviewed = 0
+        pending_ids: list[str] = []
+        reviewed_ids: list[str] = []
         found = after is None
         result: list[dict[str, Any]] = []
         next_cursor = None
@@ -704,11 +730,11 @@ class DecisionHistory:
             if key in audio_ids and type(item.get("utterance_sequence")) is int:
                 retained_turns.append(item["utterance_sequence"])
             if item.get("feedback"):
-                reviewed += 1
+                reviewed_ids.append(key)
                 if scope == "pending":
                     continue
             else:
-                pending += 1
+                pending_ids.append(key)
                 if scope == "reviewed":
                     continue
             if not found or anchor:
@@ -720,7 +746,8 @@ class DecisionHistory:
             copy["has_audio"] = key in audio_ids
             result.append(copy)
         return {
-            "decisions": result, "pending_count": pending, "reviewed_count": reviewed,
+            "decisions": result, "pending_count": len(pending_ids), "reviewed_count": len(reviewed_ids),
+            "pending_ids": pending_ids, "reviewed_ids": reviewed_ids,
             "next_cursor": next_cursor, "cursor_valid": found, "retained_turns": retained_turns,
             "retention": self.retention_settings(), "max_items": _REVIEW_PAGE_SIZE,
             "feedback_count": sum(1 for item in result if item.get("feedback")),
@@ -757,6 +784,7 @@ class DecisionHistory:
             ]
             self._schedule_expiry()
             self.revision += 1
+            self._reviews_changed()
             # Make the dismissal durable first so restart can finish the
             # deletion if we are interrupted before the audio write.
             try:
