@@ -127,10 +127,89 @@ test("wrong-person feedback requires an explicit per-decision speaker", async t 
   const sent = [];
   p._call = async message => { sent.push(message); return {}; };
   p._refreshHistory = async () => {};
+  w.confirm = () => false;
+  card().querySelector('[data-feedback="wrong_speaker"]').click();
+  assert.equal(sent.length, 0);
+  w.confirm = () => true;
   card().querySelector('[data-feedback="wrong_speaker"]').click();
   assert.equal(sent[0].type, "speaker_recognition/review_feedback");
   assert.equal(sent[0].decision_id, "first");
   assert.equal(sent[0].actual_user_id, null);
+});
+
+test("live review updates coalesce, preserve edits on a full page and revoke expired audio", async t => {
+  const { p, w } = setup(t);
+  const old = { decision_id: "a", accepted: true, user_id: "alice", utterance_sequence: 4, has_audio: true };
+  const fresh = { decision_id: "b", accepted: false };
+  const newest = { decision_id: "c", accepted: false };
+  let calls = 0, closed = 0, event;
+  const page = { pending_ids: ["a"], reviewed_ids: [], decisions: [old], pending_count: 1, retained_turns: [4] };
+  p._history = page;
+  p._panelSection = "calibration";
+  p._render();
+  p.hass = { connection: {
+    subscribeMessage(fn, msg) {
+      assert.equal(msg.type, "speaker_recognition/subscribe_reviews");
+      event = fn;
+      return Promise.resolve(() => { closed++; });
+    },
+  }};
+  const tick = () => new Promise(resolve => w.setTimeout(resolve, 210));
+  const q = selector => p.shadowRoot.querySelector(selector);
+  q("[data-correct-person]").click();
+  const select = q("[data-feedback-speaker]");
+  select.value = "bob";
+  select.dispatchEvent(new w.Event("change"));
+  p._reviewAudioUrls.set("a", "blob:old");
+  p._render();
+  const player = q("audio");
+  let reply = { ...page, pending_ids: ["c", "b", "a"], decisions: [newest, fresh], pending_count: 3 };
+  p._call = async msg => { calls++; return reply; };
+  event({}); event({});
+  await tick();
+  assert.equal(calls, 1);
+  assert.match(q("#showNewRequests").textContent, /2 new requests/);
+  assert.equal(q("[data-feedback-speaker]"), select);
+  assert.equal(select.value, "bob");
+  assert.equal(q("audio"), player);
+  assert.equal(q("[data-decision-id=b]"), null);
+  reply = { ...reply, retained_turns: [] };
+  event({});
+  await tick();
+  assert.equal(q("audio"), null);
+  assert.equal(p._reviewAudioUrls.size, 0);
+  q("#showNewRequests").click();
+  await tick();
+  assert.equal(q("#showNewRequests"), null);
+  assert.equal(q("[data-decision-id]").dataset.decisionId, "c");
+  reply = { ...reply, pending_ids: ["d","c","b"], decisions: [{ ...fresh, decision_id: "d" }, newest] };
+  event({});
+  await tick();
+  assert.equal(q("[data-decision-id]").dataset.decisionId, "d");
+  assert.equal(p._feedbackSelections.size, 0);
+  p.remove();
+  assert.equal(closed, 1);
+  const before = calls;
+  event({});
+  await tick();
+  assert.equal(calls, before);
+});
+
+test("guest confirmation is explicit even for a rejected match", t => {
+  const { p, w } = setup(t);
+  p._history = { decisions: [{ decision_id: "guest", accepted: false, candidate_user_id: "alice" }] };
+  p._panelSection = "calibration";
+  p._render();
+  let saved;
+  p._submitFeedback = (...args) => { saved = args; };
+  const yes = p.shadowRoot.querySelector('[data-feedback="correct"]');
+  assert.match(p.shadowRoot.querySelector(".review h3").textContent, /unenrolled guest/);
+  w.confirm = () => false;
+  yes.click();
+  assert.equal(saved, undefined);
+  w.confirm = () => true;
+  yes.click();
+  assert.deepEqual(saved, ["guest", "correct", undefined]);
 });
 
 test("the HA menu works before setup, with native and fallback controls", t => {
@@ -989,7 +1068,7 @@ test("STT-only reviews confirm a speaker separately from Assist identity", async
   p._history = { decisions: [row] };
   p._panelSection = "calibration";
   p._render();
-  assert.match(p.shadowRoot.textContent, /Matched Alice[\s\S]*No Conversation result/);
+  assert.match(p.shadowRoot.textContent, /Was this Alice\?[\s\S]*No Conversation result/);
   const sent = [];
   p._call = async msg => { sent.push(msg); return {}; };
   p._refreshHistory = async () => {};

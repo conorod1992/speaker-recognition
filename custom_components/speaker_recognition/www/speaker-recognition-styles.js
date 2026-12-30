@@ -184,16 +184,19 @@ export const styles = `
   #reviewScope [aria-pressed="true"] { background: var(--card); color: var(--accent); box-shadow: 0 1px 4px #11293520; }
   #reviews .heading { margin-bottom: 10px; }
   #reviewPager:not(:empty) { margin-top: 16px; }
+  #showNewRequests { margin: 8px 0 14px; width: 100%; color: var(--accent); background: var(--tint); }
   .review [data-feedback="correct"] { background: var(--tint); color: var(--accent); border-color: transparent; }
   .review [data-feedback="correct"]:hover { border-color: var(--accent); }
-  .review, .divider { padding: 18px 0; border-top: 1px solid var(--line); }
+  .review, .divider { padding: 14px 0; border-top: 1px solid var(--line); }
   .review:last-child, .divider:last-child { padding-bottom: 0; }
   .review .row + .row, .divider .row + .row { margin-top: 12px; }
   .review details { border: 0; margin: 4px 0 0; }
   .review summary { font-size: 14px; padding-bottom: 0; }
   .review button { padding: 9px 13px; }
   .review select { font-size: 14px; }
-  .review .feedback-actions { margin-top: 12px; }
+  .review .feedback-actions { margin-top: 8px; }
+  .feedback-actions [data-review-ignore] { margin-inline-start: auto; }
+  .feedback-actions [data-feedback], .feedback-actions [data-correct-person] { min-width: 70px; }
   .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); gap: 12px; margin-top: 12px; }
   .metrics span { background: var(--quiet); border-radius: 10px; padding: 12px; }
   .metrics b, .metrics small { display: block; }

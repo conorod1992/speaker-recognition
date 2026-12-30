@@ -101,7 +101,8 @@ function feedback(p, item) {
   const valid = choices.some(choice => choice.id === selected);
   const ignore = !item.feedback ? `<button class="link" data-review-ignore="${id}" ${disabled}>${t("Ignore")}</button>` : "";
   if (reasonFor(item)) return `<div class="row"><p class="grow">${reasonLabel(p, reasonFor(item), true)}</p>${ignore}</div>`;
-  const actions = `<div class="feedback-actions row" data-feedback-card="${id}" data-key="actions">
+  const question = accepted ? t("Was this {name}?", { name: p._userName(accepted) }) : t("Was this an unenrolled guest?");
+  const actions = `<div class="feedback-actions row" data-feedback-card="${id}" data-key="actions" role="group" aria-label="${question}">
     ${correcting ? `<label>${t("Who actually spoke?")}
         <select data-feedback-speaker ${disabled}>
           <option value="" ${!valid ? "selected" : ""}>${t("Choose who spoke")}</option>
@@ -110,8 +111,9 @@ function feedback(p, item) {
       </label>
       <button class="primary" data-feedback="${accepted ? "wrong_speaker" : "missed_speaker"}" ${valid ? disabled : "disabled"}>${t("Save")}</button>
       <button class="link" data-cancel-correction>${t("Cancel")}</button>`
-    : `<button data-feedback="correct" ${disabled}>${icon("tick")}${t(accepted ? "Correct" : "Unenrolled guest")}</button>
-      ${choices.length ? `<button data-correct-person ${disabled}>${t(accepted ? "Wrong person" : "Missed speaker")}</button>` : ""}
+    : `${item.feedback ? `<strong>${question}</strong>` : ""}
+      <button data-feedback="correct" ${disabled}>${icon("tick")}${t("Yes")}</button>
+      ${choices.length ? `<button data-correct-person ${disabled}>${t("No")}</button>` : ""}
       ${ignore}`}
   </div>`;
   if (!item.feedback) return actions;
@@ -136,7 +138,8 @@ export function renderDecision(p, item) {
   return `<article class="review reviewDecision" data-key="row-${id}" data-decision-id="${id}">
     <div class="row between" data-key="header">
       <div class="grow">
-        <h3>${recognitionOutcome(p, item)}</h3>
+        <h3>${item.feedback || reasonFor(item) ? recognitionOutcome(p, item) : matched(item)
+          ? t("Was this {name}?", { name: p._userName(item.user_id) }) : t("Was this an unenrolled guest?")}</h3>
         <div>${appliedOutcome(p, item)}</div>
         <small>${p._escape(meta)}</small>
       </div>

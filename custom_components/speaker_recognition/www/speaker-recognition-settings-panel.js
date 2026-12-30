@@ -493,6 +493,8 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
       this._clearReviewPlayback();
       this._clearDrafts("privacy");
       this._feedbackSelections.clear();
+      this._pendingBefore = null;
+      this._newRequests = 0;
       this._lastEdit = this._history = this._calibration = null;
       this._cursors = [];
       this._inFlight.delete("analysis");
