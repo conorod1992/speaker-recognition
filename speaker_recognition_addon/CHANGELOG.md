@@ -1,20 +1,36 @@
 # Changelog
 
-## Unreleased
+## 3.5.0
 
-- Compare WeSpeaker CAM++ against Resemblyzer on the same reviewed requests.
-  CAM++ can also serve as the active model. Profiles and matching settings
-  stay separate. See the [trial and rollback guide](../docs/campplus.md).
-- Add an optional Torch-free CAM++ build. The standard image still supports
-  Resemblyzer and ECAPA.
-- New installs use one CPU thread by default. Allow one overlapping request
-  to wait up to 180 ms, configurable with `recognition_grace_ms`. Yield to
-  recognition between enrollment samples.
-- Keep health checks available when profile recovery needs attention. Allow
-  a confirmed rebuild after preserving the damaged journal and profile files.
-- Update the integration alongside the app. Existing Conversation proxies
-  exclude administrators and owners until explicitly allowed. Review voice
-  permissions after upgrading.
+Back up enrollment media, HA configuration and embeddings. Update the app
+first, then the HACS integration and restart Home Assistant.
+
+**Review voice permissions after upgrading.** Existing Conversation proxies
+exclude administrator and owner accounts by default. Open **Settings → System
+→ Repairs** or **Speaker Recognition → Settings → Voice permissions**. Choose
+**Names for everyone, accounts for non-admins** to share an administrator’s
+name without granting their permissions. For AI agents, turn on **Include a
+speaker note** separately and select **Save service**. A recording or mistaken
+match could grant account privileges if you allow administrator access.
+
+**Try CAM++ in the background.** Keep `primary_engine: resemblyzer`, set
+`shadow_engine: campplus`, restart the app and reload the integration.
+The first run downloads the model and uses the saved enrollment recordings.
+Label residents and guests in **Review**, then open **Compare with CAM++**.
+Set `shadow_engine: none` to stop the comparison. See the
+[trial and rollback guide](https://github.com/conorod1992/speaker-recognition/blob/3.5.0/docs/campplus.md)
+for offline setup, switching models and the optional Torch-free build.
+
+- Use the redesigned Voices, Review, Test and Settings views in English or
+  German. Review results live, undo feedback and test a fresh recording.
+- Use one CPU thread by default on new installs. Let one overlapping request
+  wait up to 180 ms and prioritize recognition between training clips.
+- Check recording quality, compare settings on reviewed requests and protect
+  draft changes across tabs. Recover damaged profile storage through Repairs.
+- Enable an optional last-speaker sensor for each satellite. It clears when
+  listening starts, including for commands handled locally.
+
+[Full release notes](https://github.com/conorod1992/speaker-recognition/releases/tag/3.5.0)
 
 ## 3.4.1
 
