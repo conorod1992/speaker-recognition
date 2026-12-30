@@ -1,5 +1,27 @@
 {
-  "issues": {"backend_unavailable": {"title": "Speaker recognition service unavailable", "description": "Check that the app is running and verify the backend URL and API token in the integration settings. Home Assistant will check again automatically."}},
+  "issues": {
+    "backend_unavailable": {"title": "Speaker recognition service unavailable", "description": "Check that the app is running and verify the backend URL and API token in the integration settings. Home Assistant will check again automatically."},
+    "profile_recovery": {
+      "title": "Voice profile recovery needed",
+      "description": "The app cannot verify the last saved voice profiles. Recognition is paused. Back up the embeddings directory and Home Assistant media first. Restore a known-good backup and restart the app, or review a rebuild from saved recordings.",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Set aside damaged profiles and rebuild?",
+            "description": "The app will preserve {files} files, including its damaged transaction journal and profile backups, in a private quarantine folder. It will start with no active voices. Home Assistant will try to rebuild {profiles} saved profiles. With zero saved profiles, recognition stays empty. Voices without saved recordings will need fresh enrollment.",
+            "data": {"confirm": "Preserve the current files and rebuild from saved recordings"}
+          }
+        },
+        "error": {"confirmation": "Confirm the rebuild or close this repair to leave the files unchanged."},
+        "abort": {
+          "changed": "The connection, recordings or profiles changed. Review the current installation before trying again.",
+          "storage": "Recovery could not be verified. Check the app, storage permissions and free space. Restart the app and reopen Repairs.",
+          "media": "Check that every saved profile has at least three different readable recordings. No profile files were moved.",
+          "incomplete": "The original files were preserved. Check the voice panel after Home Assistant reconnects and re-record any missing voices."
+        }
+      }
+    }
+  },
   "selector": {"identity_policy": {"options": {"non_admins": "Non-admin accounts only", "personalization_only": "Personalization only (no account access)", "all_users": "All accounts, including administrators"}}},
   "config": {
     "step": {

@@ -104,6 +104,10 @@ class RecognitionBackendUnavailable(RuntimeError):
     """Raised when the Speaker Recognition backend cannot provide valid status."""
 
 
+class ProfileRecoveryRequired(RecognitionBackendUnavailable):
+    """The backend cannot establish the last committed primary profiles."""
+
+
 @dataclass(frozen=True)
 class TrainingResult:
     """Training response returned by the Speaker Recognition app."""
@@ -154,6 +158,7 @@ class SpeakerRecognition:
         self.hass = hass
         self.voice_samples = voice_samples
         self.backend_unavailable = False
+        self.recovery_required = False
         self.acceptance_thresholds: dict[str, float] | None = None
         self._trained = False
         self._enrolled_users: set[str] = set()
@@ -246,6 +251,11 @@ class SpeakerRecognition:
             allow_redirects=False,
             timeout=ClientTimeout(total=timeout_seconds),
         ) as response:
+            if (path == "/recognize" and response.status == 503
+                    and getattr(response, "content_type", None) == "application/json"):
+                body = await response.json()
+                if isinstance(body, dict) and body.get("detail") == {"code": "profile_recovery_required"}:
+                    raise OSError("Profile recovery required")
             if path == "/recognize" and response.status == 422:
                 body = await response.json()
                 detail = body.get("detail") if isinstance(body, dict) else None
@@ -301,6 +311,10 @@ class SpeakerRecognition:
             or not all(isinstance(user, str) and user for user in users)
         ):
             return "backend_incompatible"
+        self.recovery_required = health.get("profile_recovery_required") is True
+        if self.recovery_required and health.get("profile_protocol") == 1:
+            # A new installation must be able to connect to open HA Repairs.
+            return None
         if health.get("status") == "degraded" or health.get("encoder_ready") is False:
             return "backend_starting"
         return None
@@ -547,6 +561,15 @@ class SpeakerRecognition:
         """Refresh authoritative and optional shadow profile status."""
         try:
             response = await self._async_get("/health")
+            self.recovery_required = response.get("profile_recovery_required") is True
+            if self.recovery_required:
+                # An uncertain roster is never an empty installation. Neither
+                # adoption nor automatic retraining is safe until confirmation.
+                self._trained = False
+                self._enrolled_users.clear()
+                self._shadow_enrolled_users.clear()
+                self._shadow_engine_id = None
+                raise ProfileRecoveryRequired
             if response.get("profiles_busy"):
                 raise ValueError("Profile update is in progress")
             protocol = response.get("profile_protocol")
@@ -976,6 +999,9 @@ class SpeakerRecognition:
     ) -> RecognitionResult | None:
         """Recognize speaker from audio data without delaying Assist indefinitely."""
         details = diagnostics if diagnostics is not None else RecognitionDiagnostics()
+        if self.recovery_required:
+            details.recognition_reason = "backend_unavailable"
+            return None
         if not self._trained:
             details.recognition_reason = "backend_unavailable" if self.backend_unavailable else "no_profiles"
             return None

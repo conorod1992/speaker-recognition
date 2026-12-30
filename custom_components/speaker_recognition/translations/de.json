@@ -1,5 +1,27 @@
 {
-  "issues": {"backend_unavailable": {"title": "Sprecherkennungsdienst nicht erreichbar", "description": "Prüfen Sie, ob die App läuft und ob Backend-URL und API-Token in den Integrationseinstellungen stimmen. Home Assistant prüft die Verbindung automatisch erneut."}},
+  "issues": {
+    "backend_unavailable": {"title": "Sprecherkennungsdienst nicht erreichbar", "description": "Prüfen Sie, ob die App läuft und ob Backend-URL und API-Token in den Integrationseinstellungen stimmen. Home Assistant prüft die Verbindung automatisch erneut."},
+    "profile_recovery": {
+      "title": "Sprachprofile wiederherstellen",
+      "description": "Die App kann den letzten Stand der Sprachprofile nicht bestätigen. Die Erkennung ist pausiert. Sichern Sie zuerst das Profilverzeichnis und die Medien von Home Assistant. Stellen Sie ein intaktes Backup wieder her und starten Sie die App neu, oder prüfen Sie den Neuaufbau aus gespeicherten Aufnahmen.",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Beschädigte Profile sichern und neu erstellen?",
+            "description": "Die App sichert {files} Dateien einschließlich des beschädigten Transaktionsprotokolls und der Profilsicherungen in einem privaten Quarantäneordner. Danach startet sie ohne aktive Stimmen. Home Assistant versucht, {profiles} gespeicherte Profile neu zu erstellen. Bei null Profilen bleibt die Liste leer. Stimmen ohne gespeicherte Aufnahmen müssen neu aufgenommen werden.",
+            "data": {"confirm": "Dateien sichern und Profile aus gespeicherten Aufnahmen neu erstellen"}
+          }
+        },
+        "error": {"confirmation": "Bestätigen Sie den Neuaufbau oder schließen Sie die Reparatur ohne Änderungen."},
+        "abort": {
+          "changed": "Verbindung, Aufnahmen oder Profile wurden geändert. Prüfen Sie die Installation vor dem nächsten Versuch.",
+          "storage": "Die Wiederherstellung konnte nicht bestätigt werden. Prüfen Sie die App, Schreibrechte und den freien Speicher. Starten Sie die App neu und öffnen Sie die Reparatur erneut.",
+          "media": "Jedes gespeicherte Profil braucht mindestens drei unterschiedliche, lesbare Aufnahmen. Es wurden keine Profildateien verschoben.",
+          "incomplete": "Die ursprünglichen Dateien wurden gesichert. Prüfen Sie nach dem Wiederverbinden die Sprachprofile und nehmen Sie fehlende Stimmen erneut auf."
+        }
+      }
+    }
+  },
   "selector": {"identity_policy": {"options": {"non_admins": "Nur Konten ohne Administratorrechte", "personalization_only": "Nur Personalisierung (kein Kontowechsel)", "all_users": "Alle Konten einschließlich Administratoren"}}},
   "config": {
     "step": {
