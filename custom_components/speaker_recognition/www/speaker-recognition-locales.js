@@ -597,6 +597,8 @@ const de = {
   "Allow administrator accounts by voice? A recording or mistaken match could give someone administrator permissions.": "Administratorkonten per Stimme zulassen? Eine Aufnahme oder eine Verwechslung könnte jemandem Administratorrechte geben.",
   "Personalization only": "Nur Personalisierung",
   "Non-administrator accounts": "Konten ohne Administratorrechte",
+  "Names for everyone, accounts for non-admins": "Namen für alle, Konten nur für Personen ohne Administratorrechte",
+  "Administrator and owner matches can share a name without granting account access. A false match can grant an ordinary account’s permissions.": "Bei Administratoren und Eigentümern kann der Name ohne Kontozugriff übermittelt werden. Eine Verwechslung kann die Rechte eines normalen Kontos gewähren.",
   "All accounts, including administrators": "Alle Konten einschließlich Administratoren",
   "Voice permissions": "Sprachberechtigungen",
   "Voice matching never chooses an account. Signed-in users keep their account.": "Die Stimme bestimmt kein Konto. Angemeldete Benutzer behalten ihr Konto.",

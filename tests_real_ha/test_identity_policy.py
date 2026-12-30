@@ -5,11 +5,12 @@ from types import SimpleNamespace
 
 import pytest
 from homeassistant.auth.const import GROUP_ID_ADMIN, GROUP_ID_USER
-from homeassistant.helpers import chat_session
+from homeassistant.helpers import chat_session, issue_registry as ir
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.setup import async_setup_component
 
 from custom_components.speaker_recognition import calibration_runtime, conversation, diagnostics
-from custom_components.speaker_recognition.const import DOMAIN
+from custom_components.speaker_recognition.const import DOMAIN, SIGNAL_SATELLITE_TURN
 from custom_components.speaker_recognition.correlation import set_correlated_recognition
 from custom_components.speaker_recognition.telemetry import get_decision_history
 from tests_real_ha.test_conversation_proxy_identity import (
@@ -24,6 +25,10 @@ pytestmark = pytest.mark.asyncio
     ("invalid", "admin", "admin"),
     ("non_admins", "admin", "admin"),
     ("non_admins", "resident", None),
+    ("personalize_all", "admin", "personalization_only"),
+    ("personalize_all", "owner", "personalization_only"),
+    ("personalize_all", "resident", None),
+    ("personalize_all", "inactive", "inactive_user"),
     ("all_users", "admin", None),
     ("all_users", "owner", None),
     ("all_users", "inactive", "inactive_user"),
@@ -67,10 +72,15 @@ async def test_context_session_note_and_diagnostics(hass, monkeypatch, policy, r
     history.record_event({"entity_id": "stt.speaker_recognition", "utterance_sequence": 1})
     set_correlated_recognition(_recognition(speaker.id))
     token = chat_session.current_session.set(session)
+    turns = []
+    unsubscribe = async_dispatcher_connect(hass, SIGNAL_SATELLITE_TURN, lambda *args: turns.append(args))
     try:
         await proxy.async_process(request)
+        await hass.async_block_till_done()
     finally:
+        unsubscribe()
         chat_session.current_session.reset(token)
+    assert turns == [(request.satellite_id, 1, None if name == "unknown" else name)]
     assert agent.received.context.user_id == assigned
     assert session.user_id is None
     assert agent.received.text == f"{name} {request.text}"
@@ -116,6 +126,43 @@ async def test_role_changes_and_authenticated_notes_use_current_identity(hass, m
     hass.config_entries.async_update_entry(entry, options={"identity_policy": "personalization_only"})
     assert (await turn(6)).text == _input().text
     assert agent.received.context.user_id is None
+    hass.config_entries.async_update_entry(entry, options={
+        "speaker_note_enabled": True, "identity_policy": "personalize_all",
+    })
+    anonymous = await turn(7)
+    assert anonymous.context.user_id is None
+    assert anonymous.text.startswith("[Speaker: Member]")
+    signed_in = await turn(8, user_id=owner.id)
+    assert signed_in.context.user_id == owner.id
+    assert signed_in.text.startswith("[Speaker: Owner]")
+    await hass.auth.async_update_user(speaker, group_ids=[GROUP_ID_USER])
+    assert (await turn(9)).context.user_id == speaker.id
+
+
+@pytest.mark.parametrize("policy", ["non_admins", "personalize_all"])
+async def test_upgrade_notice_until_explicit_choice_or_proxy_removal(hass, policy):
+    assert await async_setup_component(hass, DOMAIN, {})
+    _main_entry(hass)
+    entry = _conversation_entry(hass)
+    issues = ir.async_get(hass)
+    key = DOMAIN, f"voice_permissions_{entry.entry_id}"
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    issue = issues.async_get_issue(*key)
+    assert issue.translation_key == "voice_permissions"
+    assert issue.translation_placeholders == {"entry_id": entry.entry_id, "proxy": entry.title}
+    hass.config_entries.async_update_entry(entry, options={"min_confidence": .7})
+    await hass.async_block_till_done()
+    assert issues.async_get_issue(*key)
+    hass.config_entries.async_update_entry(entry, options={"identity_policy": policy})
+    await hass.async_block_till_done()
+    assert not issues.async_get_issue(*key)
+    hass.config_entries.async_update_entry(entry, options={})
+    await hass.async_block_till_done()
+    assert issues.async_get_issue(*key)
+    await hass.config_entries.async_remove(entry.entry_id)
+    await hass.async_block_till_done()
+    assert not issues.async_get_issue(*key)
 
 
 async def test_explicit_migration_choice_is_scoped_to_one_proxy(hass, hass_ws_client):
@@ -132,7 +179,7 @@ async def test_explicit_migration_choice_is_scoped_to_one_proxy(hass, hass_ws_cl
     assert not old["speaker_note_enabled"]
     for key, policy in ((main.entry_id, "all_users"), (entry.entry_id, "unsafe")):
         assert not (await call("update_settings", entry_id=key, identity_policy=policy))["success"]
-    for policy in ("non_admins", "all_users", "personalization_only"):
+    for policy in ("non_admins", "personalize_all", "all_users", "personalization_only"):
         response = await call("update_settings", entry_id=entry.entry_id, identity_policy=policy)
         current = response["result"]["values"]
         assert current["identity_policy"] == policy
@@ -173,6 +220,8 @@ async def test_calibration_rechecks_policy_and_admin_roles_for_old_anonymous_tur
     previous = await check(1)
     await hass.auth.async_update_user(user, group_ids=[GROUP_ID_ADMIN])
     assert previous != await check(0)
+    hass.config_entries.async_update_entry(proxy, options={"identity_policy": "personalize_all"})
+    await check(0)
     hass.config_entries.async_update_entry(proxy, options={"identity_policy": "all_users"})
     assert previous != await check(1)
     hass.config_entries.async_update_entry(proxy, options={"identity_policy": "personalization_only"})

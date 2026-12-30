@@ -55,6 +55,7 @@ from .const import (
     DEFAULT_SPEAKER_NOTE_TEMPLATE,
     DOMAIN,
     ENTRY_TYPE_MAIN,
+    IDENTITY_ALL_USERS,
     IDENTITY_NON_ADMINS,
     IDENTITY_PERSONALIZATION_ONLY,
     SIGNAL_SATELLITE_TURN,
@@ -368,11 +369,12 @@ class SpeakerRecognitionConversationEntity(
             policy = effective_identity_policy(self._config_entry.data, self._config_entry.options)
             min_confidence = self.min_confidence
             if speaker and speaker_data.confidence >= min_confidence:
-                if policy == IDENTITY_NON_ADMINS and (speaker.is_admin or speaker.is_owner):
+                admin = speaker.is_admin or speaker.is_owner
+                if policy == IDENTITY_NON_ADMINS and admin:
                     blocked = "admin"
                 else:
                     note_user = speaker
-                    if policy == IDENTITY_PERSONALIZATION_ONLY:
+                    if policy == IDENTITY_PERSONALIZATION_ONLY or (admin and policy != IDENTITY_ALL_USERS):
                         blocked = "personalization_only"
             identity_eligible = note_user is not None and blocked is None
             # An intentional restriction is not a missed recognition and

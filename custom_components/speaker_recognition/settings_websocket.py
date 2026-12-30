@@ -33,6 +33,7 @@ from .const import (
     backend_origin,
     effective_backend_url,
     effective_identity_policy,
+    explicit_identity_policy,
     save_backend_connection,
     effective_speaker_wait_ms,
     effective_use_basic_dsp,
@@ -129,9 +130,7 @@ def _editable_settings(entry: ConfigEntry) -> dict[str, Any]:
                 CONF_SPEAKER_NOTE_ENABLED,
                 entry.data.get(CONF_SPEAKER_NOTE_ENABLED, DEFAULT_SPEAKER_NOTE_ENABLED),
             )),
-            "identity_policy_needs_review": entry.options.get(
-                CONF_IDENTITY_POLICY, entry.data.get(CONF_IDENTITY_POLICY)
-            ) not in IDENTITY_POLICIES,
+            "identity_policy_needs_review": explicit_identity_policy(entry.data, entry.options) is None,
         }
     return {}
 

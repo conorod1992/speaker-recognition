@@ -303,6 +303,8 @@ test("personalization completes setup only for an expected anonymous match on th
     assert.doesNotMatch(status(), /Verified voice only/, field);
     result[field] = before;
   }
+  proxy.identity_policy = result.identity_policy = "personalize_all";
+  assert.match(status(), /Verified voice only · Alice/);
   proxy.identity_policy = "non_admins";
   assert.match(status(), /Test the satellite again/);
 });
@@ -1473,6 +1475,32 @@ test("strictness saves only engine-specific thresholds, keeping independent prox
   assert.equal(p._hasDraft("main", "acceptance_thresholds"), false);
   assert.match(q("#settingsNotice").textContent, /engine changed/);
   assert.equal(override.value, "0.86");
+});
+
+test("a Repairs link selects the relevant proxy once and offers names without admin access", t => {
+  const { p, w } = setup(t);
+  w.history.replaceState({}, "", "/speaker-recognition?voice_permissions=second");
+  const linked = w.document.createElement("speaker-recognition-settings-panel");
+  w.document.body.append(linked);
+  linked._status = p._status;
+  linked._settings = p._settings;
+  const proxy = linked._settings.conversation_entries[0];
+  Object.assign(proxy, { identity_policy: "non_admins", speaker_note_enabled: false });
+  linked._settings.conversation_entries.push({ ...proxy, entry_id: "second", identity_policy_needs_review: true });
+  linked._render();
+  const root = linked.shadowRoot;
+  const target = root.querySelector('[data-settings-entry="second"] [data-field="identity_policy"]');
+  assert.ok(target);
+  assert.equal(root.activeElement, target);
+  changeField(w, target, "personalize_all");
+  assert.match(target.closest(".policy").textContent, /without granting account access/);
+  assert.match(target.closest(".policy").textContent, /enable the speaker note/);
+  assert.equal(proxy.identity_policy, "non_admins");
+  const other = root.querySelector('[data-settings-entry="conversation"] [data-field="identity_policy"]');
+  other.focus();
+  linked._render();
+  assert.equal(root.activeElement, other);
+  linked.remove();
 });
 
 test("voice account permissions require explicit decisions and warn about admin access", async t => {

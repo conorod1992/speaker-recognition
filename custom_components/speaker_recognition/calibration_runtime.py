@@ -10,7 +10,7 @@ from .calibration import analyze_backend_thresholds, analyze_thresholds, compare
 from .const import (
     CONF_CONVERSATION_ENTITY, CONF_ENTRY_TYPE, CONF_MIN_CONFIDENCE, CONF_VOICE_SAMPLES,
     DEFAULT_MIN_CONFIDENCE, DOMAIN, ENTRY_TYPE_CONVERSATION, ENTRY_TYPE_MAIN,
-    IDENTITY_NON_ADMINS, IDENTITY_PERSONALIZATION_ONLY, effective_identity_policy,
+    IDENTITY_ALL_USERS, IDENTITY_PERSONALIZATION_ONLY, effective_identity_policy,
     threshold_option,
 )
 from .recognition import SpeakerRecognition
@@ -95,7 +95,7 @@ def _calculate(inputs: CalibrationInputs, records: list[dict]) -> dict:
         if (row.get("identity_blocked_reason") or row.get("signed_in_context")
                 or policy == IDENTITY_PERSONALIZATION_ONLY):
             return False
-        return policy != IDENTITY_NON_ADMINS or not any(
+        return policy == IDENTITY_ALL_USERS or not any(
             isinstance(row.get(key), str) and row[key] in inputs.admins
             for key in ("candidate_user_id", "actual_user_id")
         )

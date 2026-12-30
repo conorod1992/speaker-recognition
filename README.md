@@ -666,11 +666,16 @@ To add it:
    unless this proxy needs a stricter minimum than the active voice model.
 
 Review **Voice permissions** in the panel's **Settings** for each proxy.
+After upgrading a proxy with no saved policy, open **Settings → System →
+Repairs** in Home Assistant. The notice links to that proxy's setting.
+Choose an option and select **Save service** to clear the notice, even
+when keeping the default.
 
 | Choice | What happens on an anonymous request with an accepted match |
 | --- | --- |
 | **Personalization only** | Assist keeps the request and chat session anonymous. Enable the [speaker note](#speaker-note) separately to tell an AI agent the matched name. |
 | **Non-administrator accounts** (default) | Assist can act as a matched ordinary user. Administrator and owner matches supply neither account nor name to the agent. |
+| **Names for everyone, accounts for non-admins** | Assist can act as a matched ordinary user. Administrator and owner matches stay anonymous but can supply a name to the optional speaker note and last speaker sensor. |
 | **All accounts, including administrators** | Assist can also act as the matched administrator or owner. A mistaken match could grant those privileges to a guest. |
 
 Signed-in requests keep their existing account. A voice permission controls

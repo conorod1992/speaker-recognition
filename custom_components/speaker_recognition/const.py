@@ -44,9 +44,10 @@ CONF_CONVERSATION_ENTITY = "conversation_entity"
 CONF_MIN_CONFIDENCE = "min_confidence"
 CONF_IDENTITY_POLICY = "identity_policy"
 IDENTITY_NON_ADMINS = "non_admins"
+IDENTITY_PERSONALIZE_ALL = "personalize_all"
 IDENTITY_PERSONALIZATION_ONLY = "personalization_only"
 IDENTITY_ALL_USERS = "all_users"
-IDENTITY_POLICIES = (IDENTITY_NON_ADMINS, IDENTITY_PERSONALIZATION_ONLY, IDENTITY_ALL_USERS)
+IDENTITY_POLICIES = (IDENTITY_NON_ADMINS, IDENTITY_PERSONALIZE_ALL, IDENTITY_PERSONALIZATION_ONLY, IDENTITY_ALL_USERS)
 CONF_SPEAKER_NOTE_ENABLED = "speaker_note_enabled"
 CONF_SPEAKER_NOTE_TEMPLATE = "speaker_note_template"
 
@@ -59,10 +60,15 @@ DEFAULT_SPEAKER_NOTE_TEMPLATE = '[Speaker: {{ user_name or "unknown" }}]'
 DEFAULT_USE_BASIC_DSP = False
 
 
+def explicit_identity_policy(data: Mapping[str, Any], options: Mapping[str, Any]) -> str | None:
+    """Distinguish a saved choice from an unreviewed upgrade default."""
+    value = options.get(CONF_IDENTITY_POLICY, data.get(CONF_IDENTITY_POLICY))
+    return value if value in IDENTITY_POLICIES else None
+
+
 def effective_identity_policy(data: Mapping[str, Any], options: Mapping[str, Any]) -> str:
     """Older proxies exclude admins until explicitly configured otherwise."""
-    value = options.get(CONF_IDENTITY_POLICY, data.get(CONF_IDENTITY_POLICY))
-    return value if value in IDENTITY_POLICIES else DEFAULT_IDENTITY_POLICY
+    return explicit_identity_policy(data, options) or DEFAULT_IDENTITY_POLICY
 
 
 def effective_backend_url(data: Mapping[str, Any], options: Mapping[str, Any]) -> str:

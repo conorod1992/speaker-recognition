@@ -6,6 +6,8 @@ const BasePanel = customElements.get("speaker-recognition-test-panel");
 class SpeakerRecognitionSettingsPanel extends BasePanel {
   constructor() {
     super();
+    this._permissionsTarget = new URLSearchParams(window.location.search).get("voice_permissions");
+    if (this._permissionsTarget) this._panelSection = "settings";
     this._settings = null;
     this._profileHealth = null;
     this._settingsMessage = "";
@@ -116,7 +118,7 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     const proxy = this._settings.conversation_entries?.find(entry => entry.entry_id === test?.conversation_entry_id);
     const currentPolicy = !test?.conversation_entry_id || (proxy && proxy.identity_policy === test.identity_policy &&
       Number(proxy.min_confidence) === Number(test.threshold));
-    const personalized = test?.identity_policy === "personalization_only" && test.accepted &&
+    const personalized = ["personalization_only", "personalize_all"].includes(test?.identity_policy) && test.accepted &&
       test.identity_blocked_reason === "personalization_only" && test.signed_in_context === false;
     const checked = Boolean(test?.conversation_checked && test.source_confirmed && currentPolicy &&
       (test.identity_applied || personalized) &&
@@ -341,6 +343,7 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     const choices = [
       ["personalization_only", "Personalization only"],
       ["non_admins", "Non-administrator accounts"],
+      ["personalize_all", "Names for everyone, accounts for non-admins"],
       ["all_users", "All accounts, including administrators"],
     ];
     return `<div class="policy" data-key="permissions">
@@ -352,8 +355,10 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
       </label>
       <div role="status">
         ${undecided ? `<p class="warning">${t("Review which accounts this Conversation proxy can use. Administrator accounts are excluded by default.")}</p>` : ""}
-        ${chosen === "personalization_only"
-          ? `<p>${t("Voice matching never chooses an account. Signed-in users keep their account.")}</p>
+        ${chosen === "personalization_only" || chosen === "personalize_all"
+          ? `<p>${t(chosen === "personalize_all"
+              ? "Administrator and owner matches can share a name without granting account access. A false match can grant an ordinary account’s permissions."
+              : "Voice matching never chooses an account. Signed-in users keep their account.")}</p>
              ${entry.speaker_note_enabled === false ? `<p>${t("To pass a name to an AI agent, enable the speaker note in the proxy options under Devices & services.")}</p>` : ""}`
           : `<p class="${chosen === "all_users" ? "warning" : ""}">${t(chosen === "all_users"
               ? "A recording or false match could grant administrator permissions. Voice is not secure authentication."
@@ -633,6 +638,14 @@ class SpeakerRecognitionSettingsPanel extends BasePanel {
     };
     for (const button of this.shadowRoot.querySelectorAll("[data-save]")) {
       button.onclick = () => this._submitSettings(button.closest("[data-settings-entry]"));
+    }
+    if (this._permissionsTarget && this._settings && this._panelSection === "settings") {
+      const target = Array.from(this.shadowRoot.querySelectorAll("[data-settings-entry]"))
+        .find(card => card.dataset.settingsEntry === this._permissionsTarget);
+      this._permissionsTarget = null;
+      const field = target?.querySelector('[data-field="identity_policy"]');
+      field?.focus();
+      field?.scrollIntoView?.({ block: "center" });
     }
   }
 }

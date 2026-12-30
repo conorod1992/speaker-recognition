@@ -28,6 +28,7 @@ from .const import (
     ENTRY_TYPE_STT,
     effective_backend_token,
     effective_backend_url,
+    explicit_identity_policy,
     save_backend_connection,
     threshold_option,
 )
@@ -67,6 +68,19 @@ from .websocket import async_register_websocket_commands
 _LOGGER = logging.getLogger(__name__)
 
 SpeakerRecognitionConfigEntry = ConfigEntry[SpeakerRecognition]
+
+
+def _voice_permissions_issue(hass, entry, required):
+    """Keep the upgrade notice scoped to the proxy awaiting a decision."""
+    issue_id = f"voice_permissions_{entry.entry_id}"
+    if required:
+        ir.async_create_issue(
+            hass, DOMAIN, issue_id, is_fixable=False, severity=ir.IssueSeverity.WARNING,
+            translation_key="voice_permissions",
+            translation_placeholders={"proxy": entry.title, "entry_id": entry.entry_id},
+        )
+    else:
+        ir.async_delete_issue(hass, DOMAIN, issue_id)
 
 
 def _backend_issue(hass, entry, unavailable):
@@ -479,12 +493,14 @@ async def async_setup_conversation_entry(
     if not _prepare_proxy_entry(hass, entry, ENTRY_TYPE_CONVERSATION):
         return False
     await hass.config_entries.async_forward_entry_setups(entry, [Platform.CONVERSATION])
+    _voice_permissions_issue(hass, entry, explicit_identity_policy(entry.data, entry.options) is None)
     entry.async_on_unload(entry.add_update_listener(async_update_conversation_listener))
     return True
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Remove a pending repair even when initial setup never completed."""
+    _voice_permissions_issue(hass, entry, False)
     _backend_issue(hass, entry, False)
     _recovery_issue(hass, entry, False)
 
@@ -500,7 +516,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await async_cancel_quality_analysis(hass)
         return await hass.config_entries.async_unload_platforms(entry, [Platform.SENSOR])
     platforms = [Platform.STT] if entry_type == ENTRY_TYPE_STT else [Platform.CONVERSATION]
-    return await hass.config_entries.async_unload_platforms(entry, platforms)
+    unloaded = await hass.config_entries.async_unload_platforms(entry, platforms)
+    if unloaded and entry_type == ENTRY_TYPE_CONVERSATION:
+        _voice_permissions_issue(hass, entry, False)
+    return unloaded
 
 
 async def async_update_main_listener(
