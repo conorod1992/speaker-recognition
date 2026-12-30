@@ -25,6 +25,7 @@ from .const import (
     CONF_ENTRY_TYPE,
     CONF_ENROLLMENT_ACTION,
     CONF_FINISH_ENROLLMENT,
+    CONF_IDENTITY_POLICY,
     CONF_MIN_CONFIDENCE,
     CONF_SPEAKER_NOTE_ENABLED,
     CONF_SPEAKER_NOTE_TEMPLATE,
@@ -36,6 +37,7 @@ from .const import (
     CONF_USER,
     CONF_VOICE_SAMPLES,
     DEFAULT_BACKEND_URL,
+    DEFAULT_IDENTITY_POLICY,
     DEFAULT_MIN_CONFIDENCE,
     DEFAULT_SPEAKER_NOTE_ENABLED,
     DEFAULT_SPEAKER_NOTE_TEMPLATE,
@@ -44,9 +46,11 @@ from .const import (
     ENTRY_TYPE_CONVERSATION,
     ENTRY_TYPE_MAIN,
     ENTRY_TYPE_STT,
+    IDENTITY_POLICIES,
     backend_options,
     backend_origin,
     effective_backend_url,
+    effective_identity_policy,
     save_backend_connection,
     effective_use_basic_dsp,
 )
@@ -68,8 +72,19 @@ async def _build_user_selector(hass: HomeAssistant) -> selector.SelectSelector:
             options=[
                 selector.SelectOptionDict(value=user.id, label=user.name or user.id)
                 for user in users
-                if not user.system_generated
+                if user.is_active and not user.system_generated
             ],
+            mode=selector.SelectSelectorMode.DROPDOWN,
+        )
+    )
+
+
+def _identity_policy_selector() -> selector.SelectSelector:
+    """Offer the same permission levels on new and existing proxies."""
+    return selector.SelectSelector(
+        selector.SelectSelectorConfig(
+            options=list(IDENTITY_POLICIES),
+            translation_key=CONF_IDENTITY_POLICY,
             mode=selector.SelectSelectorMode.DROPDOWN,
         )
     )
@@ -125,15 +140,20 @@ class EnrollmentFlowMixin:
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Select the Home Assistant user to enroll or retrain."""
+        errors: dict[str, str] = {}
         if user_input is not None:
-            self._enrollment_user_id = user_input[CONF_USER]
-            self._enrollment_samples = []
-            self._enrollment_keys = {}
-            self._retry_sample_index = None
-            return await self.async_step_enrollment_sample()
+            user = await self.hass.auth.async_get_user(user_input[CONF_USER])
+            if user and user.is_active and not user.system_generated:
+                self._enrollment_user_id = user.id
+                self._enrollment_samples = []
+                self._enrollment_keys = {}
+                self._retry_sample_index = None
+                return await self.async_step_enrollment_sample()
+            errors[CONF_USER] = "inactive_user"
 
         return self.async_show_form(
             step_id="enrollment_user",
+            errors=errors,
             data_schema=vol.Schema(
                 {vol.Required(CONF_USER): await _build_user_selector(self.hass)}
             ),
@@ -246,10 +266,15 @@ class EnrollmentFlowMixin:
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Show accepted count before rebuilding the user's reference."""
+        errors: dict[str, str] = {}
         if user_input is not None:
-            return await self._async_save_enrollment()
+            user = await self.hass.auth.async_get_user(self._enrollment_user_id)
+            if user and user.is_active and not user.system_generated:
+                return await self._async_save_enrollment()
+            errors["base"] = "inactive_user"
         return self.async_show_form(
             step_id="enrollment_complete",
+            errors=errors,
             data_schema=vol.Schema({}),
             description_placeholders={"accepted": str(len(self._enrollment_samples))},
         )
@@ -460,6 +485,7 @@ class SpeakerRecognitionConfigFlow(EnrollmentFlowMixin, ConfigFlow, domain=DOMAI
                     title=f"Conversation: {conversation_entity.split('.', 1)[-1]}",
                     data={
                         CONF_ENTRY_TYPE: ENTRY_TYPE_CONVERSATION,
+                        CONF_IDENTITY_POLICY: user_input[CONF_IDENTITY_POLICY],
                         CONF_CONVERSATION_ENTITY: conversation_entity,
                         CONF_MIN_CONFIDENCE: user_input[CONF_MIN_CONFIDENCE],
                         CONF_SPEAKER_NOTE_ENABLED: user_input.get(
@@ -480,6 +506,9 @@ class SpeakerRecognitionConfigFlow(EnrollmentFlowMixin, ConfigFlow, domain=DOMAI
                             domain="conversation",
                         ),
                     ),
+                    vol.Required(
+                        CONF_IDENTITY_POLICY, default=DEFAULT_IDENTITY_POLICY
+                    ): _identity_policy_selector(),
                     vol.Required(
                         CONF_MIN_CONFIDENCE, default=DEFAULT_MIN_CONFIDENCE
                     ): selector.NumberSelector(
@@ -662,6 +691,7 @@ class SpeakerRecognitionOptionsFlow(EnrollmentFlowMixin, OptionsFlow):
                     title="",
                     data={
                         CONF_CONVERSATION_ENTITY: conversation_entity,
+                        CONF_IDENTITY_POLICY: user_input[CONF_IDENTITY_POLICY],
                         CONF_MIN_CONFIDENCE: user_input[CONF_MIN_CONFIDENCE],
                         CONF_SPEAKER_NOTE_ENABLED: user_input.get(
                             CONF_SPEAKER_NOTE_ENABLED, DEFAULT_SPEAKER_NOTE_ENABLED
@@ -704,6 +734,12 @@ class SpeakerRecognitionOptionsFlow(EnrollmentFlowMixin, OptionsFlow):
                             domain="conversation",
                         ),
                     ),
+                    vol.Required(
+                        CONF_IDENTITY_POLICY,
+                        default=effective_identity_policy(
+                            self.config_entry.data, self.config_entry.options
+                        ),
+                    ): _identity_policy_selector(),
                     vol.Required(
                         CONF_MIN_CONFIDENCE, default=current_min_confidence
                     ): selector.NumberSelector(

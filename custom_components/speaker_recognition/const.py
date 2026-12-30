@@ -34,15 +34,27 @@ MAX_SPEAKER_WAIT_MS = 2000
 # Conversation configuration
 CONF_CONVERSATION_ENTITY = "conversation_entity"
 CONF_MIN_CONFIDENCE = "min_confidence"
+CONF_IDENTITY_POLICY = "identity_policy"
+IDENTITY_NON_ADMINS = "non_admins"
+IDENTITY_PERSONALIZATION_ONLY = "personalization_only"
+IDENTITY_ALL_USERS = "all_users"
+IDENTITY_POLICIES = (IDENTITY_NON_ADMINS, IDENTITY_PERSONALIZATION_ONLY, IDENTITY_ALL_USERS)
 CONF_SPEAKER_NOTE_ENABLED = "speaker_note_enabled"
 CONF_SPEAKER_NOTE_TEMPLATE = "speaker_note_template"
 
 # Defaults
 DEFAULT_BACKEND_URL = "http://localhost:8099"
 DEFAULT_MIN_CONFIDENCE = 0.0
+DEFAULT_IDENTITY_POLICY = IDENTITY_NON_ADMINS
 DEFAULT_SPEAKER_NOTE_ENABLED = False
 DEFAULT_SPEAKER_NOTE_TEMPLATE = '[Speaker: {{ user_name or "unknown" }}]'
 DEFAULT_USE_BASIC_DSP = False
+
+
+def effective_identity_policy(data: Mapping[str, Any], options: Mapping[str, Any]) -> str:
+    """Older proxies exclude admins until explicitly configured otherwise."""
+    value = options.get(CONF_IDENTITY_POLICY, data.get(CONF_IDENTITY_POLICY))
+    return value if value in IDENTITY_POLICIES else DEFAULT_IDENTITY_POLICY
 
 
 def effective_backend_url(data: Mapping[str, Any], options: Mapping[str, Any]) -> str:

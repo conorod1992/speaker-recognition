@@ -15,19 +15,24 @@ from .const import (
     CONF_BACKEND_URL,
     CONF_CONVERSATION_ENTITY,
     CONF_ENTRY_TYPE,
+    CONF_IDENTITY_POLICY,
     CONF_MIN_CONFIDENCE,
+    CONF_SPEAKER_NOTE_ENABLED,
     CONF_STT_ENTITY,
     CONF_SPEAKER_WAIT_MS,
     CONF_USE_BASIC_DSP,
     DEFAULT_MIN_CONFIDENCE,
+    DEFAULT_SPEAKER_NOTE_ENABLED,
     DOMAIN,
     ENTRY_TYPE_CONVERSATION,
     ENTRY_TYPE_MAIN,
     ENTRY_TYPE_STT,
+    IDENTITY_POLICIES,
     MAX_SPEAKER_WAIT_MS,
     backend_options,
     backend_origin,
     effective_backend_url,
+    effective_identity_policy,
     save_backend_connection,
     effective_speaker_wait_ms,
     effective_use_basic_dsp,
@@ -113,6 +118,14 @@ def _editable_settings(entry: ConfigEntry) -> dict[str, Any]:
                 CONF_CONVERSATION_ENTITY, entry.data.get(CONF_CONVERSATION_ENTITY)
             ),
             CONF_MIN_CONFIDENCE: _conversation_threshold(entry),
+            CONF_IDENTITY_POLICY: effective_identity_policy(entry.data, entry.options),
+            CONF_SPEAKER_NOTE_ENABLED: bool(entry.options.get(
+                CONF_SPEAKER_NOTE_ENABLED,
+                entry.data.get(CONF_SPEAKER_NOTE_ENABLED, DEFAULT_SPEAKER_NOTE_ENABLED),
+            )),
+            "identity_policy_needs_review": entry.options.get(
+                CONF_IDENTITY_POLICY, entry.data.get(CONF_IDENTITY_POLICY)
+            ) not in IDENTITY_POLICIES,
         }
     return {}
 
@@ -235,6 +248,7 @@ def websocket_settings(
         vol.Optional("use_basic_dsp"): bool,
         vol.Optional(CONF_SPEAKER_WAIT_MS): vol.All(int, vol.Range(min=0, max=MAX_SPEAKER_WAIT_MS)),
         vol.Optional("conversation_entity"): str,
+        vol.Optional(CONF_IDENTITY_POLICY): vol.In(IDENTITY_POLICIES),
         vol.Optional("min_confidence"): vol.All(
             vol.Coerce(float), vol.Range(min=0.0, max=1.0)
         ),
@@ -254,6 +268,9 @@ def websocket_update_settings(
         return
 
     entry_type = entry.data.get(CONF_ENTRY_TYPE, ENTRY_TYPE_MAIN)
+    if CONF_IDENTITY_POLICY in msg and entry_type != ENTRY_TYPE_CONVERSATION:
+        connection.send_error(msg["id"], "invalid_entry", "Only Conversation proxies can apply voice identities.")
+        return
     options = dict(entry.options)
     fields = _editable_settings(entry)
     # Native options and calibration can change while a browser has an open
@@ -319,6 +336,8 @@ def websocket_update_settings(
             return
         if CONF_CONVERSATION_ENTITY in msg:
             options[CONF_CONVERSATION_ENTITY] = conversation_entity
+        if CONF_IDENTITY_POLICY in msg:
+            options[CONF_IDENTITY_POLICY] = msg[CONF_IDENTITY_POLICY]
         if CONF_MIN_CONFIDENCE in msg:
             threshold = msg[CONF_MIN_CONFIDENCE]
             if not math.isfinite(threshold):

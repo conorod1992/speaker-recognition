@@ -210,6 +210,8 @@ def record_live_test_result(
     identity_eligible: bool,
     conversation_checked: bool = False,
     identity_applied: bool = False,
+    identity_policy: str | None = None,
+    identity_blocked_reason: str | None = None,
     signed_in_context: bool | None = None,
 ) -> bool:
     """Store one correlated decision when it matches the armed live test."""
@@ -249,6 +251,8 @@ def record_live_test_result(
         "identity_eligible": identity_eligible,
         "conversation_checked": conversation_checked,
         "identity_applied": identity_applied,
+        "identity_policy": identity_policy,
+        "identity_blocked_reason": identity_blocked_reason,
         "signed_in_context": signed_in_context if conversation_checked else None,
         "expected_user_id": session.expected_user_id,
         "recognition_status": recognition.recognition_status,

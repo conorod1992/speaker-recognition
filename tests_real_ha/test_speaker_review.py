@@ -271,6 +271,7 @@ async def test_real_assist_satellite_task_handoff(hass, tmp_path, monkeypatch, m
     from tests_real_ha import test_conversation_proxy_streaming as pipeline_test
 
     hass.config.media_dirs = {"local": str(tmp_path)}
+    await hass.auth.async_create_user("Owner")
     alice = await hass.auth.async_create_user("Alice")
     assert await async_setup_component(hass, "homeassistant", {})
     assert await async_setup_component(hass, "assist_pipeline", {})

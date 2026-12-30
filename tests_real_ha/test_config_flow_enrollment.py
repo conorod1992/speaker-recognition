@@ -152,6 +152,26 @@ async def test_existing_main_entry_routes_new_flow_to_proxy_menu(
 
 
 @pytest.mark.asyncio
+async def test_guided_enrollment_excludes_inactive_and_rechecks_after_selection(hass):
+    """A user can be deactivated while the enrollment form is open."""
+    await hass.auth.async_create_user("Owner")
+    former = await hass.auth.async_create_user("Former")
+    service = await hass.auth.async_create_system_user("Service")
+    resident = await hass.auth.async_create_user("Alice")
+    await hass.auth.async_update_user(former, is_active=False)
+    result = await _start_enrollment_flow(hass)
+    choices = result["data_schema"].schema[CONF_USER].config["options"]
+    ids = {option["value"] for option in choices}
+    assert resident.id in ids and not ids.intersection({service.id, former.id})
+    await hass.auth.async_update_user(resident, is_active=False)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_USER: resident.id}
+    )
+    assert result["step_id"] == "enrollment_user"
+    assert result["errors"] == {CONF_USER: "inactive_user"}
+
+
+@pytest.mark.asyncio
 async def test_guided_enrollment_accepts_real_ha_user(hass: HomeAssistant) -> None:
     """A user from HA's real auth store can be selected for enrollment."""
     user = await hass.auth.async_create_user("Alice")
@@ -341,6 +361,7 @@ async def test_retry_replaces_only_selected_sample_and_persists_pending_enrollme
     hass: HomeAssistant, tmp_path: Path
 ) -> None:
     """Retrying one sample preserves the rest and creates pending enrollment data."""
+    await hass.auth.async_create_user("Owner")
     user = await hass.auth.async_create_user("Alice")
     result = await _select_user(hass, await _start_enrollment_flow(hass), user.id)
     original_path = tmp_path / "original.wav"
@@ -383,6 +404,10 @@ async def test_retry_replaces_only_selected_sample_and_persists_pending_enrollme
         result["flow_id"], {"enrollment_action": "finish"}
     )
     assert result["step_id"] == "enrollment_complete"
+    await hass.auth.async_update_user(user, is_active=False)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+    assert result["errors"] == {"base": "inactive_user"}
+    await hass.auth.async_update_user(user, is_active=True)
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
 
     assert result["type"] is FlowResultType.CREATE_ENTRY

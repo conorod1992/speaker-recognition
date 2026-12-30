@@ -355,6 +355,7 @@ async def test_recognized_speaker_streams_with_identity_before_first_delta(
     hass: HomeAssistant,
 ) -> None:
     """A recognized speaker gets a streamed answer and is known to the first delta."""
+    await hass.auth.async_create_user("Owner")
     alice = await hass.auth.async_create_user("Alice")
     source = StreamingSource()
     await _setup_proxy(hass, source)
@@ -374,6 +375,7 @@ async def test_recognized_identity_does_not_outlive_its_turn(
     hass: HomeAssistant,
 ) -> None:
     """Follow-up turns of a satellite conversation start anonymous again."""
+    await hass.auth.async_create_user("Owner")
     alice = await hass.auth.async_create_user("Alice")
     bob = await hass.auth.async_create_user("Bob")
     source = StreamingSource()
@@ -406,6 +408,7 @@ async def test_recognition_cannot_take_over_a_conversation_owned_by_a_user(
     hass: HomeAssistant,
 ) -> None:
     """Speaker recognition must not get past the owner check of a real user."""
+    await hass.auth.async_create_user("Owner")
     alice = await hass.auth.async_create_user("Alice")
     bob = await hass.auth.async_create_user("Bob")
     source = StreamingSource()
@@ -579,6 +582,7 @@ async def test_speaker_note_names_the_speaker_of_each_turn(
 ) -> None:
     """A static API and clock tool keep the complete prompt stable across speakers."""
     freezer.move_to("2026-11-06 12:00:00+00:00")
+    await hass.auth.async_create_user("Owner")
     alice = await hass.auth.async_create_user("Alice")
     bob = await hass.auth.async_create_user("Bob")
     source = ChatLogRecordingSource(
@@ -623,6 +627,7 @@ async def test_speaker_note_does_not_freeze_other_prompt_content(
 ) -> None:
     """Without a clock tool, HA's time prompt still changes even with speaker notes."""
     freezer.move_to("2026-11-06 12:00:00+00:00")
+    await hass.auth.async_create_user("Owner")
     alice = await hass.auth.async_create_user("Alice")
     source = ChatLogRecordingSource()
     await _setup_proxy(hass, source, options=NOTE_ON)
@@ -645,6 +650,7 @@ async def test_speaker_note_does_not_freeze_other_prompt_content(
 @pytest.mark.asyncio
 async def test_speaker_note_is_off_by_default(hass: HomeAssistant) -> None:
     """Existing proxies keep sending the sentence as it was said."""
+    await hass.auth.async_create_user("Owner")
     alice = await hass.auth.async_create_user("Alice")
     source = ChatLogRecordingSource()
     await _setup_proxy(hass, source)
@@ -661,6 +667,7 @@ async def test_speaker_note_template_can_use_home_assistant_states(
     hass: HomeAssistant,
 ) -> None:
     """The template can read preferences of the current speaker."""
+    await hass.auth.async_create_user("Owner")
     alice = await hass.auth.async_create_user("Alice")
     hass.states.async_set("input_text.likes_alice", "Be brief")
     source = ChatLogRecordingSource()
@@ -725,9 +732,11 @@ async def test_speaker_note_options_are_offered_and_saved(hass: HomeAssistant) -
             CONF_MIN_CONFIDENCE: 0.75,
             CONF_SPEAKER_NOTE_ENABLED: True,
             CONF_SPEAKER_NOTE_TEMPLATE: "[{{ user_name }}]",
+            "identity_policy": "personalization_only",
         },
     )
 
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert entry.options[CONF_SPEAKER_NOTE_ENABLED] is True
+    assert entry.options["identity_policy"] == "personalization_only"
     assert entry.options[CONF_SPEAKER_NOTE_TEMPLATE] == "[{{ user_name }}]"

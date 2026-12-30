@@ -495,6 +495,7 @@ async def test_two_simultaneous_conversation_turns_keep_identity_task_local(
     hass: HomeAssistant,
 ) -> None:
     """Concurrent Conversation proxy calls cannot exchange recognized users."""
+    await hass.auth.async_create_user("Owner")
     alice = await hass.auth.async_create_user("Alice")
     bob = await hass.auth.async_create_user("Bob")
     main = _main_entry(hass)
@@ -527,6 +528,7 @@ async def test_concurrent_conversation_failure_does_not_contaminate_other_turn(
     hass: HomeAssistant,
 ) -> None:
     """One failing source agent call cannot consume or replace a sibling identity."""
+    await hass.auth.async_create_user("Owner")
     alice = await hass.auth.async_create_user("Alice")
     bob = await hass.auth.async_create_user("Bob")
     main = _main_entry(hass)
@@ -557,6 +559,7 @@ async def test_conversation_threshold_option_change_applies_to_next_turn_only(
     hass: HomeAssistant,
 ) -> None:
     """Live option changes are observed by subsequent turns without stale policy."""
+    await hass.auth.async_create_user("Owner")
     alice = await hass.auth.async_create_user("Alice")
     main = _main_entry(hass)
     entry = _conversation_entry(hass, threshold=0.75)

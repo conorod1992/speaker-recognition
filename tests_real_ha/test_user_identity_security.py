@@ -211,7 +211,7 @@ async def test_user_rename_preserves_identity_by_stable_ha_user_id(
     hass: HomeAssistant,
 ) -> None:
     """Renaming an enrolled HA user must not invalidate its stable identity mapping."""
-    user = await hass.auth.async_create_user("Alice")
+    user = await _create_non_owner_user(hass, "Alice")
     stable_id = user.id
     await hass.auth.async_update_user(user, name="Alicia")
     entity = _entity(hass)

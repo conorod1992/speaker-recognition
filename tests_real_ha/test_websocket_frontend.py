@@ -433,7 +433,9 @@ async def test_partial_provider_edit_keeps_calibration_and_rejects_stale_thresho
     response = await update(conversation_entity="conversation.second",
                             expected={"conversation_entity": "conversation.first"})
     assert response["result"]["values"] == {
-        "conversation_entity": "conversation.second", "min_confidence": .84
+        "conversation_entity": "conversation.second", "min_confidence": .84,
+        "identity_policy": "non_admins", "identity_policy_needs_review": True,
+        "speaker_note_enabled": False,
     }
     assert proxy.options[CONF_MIN_CONFIDENCE] == .84
     conflict = await update(min_confidence=.75, expected={"min_confidence": .73})

@@ -251,6 +251,7 @@ async def test_recognized_voice_flows_from_stt_through_conversation_and_history(
     hass: HomeAssistant,
 ) -> None:
     """A real HA turn carries one recognized identity across the assembled product path."""
+    await hass.auth.async_create_user("Owner")
     user = await hass.auth.async_create_user("Alice")
     assert await async_setup_component(hass, DOMAIN, {})
     recognition = IdentityRecognition(user.id)
@@ -376,6 +377,7 @@ async def test_runtime_generation_changes_cleanly_between_complete_turns(
     hass: HomeAssistant,
 ) -> None:
     """A main-runtime replacement changes the next full turn without identity leakage."""
+    await hass.auth.async_create_user("Owner")
     first_user = await hass.auth.async_create_user("First")
     second_user = await hass.auth.async_create_user("Second")
     first_runtime = IdentityRecognition(first_user.id)
